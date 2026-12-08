@@ -429,6 +429,14 @@ fn directory_leaf(directory: &[u8]) -> String {
     }
 }
 
+fn stopped_label(reason: eon_workspace_protocol::current::StoppedReason) -> &'static str {
+    use eon_workspace_protocol::current::StoppedReason;
+    match reason {
+        StoppedReason::Ended => "Stopped: ended",
+        StoppedReason::StartUnconfirmed => "Stopped: start unconfirmed",
+    }
+}
+
 fn tab_labels(index: usize, tab_count: usize, directory: &[u8]) -> (String, String) {
     let position = index + 1;
     let full_path = clean_label(&OsStr::from_bytes(directory).to_string_lossy());
@@ -1470,6 +1478,22 @@ impl DialogKind {
             )
             .into(),
             Self::CloseStack {
+                terminals: 0,
+                end,
+                session,
+                changed,
+                ..
+            } => format!(
+                "{}{}",
+                if *changed { "This Stack changed. " } else { "" },
+                match end {
+                    CloseEnd::Column => "This removes the stopped Stack.".into(),
+                    CloseEnd::Session => format!("This closes session {session}."),
+                    CloseEnd::Window => "This quits the window.".into(),
+                }
+            )
+            .into(),
+            Self::CloseStack {
                 terminals,
                 running,
                 end,
@@ -2472,17 +2496,11 @@ impl DialogScene {
             let rows = tab
                 .panes()
                 .map(|pane| ShortcutRow::new("Pane", pane.label.clone()))
-                .chain(tab.popups.iter().map(|popup| {
-                    ShortcutRow::new(
-                        "Popup",
-                        entries
-                            .iter()
-                            .find(|entry| entry.id == popup.entry)
-                            .expect("EONW validates popup entries")
-                            .label
-                            .as_str(),
-                    )
-                }))
+                .chain(
+                    tab.popups
+                        .iter()
+                        .map(|popup| ShortcutRow::new("Popup", popup.display_label(entries))),
+                )
                 .collect::<Vec<_>>();
             (
                 DialogKind::CloseLastTab {
@@ -3045,13 +3063,7 @@ fn sidebar_contents(
             .popups
             .iter()
             .map(|popup| {
-                let label = snapshot
-                    .entries
-                    .iter()
-                    .find(|entry| entry.id == popup.entry)
-                    .expect("EONW validates popup entries")
-                    .label
-                    .as_str();
+                let label = popup.display_label(&snapshot.entries);
                 (&popup.id, &popup.attention, label, true, None, None)
             })
             .chain(tab.panes().map(|pane| {
@@ -4526,6 +4538,10 @@ impl WorkspaceScene {
             .map(|(index, tab)| {
                 let (mut label, mut accessible_label) =
                     tab_labels(index, snapshot.tabs.len(), &tab.directory);
+                if tab.inert {
+                    label.insert_str(0, "Saved · ");
+                    accessible_label.push_str(", saved without a live terminal");
+                }
                 if zoomed && index == active_tab {
                     label.push(' ');
                     label.push_str(tokens::RESTORE_GLYPH);
@@ -4824,13 +4840,14 @@ impl WorkspaceScene {
                 tab_scroll_limit,
                 pane_scroll_limit: 0.0,
                 popup_label: popup.map(|popup| {
-                    snapshot
-                        .entries
-                        .iter()
-                        .find(|entry| entry.id == popup.entry)
-                        .expect("EONW validates popup entries")
-                        .label
-                        .clone()
+                    let label = popup.display_label(&snapshot.entries);
+                    if let Some(reason) = popup.stopped_reason {
+                        format!("{} · {label}", stopped_label(reason))
+                    } else if popup.catalog_missing {
+                        format!("Missing from catalog · {label}")
+                    } else {
+                        label.to_owned()
+                    }
                 }),
                 popup_title: None,
                 popup_hide: None,
@@ -4928,7 +4945,10 @@ impl WorkspaceScene {
                 .filter(|pane| !zoomed || pane.id == *selected)
                 .enumerate()
                 .map(|(position, pane)| {
-                    let label = pane.label.clone();
+                    let label = pane.stopped_reason.map_or_else(
+                        || pane.label.clone(),
+                        |reason| format!("{} · {}", stopped_label(reason), pane.label),
+                    );
                     let rect = SceneRect {
                         left,
                         top: header_viewport.top

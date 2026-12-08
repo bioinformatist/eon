@@ -271,6 +271,7 @@ fn macos_quit_follows_the_close_policy_and_quits_only_an_exiting_venus() {
     host.app
         .handle_workspace(WorkspaceEvent::Response(Response::Failure(
             eon_workspace_protocol::current::Failure {
+                checkpoint: None,
                 code: "stop-incomplete".into(),
                 detail: "window cleanup is incomplete".into(),
             },
@@ -399,6 +400,7 @@ fn native_close_detaches_when_runtime_cannot_complete_stop() {
             h.app
                 .handle_workspace(WorkspaceEvent::Response(Response::Failure(
                     eon_workspace_protocol::current::Failure {
+                        checkpoint: None,
                         code: "stop-incomplete".into(),
                         detail: "window cleanup is incomplete".into(),
                     },
@@ -6797,6 +6799,7 @@ fn rune_heading_accessibility_reads_columns_left_to_right() {
     snap.tabs[0].columns[1].panes[0].label = "p2  Review · ../repo".into();
     snap.tabs[0].columns[1].panes[0].live = true;
     let extra = eon_workspace_protocol::current::Pane {
+        stopped_reason: None,
         id: "p4".into(),
         label: "p4  unavailable".into(),
         pinned_name: None,
@@ -8790,6 +8793,84 @@ fn configure_rune_window_wires_options_and_backdrop_from_launch_values() {
             assert_eq!(backdrop, expected);
         }
     }
+}
+
+#[test]
+fn recovered_workspace_labels_reach_rune_and_late_accessibility() {
+    use eon_workspace_protocol::current::{Popup, StoppedReason};
+
+    let mut rig = HeadingRig::new(busy_host(|| {}));
+    let mut snapshot = busy_window_snapshot(b"p1.sock".to_vec());
+    let mut inert = snapshot.tabs[0].clone();
+    inert.id = "t2".into();
+    inert.inert = true;
+    inert.columns.clear();
+    inert.selected_pane = None;
+    inert.attention_rollup = None;
+    snapshot.tabs.push(inert);
+    let mut stopped = snapshot.tabs[0].columns[0].panes[0].clone();
+    stopped.id = "p2".into();
+    stopped.label = "p2".into();
+    stopped.session = "terminal-2".into();
+    stopped.live = false;
+    stopped.endpoint.clear();
+    stopped.attention = None;
+    stopped.stopped_reason = Some(StoppedReason::StartUnconfirmed);
+    snapshot.tabs[0].columns[0].panes.push(stopped);
+    rig.rt
+        .state
+        .app
+        .handle_workspace(WorkspaceEvent::Response(Response::Snapshot(
+            snapshot.clone(),
+        )));
+    rig.frames(2);
+    let scene = rig.rt.state.app.workspace_scene().unwrap();
+    assert!(scene.tabs[1].label().starts_with("Saved"));
+    let stopped = "Stopped: start unconfirmed · p2";
+    assert!(scene.panes.iter().any(|pane| pane.label() == stopped));
+    assert!(rig.rt.state.frames.a11y.borrow().is_none());
+    let _link = activate_a11y(&mut rig.rt);
+    rig.frames(2);
+    let tree = rig.rt.accessibility_tree();
+    assert!(tree.nodes.iter().any(|(_, node)| {
+        node.label()
+            .is_some_and(|label| label.contains("saved without a live terminal"))
+    }));
+    assert!(
+        tree.nodes
+            .iter()
+            .any(|(_, node)| node.label() == Some(stopped))
+    );
+
+    snapshot.tabs[0].popups.push(Popup {
+        id: "u1".into(),
+        entry: "tool".into(),
+        saved_label: Some("Recovered tool".into()),
+        catalog_missing: true,
+        launch_directory: Some(b"/tmp".to_vec()),
+        session: "terminal-3".into(),
+        endpoint: b"popup.sock".to_vec(),
+        attention: None,
+        stopped_reason: None,
+    });
+    snapshot.tabs[0].selected_popup = Some("u1".into());
+    rig.rt
+        .state
+        .app
+        .handle_workspace(WorkspaceEvent::Response(Response::Snapshot(snapshot)));
+    rig.frames(2);
+    let label = "Missing from catalog · Recovered tool";
+    assert_eq!(
+        rig.rt.state.app.workspace_scene().unwrap().popup_label(),
+        Some(label)
+    );
+    assert!(
+        rig.rt
+            .accessibility_tree()
+            .nodes
+            .iter()
+            .any(|(_, node)| node.role() == accesskit::Role::Heading && node.label() == Some(label))
+    );
 }
 
 #[test]

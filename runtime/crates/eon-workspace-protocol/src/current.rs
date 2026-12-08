@@ -70,6 +70,11 @@ const MAGIC: &[u8; 4] = b"EONW";
 const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_ID_BYTES: usize = 128;
 const MAX_ENDPOINT_BYTES: usize = 4096;
+// A recovered popup's endpoint is a local Unix socket (108 bytes including
+// the terminator on Linux, 104 on macOS). Charge the whole path budget to its
+// saved launch directory without doubling the per-popup frame allocation.
+const MAX_RECOVERED_SOCKET_BYTES: usize = 108;
+const MAX_RECOVERY_TERMINAL_BYTES: usize = "terminal-".len() + 20; // decimal u64
 const MAX_VERSION_BYTES: usize = 128;
 const MAX_COMPONENT_REPORT_BYTES: usize = 32 * 1024;
 pub const MAX_DETAIL_BYTES: usize = 1024;
@@ -569,8 +574,42 @@ pub enum Sidebar {
     Off,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoppedReason {
+    Ended,
+    StartUnconfirmed,
+}
+
+impl StoppedReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ended => "ended",
+            Self::StartUnconfirmed => "start-unconfirmed",
+        }
+    }
+}
+
+wire_tags!(StoppedReason: Ended = 0, StartUnconfirmed = 1);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecoveryState {
+    Restored,
+    Degraded,
+}
+
+wire_tags!(RecoveryState: Restored = 0, Degraded = 1);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Recovery {
+    pub state: RecoveryState,
+    pub code: String,
+    pub detail: String,
+    pub preserved_path: Option<Vec<u8>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pane {
+    pub stopped_reason: Option<StoppedReason>,
     pub id: String,
     pub label: String,
     pub pinned_name: Option<String>,
@@ -650,11 +689,26 @@ pub struct PopupEntry {
 /// One live instance. A replacement receives a fresh id and endpoint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Popup {
+    pub stopped_reason: Option<StoppedReason>,
+    pub catalog_missing: bool,
+    pub saved_label: Option<String>,
+    pub launch_directory: Option<Vec<u8>>,
     pub id: String,
     pub entry: String,
     pub session: String,
     pub endpoint: Vec<u8>,
     pub attention: Option<Attention>,
+}
+
+impl Popup {
+    pub fn display_label<'a>(&'a self, entries: &'a [PopupEntry]) -> &'a str {
+        entries
+            .iter()
+            .find(|entry| entry.id == self.entry)
+            .map(|entry| entry.label.as_str())
+            .or(self.saved_label.as_deref())
+            .unwrap_or(&self.entry)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -665,6 +719,7 @@ pub struct PopupGeometry {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tab {
+    pub inert: bool,
     pub id: String,
     pub directory: Vec<u8>,
     pub pending: bool,
@@ -836,6 +891,8 @@ pub struct BusyTerminals {
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Snapshot {
+    pub recovery: Option<Recovery>,
+    pub checkpoint_failure: Option<Failure>,
     pub focus: Option<Focus>,
     /// Window-wide fixed shortcuts released to ordinary terminal input.
     pub released_shortcuts: ReleasedShortcuts,
@@ -1053,8 +1110,33 @@ pub struct Sent {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
+    pub checkpoint: Option<Box<CheckpointEffect>>,
     pub code: String,
     pub detail: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Durability {
+    Failed,
+    Uncertain,
+}
+impl Durability {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Failed => "failed",
+            Self::Uncertain => "uncertain",
+        }
+    }
+}
+
+wire_tags!(Durability: Failed = 0, Uncertain = 1);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CheckpointEffect {
+    pub durability: Durability,
+    pub started: Vec<String>,
+    pub stopped: Vec<String>,
+    pub registrations: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2098,6 +2180,8 @@ pub fn encode_response(response: &Response) -> Result<Vec<u8>> {
                 encode_caller(encoder, focus.target.as_ref());
             });
             encode_window_keys(&mut payload, snapshot);
+            encode_recovery(&mut payload, snapshot.recovery.as_ref());
+            payload.optional(snapshot.checkpoint_failure.as_ref(), write_failure);
             if let Response::Edited { target, .. } = response {
                 validate_edit(snapshot, target)?;
                 encode_target_id(&mut payload, target);
@@ -2578,6 +2662,8 @@ pub fn decode_response(bytes: &[u8]) -> Result<Response> {
     let input_locked = decoder.boolean("input locked")?;
     let input_lock = decode_shortcut(&mut decoder)?;
     let mut snapshot = Snapshot {
+        recovery: decode_recovery(&mut decoder)?,
+        checkpoint_failure: decoder.optional("checkpoint failure", decode_failure)?,
         focus,
         released_shortcuts,
         input_locked,
@@ -2672,11 +2758,10 @@ fn encode_workspace_set(encoder: &mut Encoder, snapshot: &Snapshot) {
 fn encode_workspace_info(encoder: &mut Encoder, workspace: &WorkspaceInfo) {
     encoder.string(&workspace.id);
     encoder.optional_string(workspace.persistent_id.as_deref());
-    encoder.boolean(workspace.registration_error.is_some());
-    if let Some(error) = &workspace.registration_error {
-        encoder.string(&error.code);
-        encoder.string(&error.detail);
-    }
+    encoder.optional(workspace.registration_error.as_ref(), |encoder, failure| {
+        encoder.string(&failure.code);
+        encoder.string(&failure.detail);
+    });
     encoder.optional_string(workspace.name.as_deref());
     encoder.count(workspace.tab_count);
     encode_state(encoder, workspace.attention);
@@ -2687,7 +2772,13 @@ fn decode_workspace_info(decoder: &mut Decoder<'_>) -> Result<WorkspaceInfo> {
     Ok(WorkspaceInfo {
         id: decoder.string("workspace id", MAX_ID_BYTES)?,
         persistent_id: decoder.optional_id("persistent id")?,
-        registration_error: decoder.optional("registration error", decode_failure)?,
+        registration_error: decoder.optional("registration error", |decoder| {
+            Ok(Failure {
+                code: decoder.string("failure code", MAX_ID_BYTES)?,
+                detail: decoder.string("failure detail", MAX_DETAIL_BYTES)?,
+                checkpoint: None,
+            })
+        })?,
         name: decoder.optional_string("workspace name", MAX_WORKSPACE_NAME_BYTES)?,
         tab_count: decoder.count("workspace tabs", MAX_TABS)?,
         attention: decode_state(decoder, "workspace attention")?,
@@ -2716,6 +2807,7 @@ fn encode_wire_tab(encoder: &mut Encoder, tab: &Tab) {
     encoder.string(&tab.id);
     encoder.raw(&tab.directory);
     encoder.boolean(tab.pending);
+    encoder.boolean(tab.inert);
     encoder.optional_string(tab.selected_pane.as_deref());
     encoder.optional_string(tab.selected_popup.as_deref());
     encoder.count(tab.panes().count());
@@ -2736,6 +2828,9 @@ fn encode_pane(encoder: &mut Encoder, pane: &Pane) {
     encoder.optional_string(pane.tag.as_deref());
     encoder.boolean(false); // Reserved for close protection.
     encode_attention(encoder, pane.attention.as_ref());
+    encoder.optional(pane.stopped_reason, |encoder, reason| {
+        encoder.byte(reason.wire_tag())
+    });
 }
 
 fn encode_popup(encoder: &mut Encoder, popup: &Popup) {
@@ -2745,6 +2840,12 @@ fn encode_popup(encoder: &mut Encoder, popup: &Popup) {
     encoder.raw(&popup.endpoint);
     encoder.boolean(false); // Reserved for close protection.
     encode_attention(encoder, popup.attention.as_ref());
+    encoder.optional(popup.stopped_reason, |encoder, reason| {
+        encoder.byte(reason.wire_tag())
+    });
+    encoder.boolean(popup.catalog_missing);
+    encoder.optional_string(popup.saved_label.as_deref());
+    encoder.optional(popup.launch_directory.as_deref(), |e, dir| e.raw(dir));
 }
 
 /// A tab's column layout: the column count, then each column's pane count
@@ -2842,6 +2943,7 @@ fn decode_wire_tab(decoder: &mut Decoder<'_>, sessions: &mut usize) -> Result<Wi
     let id = decoder.string("tab id", MAX_ID_BYTES)?;
     let directory = decoder.raw("directory", MAX_DIRECTORY_BYTES)?.to_vec();
     let pending = decoder.boolean("pending tab")?;
+    let inert = decoder.boolean("inert tab")?;
     let selected_pane = decoder.optional_id("selected pane")?;
     let selected_popup = decoder.optional_id("selected popup")?;
     let count = decoder.count("sessions", MAX_SESSIONS - *sessions)?;
@@ -2861,6 +2963,7 @@ fn decode_wire_tab(decoder: &mut Decoder<'_>, sessions: &mut usize) -> Result<Wi
             id,
             directory,
             pending,
+            inert,
             selected_pane,
             selected_popup,
             columns: Vec::new(),
@@ -2888,6 +2991,9 @@ fn decode_pane(decoder: &mut Decoder<'_>) -> Result<Pane> {
         pinned_name: decoder.optional_string("pane name", MAX_PANE_NAME_BYTES)?,
         tag: decoder.optional_string("pane tag", MAX_PANE_NAME_BYTES)?,
         attention: decode_unprotected(decoder)?,
+        stopped_reason: decoder.optional("stopped reason", |decoder| {
+            StoppedReason::from_wire_tag(decoder.byte()?, "stopped reason")
+        })?,
     })
 }
 
@@ -2898,7 +3004,62 @@ fn decode_popup(decoder: &mut Decoder<'_>) -> Result<Popup> {
         session: decoder.string("session id", MAX_ID_BYTES)?,
         endpoint: decoder.raw("endpoint", MAX_ENDPOINT_BYTES)?.to_vec(),
         attention: decode_unprotected(decoder)?,
+        stopped_reason: decoder.optional("stopped reason", |decoder| {
+            StoppedReason::from_wire_tag(decoder.byte()?, "stopped reason")
+        })?,
+        catalog_missing: decoder.boolean("catalog missing")?,
+        saved_label: decoder.optional_string("saved popup label", MAX_LABEL_BYTES)?,
+        launch_directory: decoder.optional("popup directory", |d| {
+            Ok(d.raw("popup directory", MAX_DIRECTORY_BYTES)?.to_vec())
+        })?,
     })
+}
+
+fn validate_recovery(recovery: &Recovery) -> Result<()> {
+    nonempty("recovery code", &recovery.code, MAX_ID_BYTES)?;
+    if recovery.detail.len() > MAX_DETAIL_BYTES {
+        return Err(Error::FieldTooLong {
+            field: "recovery detail",
+            length: recovery.detail.len(),
+        });
+    }
+    if let Some(path) = &recovery.preserved_path {
+        validate_absolute_path("preserved path", path)?;
+    }
+    Ok(())
+}
+
+fn encode_recovery(encoder: &mut Encoder, recovery: Option<&Recovery>) {
+    encoder.optional(recovery, |encoder, recovery| {
+        encoder.byte(recovery.state.wire_tag());
+        write_recovery_detail(encoder, recovery);
+    });
+}
+
+fn write_recovery_detail(encoder: &mut Encoder, recovery: &Recovery) {
+    encoder.string(&recovery.code);
+    encoder.string(&recovery.detail);
+    encoder.optional(recovery.preserved_path.as_deref(), |e, path| e.raw(path));
+}
+
+fn decode_recovery(decoder: &mut Decoder<'_>) -> Result<Option<Recovery>> {
+    decoder.optional("recovery", |decoder| {
+        let state = RecoveryState::from_wire_tag(decoder.byte()?, "recovery state")?;
+        read_recovery_detail(decoder, state)
+    })
+}
+
+fn read_recovery_detail(decoder: &mut Decoder<'_>, state: RecoveryState) -> Result<Recovery> {
+    let recovery = Recovery {
+        state,
+        code: decoder.string("recovery code", MAX_ID_BYTES)?,
+        detail: decoder.string("recovery detail", MAX_DETAIL_BYTES)?,
+        preserved_path: decoder.optional("preserved path", |decoder| {
+            Ok(decoder.raw("preserved path", MAX_DIRECTORY_BYTES)?.to_vec())
+        })?,
+    };
+    validate_recovery(&recovery)?;
+    Ok(recovery)
 }
 
 fn encode_window_keys(encoder: &mut Encoder, snapshot: &Snapshot) {
@@ -3027,6 +3188,23 @@ fn validate_workspace<'a>(
         }
     }
     validate_tabs(tabs.clone(), Some(&entries))?;
+    if snapshot.recovery.is_some() || snapshot.checkpoint_failure.is_some() {
+        for view in tabs.clone() {
+            if view
+                .panes()
+                .any(|pane| !recovery_terminal_id(&pane.session))
+                || view
+                    .tab
+                    .popups
+                    .iter()
+                    .any(|popup| !recovery_terminal_id(&popup.session))
+            {
+                return Err(Error::InvalidSnapshot {
+                    field: "checkpoint terminal",
+                });
+            }
+        }
+    }
     if !tabs.clone().any(|view| view.tab.id == snapshot.active_tab) {
         return Err(Error::InvalidSnapshot {
             field: "active tab",
@@ -3138,6 +3316,11 @@ fn validate_workspace_info(workspace: &WorkspaceInfo) -> Result<()> {
         persistent_identity(id)?;
     }
     if let Some(error) = &workspace.registration_error {
+        if error.checkpoint.is_some() {
+            return Err(Error::InvalidSnapshot {
+                field: "registration error",
+            });
+        }
         identity("failure code", &error.code)?;
         nonempty("failure detail", &error.detail, MAX_DETAIL_BYTES)?;
     }
@@ -3170,8 +3353,13 @@ fn validate_tabs<'a>(
         if !identities.insert(tab.id.as_str()) {
             return Err(Error::InvalidSnapshot { field: "tab id" });
         }
-        if !has_panes && tab.popups.is_empty() {
+        if !has_panes && tab.popups.is_empty() && !tab.inert {
             return Err(Error::InvalidSnapshot { field: "empty tab" });
+        }
+        if tab.inert
+            && (tab.pending || has_panes || tab.popups.iter().any(|p| p.stopped_reason.is_none()))
+        {
+            return Err(Error::InvalidSnapshot { field: "inert tab" });
         }
         if tab.popups.len() > MAX_ENTRIES {
             return Err(Error::InvalidSnapshot { field: "sessions" });
@@ -3207,12 +3395,12 @@ fn validate_tabs<'a>(
         }
         let mut tab_entries = HashSet::new();
         for popup in &tab.popups {
-            if entries.is_none() {
-                entry_id(&popup.entry)?;
-            }
+            validate_saved_popup(popup)?;
+            entry_id(&popup.entry)?;
             // Project shows the tab's Files pair and never has a popup of its own.
-            if entries.is_some_and(|entries| !entries.contains(popup.entry.as_str()))
-                || popup.entry == PROJECT_ENTRY
+            if entries.is_some_and(|entries| {
+                entries.contains(popup.entry.as_str()) == popup.catalog_missing
+            }) || popup.entry == PROJECT_ENTRY
                 || !tab_entries.insert(popup.entry.as_str())
             {
                 return Err(Error::InvalidSnapshot {
@@ -3222,16 +3410,30 @@ fn validate_tabs<'a>(
         }
         let surfaces = view
             .panes()
-            .map(|p| (&p.id, &p.session, &p.endpoint, &p.attention, "p"))
-            .chain(
-                tab.popups
-                    .iter()
-                    .map(|p| (&p.id, &p.session, &p.endpoint, &p.attention, "u")),
-            );
+            .map(|p| {
+                (
+                    &p.id,
+                    &p.session,
+                    &p.endpoint,
+                    &p.attention,
+                    p.stopped_reason,
+                    "p",
+                )
+            })
+            .chain(tab.popups.iter().map(|p| {
+                (
+                    &p.id,
+                    &p.session,
+                    &p.endpoint,
+                    &p.attention,
+                    p.stopped_reason,
+                    "u",
+                )
+            }));
         let mut rollup = None;
-        for (id, session, endpoint, attention, kind) in surfaces {
+        for (id, session, endpoint, attention, stopped, kind) in surfaces {
             typed_id("surface id", id, kind)?;
-            validate_surface_payload(session, endpoint, attention.as_ref())?;
+            validate_surface_payload(session, endpoint, attention.as_ref(), stopped)?;
             if let Some(attention) = attention {
                 rollup = Some(rollup.map_or(attention.state, |state: AttentionState| {
                     state.min(attention.state)
@@ -3239,7 +3441,7 @@ fn validate_tabs<'a>(
             }
             if !identities.insert(id.as_str())
                 || !sessions.insert(session.as_str())
-                || !endpoints.insert(endpoint.as_slice())
+                || (!endpoint.is_empty() && !endpoints.insert(endpoint.as_slice()))
             {
                 return Err(Error::InvalidSnapshot {
                     field: "surface identity",
@@ -3256,7 +3458,33 @@ fn validate_tabs<'a>(
         }
     }
     for pane in tabs.flat_map(TabRef::panes) {
+        if pane.live && pane.stopped_reason.is_some() {
+            return Err(Error::InvalidSnapshot {
+                field: "stopped pane",
+            });
+        }
         validate_pane_label(pane)?;
+    }
+    Ok(())
+}
+
+fn validate_saved_popup(popup: &Popup) -> Result<()> {
+    if let Some(label) = &popup.saved_label {
+        nonempty("saved popup label", label, MAX_LABEL_BYTES)?;
+    }
+    if let Some(dir) = &popup.launch_directory {
+        validate_absolute_path("popup directory", dir)?;
+        if popup.endpoint.len() > MAX_RECOVERED_SOCKET_BYTES {
+            return Err(Error::FieldTooLong {
+                field: "recovered socket",
+                length: popup.endpoint.len(),
+            });
+        }
+    }
+    if popup.catalog_missing && (popup.saved_label.is_none() || popup.launch_directory.is_none()) {
+        return Err(Error::InvalidSnapshot {
+            field: "missing catalog entry",
+        });
     }
     Ok(())
 }
@@ -3265,9 +3493,18 @@ fn validate_surface_payload(
     session: &str,
     endpoint: &[u8],
     attention: Option<&Attention>,
+    stopped: Option<StoppedReason>,
 ) -> Result<()> {
     identity("session id", session)?;
-    validate_endpoint(endpoint)?;
+    if stopped.is_some() {
+        if !endpoint.is_empty() || attention.is_some() {
+            return Err(Error::InvalidSnapshot {
+                field: "stopped endpoint",
+            });
+        }
+    } else {
+        validate_endpoint(endpoint)?;
+    }
     if let Some(attention) = attention {
         validate_attention(attention)?;
     }
@@ -3946,20 +4183,85 @@ fn decode_availability(decoder: &mut Decoder<'_>, field: &'static str) -> Result
     })
 }
 
-fn encode_failure(encoder: &mut Encoder, failure: &Failure) -> Result<()> {
+fn recovery_terminal_id(id: &str) -> bool {
+    id.len() <= MAX_RECOVERY_TERMINAL_BYTES
+        && id.strip_prefix("terminal-").is_some_and(|number| {
+            !number.starts_with('0')
+                && number.bytes().all(|b| b.is_ascii_digit())
+                && number.parse::<u64>().is_ok()
+        })
+}
+
+fn validate_error(failure: &Failure) -> Result<()> {
     identity("failure code", &failure.code)?;
     nonempty("failure detail", &failure.detail, MAX_DETAIL_BYTES)?;
+    if let Some(effect) = &failure.checkpoint {
+        for ids in [&effect.started, &effect.stopped] {
+            validate_sessions(ids)?;
+            if ids.iter().any(|id| !recovery_terminal_id(id)) {
+                return Err(Error::InvalidValue {
+                    field: "checkpoint terminal",
+                });
+            }
+        }
+        validate_sessions(&effect.registrations)?;
+        if effect.registrations.len() > MAX_WORKSPACES
+            || effect.registrations.iter().any(|id| {
+                id.len() != 48
+                    || !id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        {
+            return Err(Error::InvalidValue {
+                field: "checkpoint registration",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn write_failure(encoder: &mut Encoder, failure: &Failure) {
     encoder.string(&failure.code);
     encoder.string(&failure.detail);
+    encoder.optional(failure.checkpoint.as_deref(), |encoder, effect| {
+        encoder.byte(effect.durability.wire_tag());
+        for list in [&effect.started, &effect.stopped, &effect.registrations] {
+            encoder.items(list, |encoder, id| encoder.string(id));
+        }
+    });
+}
+
+fn encode_failure(encoder: &mut Encoder, failure: &Failure) -> Result<()> {
+    validate_error(failure)?;
+    write_failure(encoder, failure);
     Ok(())
 }
 
 fn decode_failure(decoder: &mut Decoder<'_>) -> Result<Failure> {
     let code = decoder.string("failure code", MAX_ID_BYTES)?;
-    identity("failure code", &code)?;
     let detail = decoder.string("failure detail", MAX_DETAIL_BYTES)?;
-    nonempty("failure detail", &detail, MAX_DETAIL_BYTES)?;
-    Ok(Failure { code, detail })
+    let checkpoint = decoder.optional("checkpoint effect", |d| {
+        let durability = Durability::from_wire_tag(d.byte()?, "durability")?;
+        let mut ids = || {
+            d.items("effect targets", MAX_SESSIONS, |d| {
+                d.string("effect target", MAX_ID_BYTES)
+            })
+        };
+        Ok(Box::new(CheckpointEffect {
+            durability,
+            started: ids()?,
+            stopped: ids()?,
+            registrations: ids()?,
+        }))
+    })?;
+    let failure = Failure {
+        code,
+        detail,
+        checkpoint,
+    };
+    validate_error(&failure)?;
+    Ok(failure)
 }
 
 /// A file to edit is an absolute path within the directory bounds.
@@ -4050,6 +4352,12 @@ fn generation_identity(field: &'static str, value: &str) -> Result<()> {
 }
 
 fn validate_snapshot_identity(snapshot: &Snapshot) -> Result<()> {
+    if let Some(recovery) = &snapshot.recovery {
+        validate_recovery(recovery)?;
+    }
+    if let Some(error) = &snapshot.checkpoint_failure {
+        validate_error(error)?;
+    }
     generation_identity("generation", &snapshot.generation)?;
     generation_identity("created build", &snapshot.created_build)?;
     generation_identity("active build", &snapshot.active_build)?;
@@ -4928,6 +5236,7 @@ mod tests {
         let mut state = snapshot();
         state.workspaces[0].persistent_id = None;
         state.workspaces[0].registration_error = Some(Failure {
+            checkpoint: None,
             code: "registry-busy".into(),
             detail: "registration unavailable; recovered terminals remain usable".into(),
         });
@@ -5065,6 +5374,7 @@ mod tests {
     pub(super) fn maximal_pane(n: usize, attention: Option<Attention>) -> Pane {
         let id = largest_local("p", n);
         Pane {
+            stopped_reason: None,
             label: format!("{id}  {}", "🦀".repeat(MAX_PANE_NAME_CHARS)),
             pinned_name: Some("🦀".repeat(MAX_PANE_NAME_CHARS)),
             tag: Some("🦀".repeat(MAX_PANE_NAME_CHARS)),
@@ -5089,6 +5399,7 @@ mod tests {
             ),
             persistent_id: Some(format!("ps-{index:048x}")),
             registration_error: Some(Failure {
+                checkpoint: None,
                 code: "e".repeat(MAX_ID_BYTES),
                 detail: "e".repeat(MAX_DETAIL_BYTES),
             }),
@@ -5114,6 +5425,7 @@ mod tests {
 
     pub(super) fn pane(id: &str) -> Pane {
         Pane {
+            stopped_reason: None,
             label: id.into(),
             pinned_name: None,
             tag: None,
@@ -5127,6 +5439,10 @@ mod tests {
 
     pub(super) fn popup(id: &str, entry: &str) -> Popup {
         Popup {
+            launch_directory: None,
+            saved_label: None,
+            catalog_missing: false,
+            stopped_reason: None,
             id: id.into(),
             entry: entry.into(),
             session: format!("s{id}"),
@@ -5292,6 +5608,7 @@ mod tests {
             }),
         };
         let tab = |id: &str, columns, popups: Vec<Popup>| Tab {
+            inert: false,
             id: id.into(),
             directory: b"/tmp/\xff".to_vec(),
             pending: false,
@@ -5345,6 +5662,8 @@ mod tests {
             record: None,
         });
         Snapshot {
+            checkpoint_failure: None,
+            recovery: None,
             focus: None,
             released_shortcuts: Default::default(),
             input_locked: false,
@@ -5451,6 +5770,8 @@ mod tests {
         payload.string(&snapshot.active_build);
         payload.byte(0); // no window focus in this forged snapshot
         encode_window_keys(&mut payload, snapshot);
+        encode_recovery(&mut payload, snapshot.recovery.as_ref());
+        payload.optional(snapshot.checkpoint_failure.as_ref(), write_failure);
         frame(SNAPSHOT, payload.bytes).unwrap()
     }
 
@@ -5461,9 +5782,9 @@ mod tests {
         snapshot.input_lock.key = "KeyP".into();
         let response = Response::Snapshot(snapshot.clone());
         let bytes = encode_response(&response).unwrap();
-        let tail = bytes.len() - 8;
+        let tail = bytes.len() - 10;
         assert_eq!(
-            &bytes[tail..],
+            &bytes[tail..tail + 8],
             &[1, ALT | SHIFT, 4, 0, b'K', b'e', b'y', b'P']
         );
         assert_eq!(decode_response(&bytes).unwrap(), response);
@@ -5526,7 +5847,7 @@ mod tests {
             let response = Response::Snapshot(snapshot.clone());
             let bytes = encode_response(&response).unwrap();
             assert_eq!(
-                &bytes[bytes.len() - 9..],
+                &bytes[bytes.len() - 11..bytes.len() - 2],
                 &[mask, 0, ALT | SHIFT, 4, 0, b'K', b'e', b'y', b'I']
             );
             assert_eq!(decode_response(&bytes).unwrap(), response);
@@ -6740,6 +7061,8 @@ mod tests {
         }
 
         let snapshot = Response::Snapshot(Snapshot {
+            checkpoint_failure: None,
+            recovery: None,
             focus: None,
             released_shortcuts: Default::default(),
             input_locked: false,
@@ -6772,6 +7095,7 @@ mod tests {
                 }),
             }],
             tabs: vec![Tab {
+                inert: false,
                 id: "t1".into(),
                 directory: b"/tmp".to_vec(),
                 pending: false,
@@ -6847,6 +7171,7 @@ mod tests {
             busy: None,
         });
         let failure = Response::Failure(Failure {
+            checkpoint: None,
             code: "busy".into(),
             detail: "no".into(),
         });
@@ -7017,6 +7342,8 @@ mod tests {
             }),
         };
         Snapshot {
+            checkpoint_failure: None,
+            recovery: None,
             focus: None,
             released_shortcuts: Default::default(),
             input_locked: false,
@@ -7042,6 +7369,7 @@ mod tests {
             },
             entries: Vec::new(),
             tabs: vec![Tab {
+                inert: false,
                 id: "t1".into(),
                 directory: b"/".to_vec(),
                 pending: false,
@@ -7176,7 +7504,7 @@ mod tests {
         snapshot.busy = None;
         let without = hex(&encode_response(&Response::Snapshot(snapshot)).unwrap());
         // Identity, absent focus and window key settings follow the busy list.
-        let identity_at = without.len() - 2 * (111 + 1 + 9);
+        let identity_at = without.len() - 2 * (111 + 1 + 9 + 2);
         assert_eq!(
             &hex(&bytes)[24..],
             format!(
@@ -7288,6 +7616,7 @@ mod tests {
             Err(Error::InvalidKind { value: ENDED })
         );
         let failure = Failure {
+            checkpoint: None,
             code: "busy".into(),
             detail: "no".into(),
         };
@@ -8487,6 +8816,14 @@ mod tests {
         }
     }
 
+    pub(super) fn recovery_fields_bound() -> usize {
+        let diagnostic = 2 + MAX_ID_BYTES + 2 + MAX_DETAIL_BYTES;
+        let recovery = 1 + 1 + diagnostic + 1 + 2 + MAX_DIRECTORY_BYTES;
+        let terminal = 2 + "terminal-".len() + u64::MAX.to_string().len();
+        let effects = 1 + 1 + 6 + 2 * MAX_SESSIONS * terminal + MAX_WORKSPACES * (2 + 48);
+        recovery + 1 + diagnostic + effects
+    }
+
     #[test]
     fn every_legal_snapshot_fits_the_frame_budget() {
         // Bound panes and popups separately; charge selected-popup IDs to popups.
@@ -8526,6 +8863,9 @@ mod tests {
             + 2 * (1 + 2 + MAX_PANE_NAME_BYTES)
             + attention;
         let popup_bytes = 2 * id + entry_id + 2 + MAX_ENDPOINT_BYTES + attention;
+        let pane_bytes = pane_bytes + 2;
+        let popup_bytes =
+            popup_bytes + 2 + 1 + 1 + 2 + MAX_LABEL_BYTES + 1 + 2 + MAX_RECOVERED_SOCKET_BYTES;
         let surface = pane_bytes.max(popup_bytes + id);
         let upper_bound = HEADER_BYTES
             + 2
@@ -8565,7 +8905,13 @@ mod tests {
             + 2
             + MAX_BUSY_TERMINALS * (4 * id + 1 + 2 + MAX_PANE_LABEL_BYTES)
             + 2;
-        let upper_bound = upper_bound + 111 + 3 + MAX_TARGET_BYTES;
+        let upper_bound = upper_bound + 111 + 3 + MAX_TARGET_BYTES + MAX_TABS;
+        // Recovery diagnostics address canonical terminal-N identities, whose
+        // shorter per-slot bound leaves room for the affected IDs and paths.
+        let recovery_bound = upper_bound
+            - MAX_SESSIONS * (MAX_ID_BYTES - MAX_RECOVERY_TERMINAL_BYTES)
+            + recovery_fields_bound();
+        let upper_bound = (upper_bound + 2).max(recovery_bound);
         assert!(upper_bound <= MAX_MESSAGE_BYTES, "{upper_bound}");
 
         for all_panes in [false, true] {
@@ -8609,6 +8955,10 @@ mod tests {
                         .map(|i| {
                             let n = t * per_tab + i;
                             Popup {
+                                launch_directory: None,
+                                saved_label: None,
+                                catalog_missing: false,
+                                stopped_reason: None,
                                 id: largest_local("u", n),
                                 entry: state.entries[i].id.clone(),
                                 session: padded_name("s", n, MAX_ID_BYTES),
@@ -8618,6 +8968,7 @@ mod tests {
                         })
                         .collect();
                     Tab {
+                        inert: false,
                         id: largest_local("t", t),
                         directory: vec![b'/'; MAX_DIRECTORY_BYTES],
                         pending: false,

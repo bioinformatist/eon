@@ -314,6 +314,7 @@ fn rapid_sessions_key_confirms_the_exact_picker_before_its_first_paint() {
                 workspace::Response::Snapshot(opened.clone())
             } else {
                 workspace::Response::Failure(workspace::Failure {
+                    checkpoint: None,
                     code: "popup-start".into(),
                     detail: "test refused the opening".into(),
                 })
@@ -1124,6 +1125,8 @@ fn structural_shortcuts_do_not_repeat_and_popup_focus_is_explicit() {
         true
     ));
     let mut snapshot = Snapshot {
+        checkpoint_failure: None,
+        recovery: None,
         focus: None,
         released_shortcuts: Default::default(),
         input_locked: false,
@@ -1149,6 +1152,7 @@ fn structural_shortcuts_do_not_repeat_and_popup_focus_is_explicit() {
         },
         entries: vec![],
         tabs: vec![Tab {
+            inert: false,
             id: "t1".into(),
             directory: b"/tmp".to_vec(),
             pending: true,
@@ -1266,6 +1270,8 @@ fn attention_inbox_keeps_the_queue_filter_and_entry_across_refreshes() {
         Some(AttentionInboxCommand::Toggle)
     );
     let mut snapshot = Snapshot {
+        checkpoint_failure: None,
+        recovery: None,
         focus: None,
         released_shortcuts: Default::default(),
         input_locked: false,
@@ -1299,6 +1305,7 @@ fn attention_inbox_keeps_the_queue_filter_and_entry_across_refreshes() {
         tabs: ["t3", "t2"]
             .into_iter()
             .map(|id| Tab {
+                inert: false,
                 id: id.into(),
                 directory: b"/work/site".to_vec(),
                 pending: false,
@@ -1307,6 +1314,7 @@ fn attention_inbox_keeps_the_queue_filter_and_entry_across_refreshes() {
                 columns: vec![eon_workspace_protocol::current::Column {
                     expanded: id.replace('t', "p"),
                     panes: vec![eon_workspace_protocol::current::Pane {
+                        stopped_reason: None,
                         id: id.replace('t', "p"),
                         label: id.replace('t', "p"),
                         pinned_name: None,

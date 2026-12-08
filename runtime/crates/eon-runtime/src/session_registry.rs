@@ -102,6 +102,7 @@ impl Failure {
             detail = crate::workspace::inline_text(&detail);
         }
         ControlFailure {
+            checkpoint: None,
             code: if self.publication == Publication::Uncertain {
                 "registry-uncertain"
             } else if self.busy {

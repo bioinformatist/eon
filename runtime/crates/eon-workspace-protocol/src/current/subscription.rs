@@ -55,9 +55,11 @@ pub enum EventKind {
     Attention,
     Queue,
     Busy,
+    Recovery,
+    Checkpoint,
 }
 
-const EVENT_KINDS: [EventKind; 7] = [
+const EVENT_KINDS: [EventKind; 9] = [
     EventKind::Workspace,
     EventKind::Tab,
     EventKind::Pane,
@@ -65,6 +67,8 @@ const EVENT_KINDS: [EventKind; 7] = [
     EventKind::Attention,
     EventKind::Queue,
     EventKind::Busy,
+    EventKind::Recovery,
+    EventKind::Checkpoint,
 ];
 
 /// What a subscription admits. Different fields combine with AND, entries
@@ -108,6 +112,8 @@ pub struct QueueItem {
 /// A snapshot's state apart from its tabs, which follow in `TABS` messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WindowSnapshot {
+    pub recovery: Option<super::Recovery>,
+    pub checkpoint_failure: Option<super::Failure>,
     pub created_build: String,
     pub active_build: String,
     pub workspaces: Vec<WorkspaceEntry>,
@@ -193,6 +199,8 @@ pub struct ColumnOrder {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Change {
+    RecoveryDegraded(super::Recovery),
+    CheckpointFailed(super::Failure),
     Workspace {
         change: WorkspaceChange,
         workspace: WorkspaceEntry,
@@ -252,6 +260,8 @@ impl Change {
             Self::Attention { .. } => EventKind::Attention,
             Self::Queue(_) => EventKind::Queue,
             Self::Busy { .. } => EventKind::Busy,
+            Self::RecoveryDegraded(_) => EventKind::Recovery,
+            Self::CheckpointFailed(_) => EventKind::Checkpoint,
         }
     }
 }
@@ -436,6 +446,12 @@ fn validate_queue(queue: &[QueueItem]) -> Result<()> {
 }
 
 fn validate_snapshot(snapshot: &WindowSnapshot) -> Result<()> {
+    if let Some(error) = &snapshot.checkpoint_failure {
+        super::validate_error(error)?;
+    }
+    if let Some(recovery) = &snapshot.recovery {
+        super::validate_recovery(recovery)?;
+    }
     generation_identity("created build", &snapshot.created_build)?;
     generation_identity("active build", &snapshot.active_build)?;
     let workspaces = &snapshot.workspaces;
@@ -554,6 +570,8 @@ fn encode_snapshot(encoder: &mut Encoder, snapshot: &WindowSnapshot) {
     encoder.count(snapshot.tab_messages);
     encoder.string(&snapshot.created_build);
     encoder.string(&snapshot.active_build);
+    super::encode_recovery(encoder, snapshot.recovery.as_ref());
+    encoder.optional(snapshot.checkpoint_failure.as_ref(), super::write_failure);
 }
 
 fn decode_snapshot(decoder: &mut Decoder<'_>) -> Result<WindowSnapshot> {
@@ -564,6 +582,8 @@ fn decode_snapshot(decoder: &mut Decoder<'_>) -> Result<WindowSnapshot> {
         tab_messages: decoder.count("tab messages", MAX_WORKSPACES)?,
         created_build: decoder.string("created build", 35)?,
         active_build: decoder.string("active build", 35)?,
+        recovery: super::decode_recovery(decoder)?,
+        checkpoint_failure: decoder.optional("checkpoint failure", super::decode_failure)?,
     })
 }
 
@@ -612,14 +632,25 @@ fn validate_order(change: TabChange, tab: &str, tabs: Option<&Vec<String>>) -> R
 
 fn validate_pane(pane: &Pane) -> Result<()> {
     typed_id("surface id", &pane.id, "p")?;
-    validate_surface_payload(&pane.session, &pane.endpoint, pane.attention.as_ref())?;
+    validate_surface_payload(
+        &pane.session,
+        &pane.endpoint,
+        pane.attention.as_ref(),
+        pane.stopped_reason,
+    )?;
     validate_pane_label(pane)
 }
 
 fn validate_popup(popup: &Popup) -> Result<()> {
     typed_id("surface id", &popup.id, "u")?;
+    super::validate_saved_popup(popup)?;
     entry_id(&popup.entry)?;
-    validate_surface_payload(&popup.session, &popup.endpoint, popup.attention.as_ref())
+    validate_surface_payload(
+        &popup.session,
+        &popup.endpoint,
+        popup.attention.as_ref(),
+        popup.stopped_reason,
+    )
 }
 
 /// Checks a pane event's `columns`, and its pane's `column` and `expanded`
@@ -736,6 +767,13 @@ fn validate_change(change: &Change) -> Result<()> {
             Ok(())
         }
         Change::Queue(queue) => validate_queue(queue),
+        Change::RecoveryDegraded(r) if r.state == super::RecoveryState::Degraded => {
+            super::validate_recovery(r)
+        }
+        Change::RecoveryDegraded(_) => Err(Error::InvalidValue {
+            field: "degraded recovery",
+        }),
+        Change::CheckpointFailed(f) => super::validate_error(f),
         Change::Busy { target, busy, name } => match name {
             Some(name) if *busy => validate_busy_terminal(target, name),
             None if !*busy => validate_target(target),
@@ -818,6 +856,8 @@ fn encode_change(encoder: &mut Encoder, change: &Change) -> Result<()> {
                 encoder.boolean(true);
             }
         }
+        Change::RecoveryDegraded(r) => super::write_recovery_detail(encoder, r),
+        Change::CheckpointFailed(f) => super::write_failure(encoder, f),
         Change::Queue(queue) => encode_queue(encoder, queue),
         Change::Busy { target, busy, name } => {
             encode_target(encoder, target);
@@ -910,6 +950,11 @@ fn decode_change(decoder: &mut Decoder<'_>) -> Result<Change> {
                 return Err(Error::InvalidValue { field: "closed" });
             },
         },
+        EventKind::Recovery => Change::RecoveryDegraded(super::read_recovery_detail(
+            decoder,
+            super::RecoveryState::Degraded,
+        )?),
+        EventKind::Checkpoint => Change::CheckpointFailed(super::decode_failure(decoder)?),
         EventKind::Queue => Change::Queue(decode_queue(decoder)?),
         EventKind::Busy => Change::Busy {
             target: decode_target(decoder)?,
@@ -1095,6 +1140,7 @@ pub(super) mod tests {
 
     fn tab(id: &str, panes: &[&str]) -> Tab {
         Tab {
+            inert: false,
             id: id.into(),
             directory: b"/".to_vec(),
             pending: false,
@@ -1152,6 +1198,8 @@ pub(super) mod tests {
 
     fn window_snapshot() -> WindowSnapshot {
         WindowSnapshot {
+            checkpoint_failure: None,
+            recovery: None,
             created_build: "g1-00000000000000000000000000000001".into(),
             active_build: "g1-00000000000000000000000000000001".into(),
             workspaces: vec![entry(
@@ -1256,6 +1304,7 @@ pub(super) mod tests {
             SubscriptionMessage::End(End::TargetsGone),
             SubscriptionMessage::End(End::TooSlow),
             SubscriptionMessage::Failure(Failure {
+                checkpoint: None,
                 code: "subscriber-limit".into(),
                 detail: "a supervisor serves at most 32 subscribers".into(),
             }),
@@ -1275,6 +1324,7 @@ pub(super) mod tests {
         let mut failed = entry("s2", "0123456789abcdef0123456789abcdef0000000000000002", 1);
         failed.workspace.persistent_id = None;
         failed.workspace.registration_error = Some(Failure {
+            checkpoint: None,
             code: "registry-busy".into(),
             detail: "held".into(),
         });
@@ -1464,7 +1514,7 @@ pub(super) mod tests {
         // The tail is: kind count, kind, state count, state, resume flag.
         let tail = base.len() - 7;
         assert_eq!(hex(&base[tail..]), "010006010007".to_string() + "00");
-        for (offset, value) in [(2, 7), (5, 0), (5, 8), (6, 2)] {
+        for (offset, value) in [(2, 9), (5, 0), (5, 8), (6, 2)] {
             let mut forged = base.clone();
             forged[tail + offset] = value;
             assert!(decode_request(&forged).is_err(), "{offset} {value}");
@@ -1536,6 +1586,7 @@ pub(super) mod tests {
         let mut snapshot = window_snapshot();
         snapshot.workspaces[0].workspace.persistent_id = None;
         snapshot.workspaces[0].workspace.registration_error = Some(Failure {
+            checkpoint: None,
             code: "registry-busy".into(),
             detail: "held".into(),
         });
@@ -1888,7 +1939,7 @@ pub(super) mod tests {
         }))
         .unwrap();
         for (offset, value) in [
-            (HEADER_BYTES + 8, 7),
+            (HEADER_BYTES + 8, 9),
             (busy.len() - 2, 2),
             (busy.len() - 1, 2),
         ] {
@@ -1904,6 +1955,7 @@ pub(super) mod tests {
         let mut failed = confirmed.clone();
         failed.workspace.persistent_id = None;
         failed.workspace.registration_error = Some(Failure {
+            checkpoint: None,
             code: "registry-busy".into(),
             detail: "held".into(),
         });
@@ -2055,6 +2107,16 @@ pub(super) mod tests {
             + attention_bytes;
         let popup_bytes =
             id + 2 + MAX_ENTRY_ID_BYTES + id + 2 + MAX_ENDPOINT_BYTES + attention_bytes;
+        let pane_bytes = pane_bytes + 2;
+        let popup_bytes = popup_bytes
+            + 2
+            + 1
+            + 1
+            + 2
+            + super::super::MAX_LABEL_BYTES
+            + 1
+            + 2
+            + super::super::MAX_RECOVERED_SOCKET_BYTES;
         let surface = pane_bytes.max(popup_bytes);
         // A tab's layout and own fields.
         let tab_bytes =
@@ -2084,6 +2146,8 @@ pub(super) mod tests {
         // A window holds one tab per terminal, so its tabs cannot share one
         // frame: hence one TABS message per workspace.
         assert!(MAX_SESSIONS * (tab_bytes + surface) > MAX_MESSAGE_BYTES);
+        let snapshot_bytes = snapshot_bytes + super::super::tests::recovery_fields_bound() + 2 * 37;
+        let tab_bytes = tab_bytes + 1;
         let tabs_bound = HEADER_BYTES + id + 2 + MAX_TABS * tab_bytes + MAX_SESSIONS * surface;
         let subscribed_bound =
             HEADER_BYTES + id + 8 + id + 1 + id + 1 + target_bytes + 1 + snapshot_bytes;
@@ -2095,7 +2159,8 @@ pub(super) mod tests {
             event_head + 1 + 2 * id + pane_bytes + 2 + 2 + MAX_COLUMNS * 4 + MAX_SESSIONS * id;
         let queue_event_bound = event_head + queue_bytes;
         let other_event_bound = event_head
-            + (1 + workspace_bytes)
+            + super::super::tests::recovery_fields_bound()
+                .max(1 + workspace_bytes)
                 .max(1 + 2 * id + popup_bytes + 1)
                 .max(target_bytes + 1 + attention_bytes)
                 .max(target_bytes + 1 + 1 + 2 + MAX_PANE_LABEL_BYTES);
@@ -2124,6 +2189,7 @@ pub(super) mod tests {
                 })
                 .collect();
             Tab {
+                inert: false,
                 id: largest_local("t", t),
                 directory: vec![b'/'; MAX_DIRECTORY_BYTES],
                 pending: false,
@@ -2164,6 +2230,8 @@ pub(super) mod tests {
             terminal: padded_name("s", n, MAX_ID_BYTES),
         };
         let snapshot = WindowSnapshot {
+            checkpoint_failure: None,
+            recovery: None,
             created_build: "g1-00000000000000000000000000000001".into(),
             active_build: "g1-00000000000000000000000000000001".into(),
             workspaces: (1..=MAX_WORKSPACES)

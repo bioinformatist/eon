@@ -5,7 +5,7 @@ use super::{
     managed_environment, platform,
     private_file::{self, Access, Kind, PrivateLock, owned},
     supervisor::{
-        LaunchMode, SESSION_CLEANUP_TIMEOUT, effective_uid, request_id, status_code, stop,
+        LaunchMode, SESSION_CLEANUP_TIMEOUT, effective_uid, status_code, stop,
         validate_private_directory,
     },
 };
@@ -148,7 +148,7 @@ impl ReadyClaim {
                 self.path.display()
             ));
         }
-        cleanup_record_with(&self.path, self.object, true, || {})
+        cleanup_record_with(&self.path, self.object, true, PairCleanup::WithRecord, || {})
     }
 }
 
@@ -573,14 +573,24 @@ pub(super) fn settle_pending_pair(endpoint: &Path) -> Result<(), String> {
     }
 }
 
-fn cleanup_record(path: &Path, expected: ObjectIdentity) -> Result<(), String> {
-    cleanup_record_with(path, expected, false, || {})
+#[derive(Clone, Copy)]
+enum PairCleanup {
+    WithRecord,
+    RecoverySweep,
+}
+fn cleanup_record(
+    path: &Path,
+    expected: ObjectIdentity,
+    pair_cleanup: PairCleanup,
+) -> Result<(), String> {
+    cleanup_record_with(path, expected, false, pair_cleanup, || {})
 }
 
 fn cleanup_record_with(
     path: &Path,
     expected: ObjectIdentity,
     locked: bool,
+    pair_cleanup: PairCleanup,
     before_unlink: impl FnOnce(),
 ) -> Result<(), String> {
     let shown = path.display();
@@ -600,7 +610,9 @@ fn cleanup_record_with(
     }
     // Remove ancillary pair artifacts before deleting the record so a retry
     // after a cleanup failure never loses a known terminal outcome.
-    if let Some(endpoint) = path.as_os_str().as_bytes().strip_suffix(b".record") {
+    if let PairCleanup::WithRecord = pair_cleanup
+        && let Some(endpoint) = path.as_os_str().as_bytes().strip_suffix(b".record")
+    {
         let endpoint = Path::new(OsStr::from_bytes(endpoint));
         super::pair::terminal_ended(endpoint)?;
         settle_pending_pair(endpoint)?;
@@ -651,10 +663,11 @@ fn retire_dead_run(
     identity: &LiveIdentity,
     child: Option<&mut Child>,
     deadline: Instant,
+    pair_cleanup: PairCleanup,
 ) -> Result<Option<ProcessOutcome>, WaitError> {
     remove_dead_endpoints(identity)?;
     let host_outcome = reap_child_process(child, identity, deadline)?;
-    cleanup_record(record, object)?;
+    cleanup_record(record, object, pair_cleanup)?;
     Ok(host_outcome)
 }
 
@@ -663,6 +676,7 @@ fn remove_dead_endpoints(identity: &LiveIdentity) -> Result<(), String> {
     remove_dead_endpoint(&identity.management)
 }
 
+#[cfg(test)]
 pub(super) fn recover_sessions(
     runtime: &Path,
     mode: LaunchMode,
@@ -670,28 +684,31 @@ pub(super) fn recover_sessions(
     orbit_logs: Option<&Path>,
     deadline: Instant,
 ) -> Result<(Vec<RunningSession>, bool), String> {
-    let mut scan = Scan::default();
-    let candidates = discover(runtime, mode, generation, &[], deadline, &mut scan, |_| {})?;
+    let (candidates, scan) = startup_candidates(runtime, mode, generation, deadline)?;
+    let sessions = acquire_runs(candidates, orbit_logs, deadline)?;
+    settle_recovered_sessions(runtime, sessions, deadline, mode, false, scan)
+}
+
+pub(super) fn settle_recovered_sessions(
+    runtime: &Path,
+    sessions: Vec<RunningSession>,
+    deadline: Instant,
+    mode: LaunchMode,
+    retain_picker: bool,
+    scan: Scan,
+) -> Result<(Vec<RunningSession>, bool), String> {
     // A pending tab's pair is stopped, never adopted as a pane (EON-C18); a
     // committed tab's Files carries no marker and recovers as a pane.
-    let (pairs, adoptable): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|candidate| {
-        fs::symlink_metadata(pending_pair_marker(&candidate.endpoint)).is_ok()
+    let (pairs, sessions): (Vec<_>, Vec<_>) = sessions.into_iter().partition(|session| {
+        !retain_picker
+            && fs::symlink_metadata(pending_pair_marker(&session.endpoint))
+                .is_ok_and(|metadata| owned(&metadata, Kind::File))
     });
-    if adoptable.len() > MAX_SESSIONS {
-        return Err(format!(
-            "terminal runtime {} has {} live runs, exceeding the {MAX_SESSIONS}-terminal recovery limit",
-            runtime.display(),
-            adoptable.len(),
-        ));
-    }
-    // Acquire both before stopping any pair so a lease failure stops nothing.
-    let sessions = acquire_runs(adoptable, orbit_logs, deadline)?;
-    let pairs = acquire_runs(pairs, orbit_logs, deadline)?;
     let recovered_pair = !pairs.is_empty();
     let fixed = sessions.is_empty() && (mode == LaunchMode::Terminal || recovered_pair);
     // These starts must claim terminal-1 even while its old host finishes exiting.
     if fixed && let Some(object) = scan.first {
-        cleanup_record(&runtime.join("orbit.sock.record"), object)?;
+        cleanup_record(&runtime.join("orbit.sock.record"), object, scan.pair_cleanup())?;
     }
     for mut pair in pairs {
         pair.reap = Reap::Startup(fixed && pair.number == 1);
@@ -715,16 +732,27 @@ pub(super) fn recover_sessions(
         if scan.pending.contains(&path) {
             continue;
         }
-        if path.as_os_str().as_bytes().ends_with(b".sock.pending") {
-            fs::remove_file(&path).map_err(|error| {
-                format!(
-                    "cannot remove stale pending pair marker {}: {error}",
-                    path.display()
-                )
-            })?;
-        }
-        if let Some((endpoint, kind)) = crate::pair::marker_endpoint(&path)
+        let canonical = |endpoint: &Path| {
+            endpoint.extension() == Some(OsStr::new("sock"))
+                && endpoint
+                    .file_stem()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|stem| {
+                        session_number(stem).is_some() || (!retain_picker && stem == "orbit")
+                    })
+        };
+        if let Some(endpoint) = path.as_os_str().as_bytes().strip_suffix(b".pending")
+            && canonical(Path::new(OsStr::from_bytes(endpoint)))
+        {
+            if fs::symlink_metadata(&path).is_ok_and(|metadata| owned(&metadata, Kind::File)) {
+                settle_pending_pair(Path::new(OsStr::from_bytes(endpoint)))?;
+            }
+        } else if let Some((endpoint, kind)) = crate::pair::marker_endpoint(&path)
+            && canonical(&endpoint)
             && (kind == crate::pair::MarkerKind::Pending || !live.contains(&endpoint))
+            // The quick-search producer uses the ordinary file creation mode and umask.
+            && fs::symlink_metadata(&path)
+                .is_ok_and(|metadata| metadata.is_file() && metadata.uid() == effective_uid())
         {
             crate::pair::remove_marker(&path)?;
         }
@@ -775,10 +803,28 @@ pub(super) fn untracked_runs(
 }
 
 #[derive(Default)]
-struct Scan {
+pub(super) struct Scan {
     stop: bool,
     first: Option<ObjectIdentity>,
-    pending: HashSet<PathBuf>,
+    pub(super) pending: HashSet<PathBuf>,
+    recovery: bool,
+}
+
+impl Scan {
+    fn pair_cleanup(&self) -> PairCleanup {
+        if self.recovery { PairCleanup::RecoverySweep } else { PairCleanup::WithRecord }
+    }
+}
+
+pub(super) fn startup_candidates(
+    runtime: &Path,
+    mode: LaunchMode,
+    generation: &str,
+    deadline: Instant,
+) -> Result<(Vec<ManagedCandidate>, Scan), String> {
+    let mut scan = Scan { recovery: mode == LaunchMode::Workspace, ..Scan::default() };
+    let candidates = discover(runtime, mode, generation, &[], deadline, &mut scan, |_| {})?;
+    Ok((candidates, scan))
 }
 
 /// Reconciles an ended run's tombstone by waiting for its endpoints to go,
@@ -804,7 +850,7 @@ fn reconcile_tombstone(
         .map_err(failure)?;
     if !scan.stop {
         if !host_exit_pending(&tombstone.identity)? {
-            return cleanup_record(record_path, object);
+            return cleanup_record(record_path, object, scan.pair_cleanup());
         }
         if number == 1 {
             scan.first = Some(object);
@@ -812,7 +858,7 @@ fn reconcile_tombstone(
         return Ok(());
     }
     reap_untracked_child(&tombstone.identity, deadline).map_err(failure)?;
-    cleanup_record(record_path, object)
+    cleanup_record(record_path, object, scan.pair_cleanup())
 }
 
 // Only a busy lock on an empty private inode distinguishes a pending start
@@ -895,7 +941,8 @@ fn reconcile_if_ended(
             if !recorded_process_is_dead(identity)? {
                 return Ok(false);
             }
-            retire_dead_run(record_path, object, identity, None, deadline).map_err(wait_error)?;
+            retire_dead_run(record_path, object, identity, None, deadline, scan.pair_cleanup())
+                .map_err(wait_error)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -2677,6 +2724,7 @@ impl From<String> for StartFailure {
 
 #[expect(clippy::too_many_arguments, reason = "borrow wait and failure state")]
 pub(super) fn start_orbit(
+    run_id: &str,
     inputs: &Inputs,
     config: &Path,
     socket: &Path,
@@ -2705,14 +2753,13 @@ pub(super) fn start_orbit(
             management.display()
         ).into());
     }
-    let run_id = format!("run-{}", request_id());
     let record_path = artifact_path(socket, ".record");
     let mut orbit_command = orbit_command(
         inputs,
         config,
         socket,
         session_id,
-        &run_id,
+        run_id,
         component_generation,
         directory,
         child,
@@ -2730,6 +2777,8 @@ pub(super) fn start_orbit(
                 (Stdio::null(), None)
             });
     orbit_command.stderr(orbit_stderr);
+    #[cfg(test)]
+    crate::supervisor::durability::tests::crash_start_at("before-record");
     let claim = ReadyClaim::create(&record_path).map_err(|error| {
         let tail = if launch_record_remains(socket) {
             "; a new terminal takes another number while this launch record remains"
@@ -2738,6 +2787,8 @@ pub(super) fn start_orbit(
         };
         format!("{error}; command was not started by this request{tail}")
     })?;
+    #[cfg(test)]
+    crate::supervisor::durability::tests::crash_start_at("empty-record");
     let (send, receive) = mpsc::sync_channel(0);
     let (cancel, cancelled) = mpsc::channel::<ReadyClaim>();
     let (retain, pending) = mpsc::channel();
@@ -2745,7 +2796,7 @@ pub(super) fn start_orbit(
         session_id.to_owned(),
         component_generation.to_owned(),
         socket.to_owned(),
-        run_id.clone(),
+        run_id.to_owned(),
     );
     #[cfg(test)]
     let stall = crate::start_pump::tests::stall(true);
@@ -2883,7 +2934,7 @@ pub(super) fn start_orbit(
                     let (number, endpoint) = validate_management_identity(
                         &identity,
                         component_generation,
-                        Some(&run_id),
+                        Some(run_id),
                         true,
                     )?;
                     if identity.session_id != session_id || endpoint != socket {
@@ -2974,7 +3025,7 @@ pub(super) fn start_orbit(
             let error = match rollback_unleased_orbit(
                 &mut orbit,
                 &claim,
-                (&run_id, component_generation, socket),
+                (run_id, component_generation, socket),
                 SESSION_CLEANUP_TIMEOUT,
                 wait,
             ) {
@@ -2986,7 +3037,7 @@ pub(super) fn start_orbit(
                         child: orbit,
                         claim,
                         terminal: session_id.into(),
-                        run_id,
+                        run_id: run_id.to_owned(),
                         generation: component_generation.into(),
                         socket: socket.into(),
                         exited: false,
@@ -3096,7 +3147,13 @@ fn retire_exited_start(
 ) -> Result<(), String> {
     if claim.retains_path()? {
         claim.lock_for_rollback(Instant::now(), &mut |_| {})?;
-        return cleanup_record_with(&claim.path, claim.object, true, || {});
+        return cleanup_record_with(
+            &claim.path,
+            claim.object,
+            true,
+            PairCleanup::WithRecord,
+            || {},
+        );
     }
     let Some(RecordSnapshot { object, record }) = read_management_record(&claim.path)? else {
         return Ok(());
@@ -3127,7 +3184,7 @@ fn retire_exited_start(
             _ => remove_dead_endpoint(endpoint)?,
         }
     }
-    cleanup_record(&claim.path, object)
+    cleanup_record(&claim.path, object, PairCleanup::WithRecord)
 }
 
 pub(super) fn validate_terminal_directory(runtime: &Path, directory: &Path) -> Result<(), String> {
@@ -3415,6 +3472,7 @@ fn wait_and_finalize_tombstone(
                         &identity,
                         session.child.as_mut(),
                         deadline,
+                        PairCleanup::WithRecord,
                     )?;
                     return Ok(owner_lost(session, reason, host_outcome)?);
                 }
@@ -3445,7 +3503,7 @@ fn wait_and_finalize_tombstone(
         }
     };
     if !defer {
-        cleanup_record(&session.record, record_object)?;
+        cleanup_record(&session.record, record_object, PairCleanup::WithRecord)?;
     }
     let end = SessionEnd::Managed(reason, outcome);
     session.finished = Some(end);
@@ -4454,7 +4512,7 @@ pub(crate) mod tests {
 
     #[test]
     fn discovery_reaps_untracked_ended_children_before_removing_records() {
-        let root = TempDir::new();
+        let root = TempDir::private();
         for reason in [
             Some(TerminationReason::NaturalExit),
             Some(TerminationReason::ExplicitStop),
@@ -4543,11 +4601,15 @@ pub(crate) mod tests {
                 assert!(record.exists(), "wrong identity retired its record");
                 fs::write(&record, management::encode_record(&value).unwrap()).unwrap();
             }
-            let sessions = super::acquire_generation_sessions(
+            let pending_pair = super::pending_pair_marker(&endpoint);
+            fs::write(&pending_pair, b"keep").unwrap();
+            fs::set_permissions(&pending_pair, fs::Permissions::from_mode(0o644)).unwrap();
+            let quick = crate::pair::marker(&endpoint);
+            fs::write(&quick, b"expired").unwrap();
+            let (sessions, _) = super::recover_sessions(
                 &root,
                 super::LaunchMode::Workspace,
                 "g1-00000000000000000000000000000001",
-                &[],
                 None,
                 deadline,
             )
@@ -4560,6 +4622,9 @@ pub(crate) mod tests {
                 reaped,
                 "discovery removed {reason:?} record without reaping its child"
             );
+            assert_eq!(fs::read(&pending_pair).unwrap(), b"keep");
+            assert!(!quick.exists());
+            fs::remove_file(pending_pair).unwrap();
         }
     }
 
@@ -6033,6 +6098,7 @@ pub(crate) mod tests {
         inputs.orbit = orbit.into();
         let log = DiagnosticLog::open_in(Ok(runtime.join("launch-logs")), "g1-test", "eon");
         super::start_orbit(
+            &crate::supervisor::new_run_id(),
             &inputs,
             runtime,
             &crate::workspace::terminal_endpoint(runtime, number),
@@ -6570,15 +6636,25 @@ pub(crate) mod tests {
             let expected = claim.object;
             claim.file.try_lock().unwrap();
             if !marked {
-                assert!(super::cleanup_record(&record, expected).is_err() && record.exists());
+                assert!(
+                    super::cleanup_record(&record, expected, super::PairCleanup::WithRecord)
+                        .is_err()
+                        && record.exists()
+                );
                 claim.file.unlock().unwrap();
             }
             let (mut res, mut after) = ((true, String::new()), None);
-            let cleanup = super::cleanup_record_with(&record, expected, marked, || {
-                res = run(&socket);
-                let m = fs::symlink_metadata(&record).ok();
-                after = m.as_ref().map(super::object_identity);
-            });
+            let cleanup = super::cleanup_record_with(
+                &record,
+                expected,
+                marked,
+                super::PairCleanup::WithRecord,
+                || {
+                    res = run(&socket);
+                    let m = fs::symlink_metadata(&record).ok();
+                    after = m.as_ref().map(super::object_identity);
+                },
+            );
             assert!(cleanup.is_ok() && after == Some(expected) && !record.exists());
             assert!(!res.0 && res.1.contains(&busy), "{}", res.1);
             if !marked {
@@ -6621,6 +6697,7 @@ pub(crate) mod tests {
         inputs.orbit = launcher;
         let log = DiagnosticLog::open_in(Ok(root.join("launch-logs")), "g1-test", "eon");
         let error = super::start_orbit(
+            &crate::supervisor::new_run_id(),
             &inputs,
             &root,
             &root.join("orbit.sock"),

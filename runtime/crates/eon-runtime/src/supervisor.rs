@@ -23,7 +23,7 @@ use super::{
     session_registry::{self, Registration, Registry},
     sessions::{
         self, AttachName, ManagedCandidate, RunningSession, TAB_VARIABLE, TERMINAL_VARIABLE,
-        acquire_for_stop, acquire_runs, bound_io, name_presentation, recover_sessions,
+        acquire_for_stop, acquire_runs, bound_io, name_presentation, 
         session_finished_at, session_finished_within, start_orbit, stop_managed_sessions,
         untracked_runs,
     },
@@ -68,6 +68,10 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+mod checkpoint_service;
+pub(crate) mod durability;
+mod recovery;
+mod structural;
 mod update;
 pub(crate) use update::{
     RESUME_UPDATE, VALIDATE_UPDATE_TARGET, resume_update, validate_update_target,
@@ -101,6 +105,10 @@ pub(super) fn request_id() -> String {
         .unwrap_or_default()
         .as_nanos();
     format!("{}-{nanos}-{sequence}", std::process::id())
+}
+
+pub(super) fn new_run_id() -> String {
+    format!("run-{}", request_id())
 }
 
 #[cfg(test)]
@@ -407,6 +415,31 @@ pub(super) fn launch_current(
                             continue;
                         };
                         identity.require_build(&build)?;
+                    }
+                    prepare_runtime(&runtime)?;
+                    if mode == LaunchMode::Workspace
+                        && !lifecycle_lock.created
+                        && !super::generation::recovery_stop::prepare_reuse(&runtime)?
+                    {
+                        drop(lifecycle_lock);
+                        drop(namespace_lock);
+                        #[cfg(test)]
+                        if let Some(path) = env::var_os("EON_TEST_R9_LAUNCH_GATE") {
+                            let mut peer = UnixStream::connect(path).unwrap();
+                            peer.set_read_timeout(Some(Duration::from_secs(30)))
+                                .unwrap();
+                            peer.write_all(generation.as_bytes()).unwrap();
+                            peer.read_exact(&mut [0]).unwrap();
+                        }
+                        let deadline = missing_deadline.get_or_insert_with(|| {
+                            Instant::now()
+                                + SESSION_CLEANUP_TIMEOUT.saturating_add(Duration::from_secs(1))
+                        });
+                        if Instant::now() >= *deadline {
+                            return Err("timed out waiting for Stop reservation".into());
+                        }
+                        thread::sleep(Duration::from_millis(25));
+                        continue;
                     }
                     break (generation, runtime, lifecycle_lock, namespace_lock);
                 }
@@ -1352,27 +1385,54 @@ pub(super) fn effective_uid() -> u32 {
     rustix::process::geteuid().as_raw()
 }
 
-fn recovered_workspace_sessions(
-    sessions: &[RunningSession],
-) -> Result<Vec<(usize, workspace::Session)>, String> {
-    sessions
-        .iter()
-        .map(|session| {
-            Ok((
-                session.number,
-                workspace::Session {
-                    id: session.id.clone(),
-                    endpoint: session.endpoint.clone(),
-                },
-            ))
-        })
-        .collect()
-}
-
 struct GenerationCleanup<'a> {
     runtime: &'a Path,
     log: &'a DiagnosticLog,
     file: Option<PathBuf>, // Full Eon's record of Agent conversations.
+    keep_metadata: std::cell::Cell<bool>,
+}
+
+impl<'a> GenerationCleanup<'a> {
+    fn new(runtime: &'a Path, log: &'a DiagnosticLog, file: Option<PathBuf>) -> Self {
+        Self {
+            runtime,
+            log,
+            file,
+            keep_metadata: std::cell::Cell::new(false),
+        }
+    }
+
+    fn complete_stop(&self, control: &ControlListener, update: Option<&UpdateListener>) {
+        let sockets = [Some(control.0.identity()), update.map(|s| s.0.identity())];
+        if let Err(error) = crate::generation::recovery_stop::clear(self.runtime, sockets) {
+            self.keep_metadata.set(true);
+            self.log.note(&error);
+        }
+    }
+
+    fn complete_startup_rollback(
+        &self,
+        pump: &mut StartPump,
+        generation: &str,
+        control: &ControlListener,
+        update: Option<&UpdateListener>,
+    ) {
+        if pump.committed_checkpoint().is_some()
+            && pump.durability.action_failure.is_none()
+            && pump.durability.last_checkpoint_failure.is_none()
+            && sessions::untracked_runs(
+                self.runtime,
+                LaunchMode::Workspace,
+                generation,
+                &[],
+                Instant::now() + SESSION_CLEANUP_TIMEOUT,
+            )
+            .is_ok_and(|(runs, pending)| runs.is_empty() && pending == 0)
+        {
+            pump.fence_checkpoint();
+            self.complete_stop(control, update);
+        }
+    }
 }
 
 impl Drop for GenerationCleanup<'_> {
@@ -1381,7 +1441,9 @@ impl Drop for GenerationCleanup<'_> {
         if let Err(error) = sessions::cleanup_retained_hosts(self.runtime) {
             self.log.note(&error);
         }
-        if let Err(error) = cleanup_metadata(self.runtime) {
+        if !self.keep_metadata.get()
+            && let Err(error) = cleanup_metadata(self.runtime)
+        {
             self.log.note(&error);
         }
         if let Some(file) = &self.file
@@ -1418,25 +1480,29 @@ fn supervise(
     // Before any terminal starts, so a refusal ends nothing.
     let venus = &inputs.venus;
     let retained_identity = if mode == LaunchMode::Workspace {
-        let identity = Identity::read(runtime)?;
-        match &identity {
-            Some(identity) => identity.require_build(&build)?,
-            // Only a fresh lifetime publishes its record; survivors, pending
-            // pairs included, never have one inferred (EON-C11).
-            None => {
-                let deadline = Instant::now() + SESSION_CLEANUP_TIMEOUT;
-                let (runs, _) = untracked_runs(runtime, mode, generation, &[], deadline)?;
-                if !runs.is_empty() {
-                    return Err(format!(
-                        "lifetime {generation} has surviving terminals but no committed identity"
-                    ));
-                }
-            }
+        let identity =
+            Identity::read(runtime).map_err(|error| format!("checkpoint-unavailable: {error}"))?;
+        if let Some(identity) = &identity {
+            identity.require_build(&build)?;
         }
         identity
     } else {
         None
     };
+    let cleanup_deadline = Instant::now() + SESSION_CLEANUP_TIMEOUT;
+    let (candidates, scan) = sessions::startup_candidates(runtime, mode, generation, cleanup_deadline)?;
+    let recovered_identity = retained_identity.is_some();
+    if mode == LaunchMode::Workspace && !recovered_identity {
+        if !candidates.is_empty() || !scan.pending.is_empty() {
+            return Err(format!(
+                "lifetime {generation} has surviving terminals but no committed identity"
+            ));
+        }
+        if crate::private_file::object(&runtime.join("recovery.checkpoint"))?.is_some() {
+            return Err("no live recovery: checkpoint without a private identity".into());
+        }
+    }
+    recovery::check_live_bound(candidates.len())?;
     let started_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|error| format!("cannot record supervisor start: {error}"))?
@@ -1451,6 +1517,7 @@ fn supervise(
     let running = (mode == LaunchMode::Workspace)
         .then(|| Running::start(base.to_owned(), runtime, generation, Arc::clone(log)))
         .transpose()?;
+    let first_launch = lifecycle_lock.created;
     let workspace_ids = if mode == LaunchMode::Workspace {
         let range = if lifecycle_lock.created {
             0
@@ -1476,12 +1543,29 @@ fn supervise(
     let mut attention = settings.sidebar.map(Attention::new);
     let popup_catalog = settings.popup_catalog(inputs);
     let mut failed_starts = sessions::FailedStarts::default();
-    let (mut sessions, recovered_pair) = recover_sessions(
+    let acquired =
+        sessions::acquire_runs(candidates, log.orbit_directory().ok(), cleanup_deadline)?;
+    let identity = match retained_identity {
+        Some(identity) => identity,
+        None if mode == LaunchMode::Workspace => record_launcher(inputs, runtime)?,
+        None => Identity::initial(generation, &build, None),
+    };
+    let recovery_header = (mode == LaunchMode::Workspace)
+        .then(|| recovery::header(root, &identity))
+        .transpose()?;
+    let mut loaded = match &recovery_header {
+        Some(header) if recovered_identity => Some(crate::checkpoint::recovery::Source::inspect(
+            header, &build,
+        )?),
+        _ => None,
+    };
+    let (mut sessions, recovered_pair) = sessions::settle_recovered_sessions(
         runtime,
+        acquired,
+        cleanup_deadline,
         mode,
-        generation,
-        log.orbit_directory().ok(),
-        Instant::now() + SESSION_CLEANUP_TIMEOUT,
+        mode == LaunchMode::Workspace,
+        scan,
     )?;
     let fresh_session = sessions.is_empty() && !recovered_pair;
     if fresh_session {
@@ -1499,11 +1583,28 @@ fn supervise(
             inputs.managed.nu.display()
         ));
     }
-    let identity = match retained_identity {
-        Some(identity) => identity,
-        None if mode == LaunchMode::Workspace => record_launcher(inputs, runtime)?,
-        None => Identity::initial(generation, &build, None),
-    };
+    let mut editor_sockets = Sockets::recover(runtime, &sessions, log);
+    if recovered_identity && sessions.is_empty() {
+        let pristine = first_launch
+            && loaded
+                .as_ref()
+                .is_some_and(|source| source.checkpoint.is_none() && source.damage.is_none());
+        if !pristine {
+            let detail = "no live recovery: no surviving terminal in this lifetime";
+            let release = || {
+                Snapshots::retire(runtime)?;
+                if let Some(source) = &loaded {
+                    source.retire(runtime)?;
+                }
+                cleanup_metadata(runtime)
+            };
+            return Err(match release() {
+                Ok(()) => format!("{detail}; the next launch will open a new window"),
+                Err(error) => format!("{detail}; {} retained: {error}", runtime.display()),
+            });
+        }
+        loaded = None;
+    }
     if mode == LaunchMode::Workspace
         && let Err(error) = identity.project_launcher(runtime)
     {
@@ -1511,7 +1612,7 @@ fn supervise(
     }
     // Declared after the lifecycle lock and before the listener: teardown stays locked.
     let file = (mode == LaunchMode::Workspace).then(|| conversation::record(base, runtime));
-    let _metadata_cleanup = GenerationCleanup { runtime, log, file };
+    let metadata_cleanup = GenerationCleanup::new(runtime, log, file);
     if let Some(attention) = &mut attention {
         for session in &sessions {
             attention.recover(session.run_id());
@@ -1522,7 +1623,6 @@ fn supervise(
         sessions.iter().map(|session| session.id.as_str()),
         log,
     );
-    let mut editor_sockets = Sockets::recover(runtime, &sessions, log);
     let control_listener = ControlListener::bind(&runtime.join("eon.sock"))?;
     // After the control listener, so it never outlives eon.sock; a failure
     // leaves only this window unable to update in place (EON-C11).
@@ -1551,6 +1651,27 @@ fn supervise(
         }
         registry
     });
+    let (mut restored, recovered_registration) = match (loaded.take(), recovery_header) {
+        (Some(source), Some(header)) => {
+            let (workspaces, target) = recovery::open(
+                &mut start_pump,
+                source,
+                header,
+                runtime,
+                &sessions,
+                workspace_ids.as_ref().unwrap().clone(),
+                registry.clone(),
+                popup_catalog.clone(),
+                &launch_directory,
+            )?;
+            (Some(workspaces), target)
+        }
+        (None, Some(header)) => {
+            start_pump.open_checkpoint(header, None)?;
+            (None, None)
+        }
+        _ => (None, None),
+    };
     let mut registry_worker = match registry
         .as_ref()
         .map(|registry| session_registry::Worker::start(registry.clone()))
@@ -1562,8 +1683,21 @@ fn supervise(
             None
         }
     };
-    if let Some(worker) = &mut registry_worker
-        && let Err(error) = worker.submit(session_registry::Operation::Register)
+    if let (Some(members), Some(target)) = (&mut restored, recovered_registration) {
+        members.queue_registration(&target);
+    }
+    let list_saved = restored
+        .as_ref()
+        .is_some_and(WorkspaceSet::has_saved_registrations);
+    let initial_registration = if list_saved {
+        Some(session_registry::Operation::List)
+    } else if restored.is_none() {
+        Some(session_registry::Operation::Register)
+    } else {
+        None
+    };
+    if let (Some(operation), Some(worker)) = (initial_registration, &mut registry_worker)
+        && let Err(error) = worker.submit(operation)
     {
         registry_setup_error = Some(error);
         registry_worker = None;
@@ -1603,6 +1737,7 @@ fn supervise(
             &starting,
         )?;
         let Some(registration) = registration else {
+            metadata_cleanup.complete_stop(&control_listener, update_listener.as_ref());
             ShutdownReply::finish(
                 (start_pump, update_listener, control_listener),
                 shutdown_reply,
@@ -1657,7 +1792,9 @@ fn supervise(
     let admission = PRESENTATION_ADMISSION_TIMEOUT.saturating_sub(looking.elapsed());
     let admitted = {
         let snapshot = if mode == LaunchMode::Workspace {
-            let workspaces = if fresh_session {
+            let workspaces = if let Some(set) = &restored {
+                set.clone()
+            } else {
                 WorkspaceSet::registered_pending(
                     registry.clone(),
                     registration.as_ref().unwrap().clone(),
@@ -1671,28 +1808,6 @@ fn supervise(
                 )
                 .map_err(&startup_error)?
                 .0
-            } else {
-                let recovered = if sessions.is_empty() {
-                    vec![(
-                        1,
-                        workspace::Session {
-                            id: initial_session_id.into(),
-                            endpoint: initial_endpoint.clone(),
-                        },
-                    )]
-                } else {
-                    recovered_workspace_sessions(&sessions).map_err(&startup_error)?
-                };
-                WorkspaceSet::registered_recovered(
-                    registry.clone(),
-                    registration.clone(),
-                    workspace_ids.as_ref().unwrap().clone(),
-                    launch_directory.clone(),
-                    env::home_dir(),
-                    recovered,
-                    popup_catalog.clone(),
-                )
-                .map_err(&startup_error)?
             };
             let mut snapshot = workspaces.snapshot();
             snapshot.generation = generation.into();
@@ -1753,6 +1868,7 @@ fn supervise(
                 .map_err(&startup_error)?;
             sessions.push(
                 start_orbit(
+                    &new_run_id(),
                     inputs,
                     config,
                     &initial_endpoint,
@@ -1773,7 +1889,9 @@ fn supervise(
             initial_child.started(initial_session_id);
         }
         let mut workspaces = if mode == LaunchMode::Workspace {
-            Some(if sessions.is_empty() {
+            Some(if let Some(set) = restored.take() {
+                set
+            } else {
                 let (workspaces, unpaired) = WorkspaceSet::registered_pending(
                     registry.clone(),
                     registration.as_ref().unwrap().clone(),
@@ -1807,6 +1925,7 @@ fn supervise(
                             operation,
                             PairStart::Fresh(startup_animation),
                             admitted.name,
+                            None,
                         )
                     },
                 )
@@ -1818,55 +1937,6 @@ fn supervise(
                     ));
                 }
                 workspaces
-            } else {
-                let mut workspaces = WorkspaceSet::registered_recovered(
-                    registry.clone(),
-                    registration.clone(),
-                    workspace_ids.as_ref().unwrap().clone(),
-                    launch_directory,
-                    env::home_dir(),
-                    recovered_workspace_sessions(&sessions).map_err(&startup_error)?,
-                    popup_catalog,
-                )
-                .map_err(&startup_error)?;
-                if recovering
-                    && let Some(dir) = directory
-                    && let Err(error) = workspaces.apply_action(
-                        &request_id(),
-                        None,
-                        Action::LaunchTab {
-                            directory: dir.as_os_str().as_bytes().to_vec(),
-                            argv: Vec::new(),
-                            focus: true,
-                        },
-                        None,
-                        |_, _| Err("launch --dir tab takes no popup command".into()),
-                        |operation| {
-                            apply_session_operation(
-                                inputs,
-                                config,
-                                log,
-                                generation,
-                                &mut sessions,
-                                &mut failed_starts,
-                                &mut start_pump,
-                                &mut initial_child,
-                                &mut editor_sockets,
-                                operation,
-                                PairStart::Later,
-                                admitted.name,
-                            )
-                        },
-                    )
-                {
-                    log.note(&format!(
-                        "Cannot open launch --dir tab at {} ({}): {}",
-                        dir.display(),
-                        error.code,
-                        error.detail
-                    ));
-                }
-                workspaces
             })
         } else {
             None
@@ -1874,29 +1944,44 @@ fn supervise(
         if let Some(error) = registry_setup_error
             && let Some(workspaces) = &mut workspaces
         {
-            let target = workspaces.snapshot().workspace;
-            workspaces.registered_recovery(&target, Err(error));
+            workspaces.registration_unavailable(error.into_control());
         }
         Ok::<_, String>(workspaces)
     })();
+    let boot_failure = start_pump.bootstrap_checkpoint_failure(registration.as_ref());
+    let checkpoint_failed = boot_failure.is_some();
     let (workspaces, startup_failed) = match initialized {
-        Ok(workspaces) => (workspaces, false),
+        Ok(workspaces) => {
+            if let Some(detail) = boot_failure {
+                log.note(&detail);
+            }
+            start_pump.durability.action_failure = None;
+            (workspaces, false)
+        }
         Err(error) => {
+            let error = boot_failure.unwrap_or(error);
             failed_starts.reap(log);
             if !failed_starts.running() {
+                if !recovering && sessions.is_empty() {
+                    metadata_cleanup.complete_startup_rollback(
+                        &mut start_pump,
+                        generation,
+                        &control_listener,
+                        update_listener.as_ref(),
+                    );
+                }
                 return Err(error);
             }
             log.note(&error);
             (None, true)
         }
     };
-    let registration_pending = recovering && registry_worker.is_some();
+    let registration_pending =
+        (list_saved && registry_worker.is_some()).then_some(RegistryPending::List);
     let mut state = SupervisorState::assemble(
         Carried {
             registry_worker,
-            registry_pending: registration_pending.then(|| {
-                RegistryPending::Recovery(workspaces.as_ref().unwrap().snapshot().workspace)
-            }),
+            registry_pending: registration_pending,
             started_at,
             window,
             running,
@@ -1910,7 +1995,7 @@ fn supervise(
             failed_starts,
             start_pump,
             initial_child,
-            initial_status: startup_failed.then_some(1),
+            initial_status: (startup_failed || checkpoint_failed).then_some(1),
             stopping: startup_failed.then_some(StopReason::BootstrapFailure),
             attention,
             scrollback,
@@ -1925,12 +2010,62 @@ fn supervise(
     state.venus = (!startup_failed).then_some(admitted);
     // Terminals started after an admitted Venus spawned.
     state.name_presentation(true, None);
+    if recovering && let Some(dir) = directory {
+        // An explicit startup --dir needs a registered destination. The
+        // ordinary registry worker is already running; use its bounded wait,
+        // without blocking normal recovery when no new tab was requested.
+        let deadline = Instant::now() + SESSION_CLEANUP_TIMEOUT;
+        while state.registry_worker.is_some()
+            && Instant::now() < deadline
+            && state.workspaces.as_ref().is_some_and(|set| {
+                let snapshot = set.snapshot();
+                snapshot.workspaces.iter().any(|member| {
+                    member.id == snapshot.workspace
+                        && member
+                            .registration_error
+                            .as_ref()
+                            .is_some_and(|error| error.code == "registry-busy")
+                })
+            })
+        {
+            state.poll_registry(inputs, config, runtime, generation);
+            thread::sleep(Duration::from_millis(10));
+        }
+        let request = Request {
+            id: request_id(),
+            caller: None,
+            action: Action::LaunchTab {
+                directory: dir.as_os_str().as_bytes().to_vec(),
+                argv: Vec::new(),
+                focus: true,
+            },
+        };
+        if let Dispatched::Reply(ControlResponse::Workspace(Response::Failure(error)), _) =
+            dispatch_as(
+                Incoming::Request(request),
+                Principal::Owner,
+                &mut state,
+                inputs,
+                config,
+                runtime,
+                generation,
+            )
+        {
+            log.note(&format!(
+                "Cannot open launch --dir tab at {} ({}): {}",
+                dir.display(),
+                error.code,
+                error.detail
+            ));
+        }
+    }
 
     service(
         inputs,
         config,
         &_lifecycle_lock,
         base,
+        &metadata_cleanup,
         runtime,
         generation,
         mode,
@@ -1949,6 +2084,7 @@ fn service(
     config: &Path,
     lifecycle: &LifecycleLock,
     base: &Path,
+    metadata_cleanup: &GenerationCleanup,
     runtime: &Path,
     generation: &str,
     mode: LaunchMode,
@@ -1980,6 +2116,26 @@ fn service(
                 // tracked terminal left, such as a final close whose untracked
                 // runs could not be acquired.
                 if state.may_exit() {
+                    // A natural last exit releases this build only after the actual
+                    // owner has ruled out every untracked run. Crash recovery with
+                    // no live acquisitions retains its separate diagnostic.
+                    if mode == LaunchMode::Workspace
+                        && sessions::untracked_runs(
+                            runtime,
+                            mode,
+                            generation,
+                            &[],
+                            Instant::now() + SESSION_CLEANUP_TIMEOUT,
+                        )
+                        .is_ok_and(|runs| runs.is_empty())
+                    {
+                        complete_workspace_stop(
+                            &mut state,
+                            metadata_cleanup,
+                            &control_listener,
+                            update_listener.as_ref(),
+                        );
+                    }
                     return Ok(state.initial_status.unwrap_or(0));
                 }
 
@@ -2001,6 +2157,7 @@ fn service(
                 {
                     inherited.take();
                 }
+                state.poll_checkpoint_selection(Instant::now(), inputs);
                 state.tend(
                     Instant::now(),
                     inherited.as_ref().map(update::InheritedPresentation::name),
@@ -2009,6 +2166,14 @@ fn service(
                 // Also while an incomplete Stop waits, so the notice's confirmed
                 // Quit retries it.
                 if answer_detach_notice(&mut state, runtime, mode) {
+                    if mode == LaunchMode::Workspace {
+                        complete_workspace_stop(
+                            &mut state,
+                            metadata_cleanup,
+                            &control_listener,
+                            update_listener.as_ref(),
+                        );
+                    }
                     return Ok(state.initial_status.unwrap_or(0));
                 }
 
@@ -2030,17 +2195,33 @@ fn service(
                 }
 
                 // Clients held while a terminal started go first, in arrival order.
-                let accepted = match state.start_pump.next_held() {
-                    Some(client) => Ok(control_listener.serve_client(client, |request, peer| {
-                        dispatch(
-                            request, &mut state, inputs, config, runtime, generation, peer,
+                let held = state.start_pump.next_held();
+                let handle = |request, peer| {
+                    let reply = dispatch(
+                        request, &mut state, inputs, config, runtime, generation, peer,
+                    );
+                    if mode == LaunchMode::Workspace
+                        && matches!(
+                            &reply,
+                            Dispatched::Stop(_, true)
+                                | Dispatched::Reply(
+                                    ControlResponse::Workspace(Response::Ended(_)),
+                                    true
+                                )
                         )
-                    })),
-                    None => control_listener.accept(|request, peer| {
-                        dispatch(
-                            request, &mut state, inputs, config, runtime, generation, peer,
-                        )
-                    }),
+                    {
+                        complete_workspace_stop(
+                            &mut state,
+                            metadata_cleanup,
+                            &control_listener,
+                            update_listener.as_ref(),
+                        );
+                    }
+                    reply
+                };
+                let accepted = match held {
+                    Some(client) => Ok(control_listener.serve_client(client, handle)),
+                    None => control_listener.accept(handle),
                 }?;
                 state.end_turn(Instant::now());
                 match accepted {
@@ -2049,7 +2230,15 @@ fn service(
                     Accepted::None => {
                         #[cfg(test)]
                         tests::idle_entered();
-                        control_listener.wait_for_client(idle(), log);
+                        let idle = idle();
+                        let wait = state
+                            .start_pump
+                            .durability
+                            .selection
+                            .map_or(idle, |deadline| {
+                                idle.min(deadline.saturating_duration_since(Instant::now()))
+                            });
+                        control_listener.wait_for_client(wait, log);
                     }
                     // A readable listener wakes `wait_for_client` at once, so
                     // back off with a sleep instead of polling.
@@ -2562,6 +2751,7 @@ fn sync_pairs(
 }
 
 enum RegistryPending {
+    List,
     Recovery(String),
     Action {
         request: Request,
@@ -2586,7 +2776,43 @@ impl SupervisorState {
         self.sessions.iter().all(RunningSession::is_finished) && !self.failed_starts.running()
     }
 
+    fn submit_recovery_registration(
+        &mut self,
+        target: String,
+        operation: session_registry::Operation,
+    ) -> Option<Failure> {
+        let worker = self.registry_worker.as_mut()?;
+        let members = self.workspaces.as_mut()?;
+        // Consume this attempt even if the worker has already disconnected.
+        let progress = members.registration_started(&target);
+        let description = format!("{operation:?}");
+        if let Err(error) = worker.submit(operation) {
+            members.registered_recovery(&target, Err(error));
+            if worker.is_idle() {
+                self.registry_worker = None;
+            }
+            return None;
+        }
+        self.log.note(&format!(
+            "recovered session {target}: registry worker accepted {description}"
+        ));
+        self.registry_pending = Some(RegistryPending::Recovery(target));
+        Some(progress)
+    }
+
     fn poll_registry(&mut self, inputs: &Inputs, config: &Path, runtime: &Path, generation: &str) {
+        if self.registry_pending.is_none()
+            && self.stopping.is_none()
+            && !self.start_pump.durability.sync_pending()
+            && self.start_pump.durability.recovery_retry.is_none()
+            && self.registry_worker.is_some()
+            && let Some((target, operation)) = self
+                .workspaces
+                .as_ref()
+                .and_then(WorkspaceSet::next_registration)
+        {
+            self.submit_recovery_registration(target, operation);
+        }
         let Some(result) = self
             .registry_worker
             .as_mut()
@@ -2595,9 +2821,34 @@ impl SupervisorState {
             return;
         };
         match self.registry_pending.take() {
+            Some(RegistryPending::List) if self.stopping.is_none() => {
+                if let Err(error) = &result {
+                    self.log.note(&format!(
+                        "cannot list recovered session registrations: {error}"
+                    ));
+                }
+                if let Some(members) = &mut self.workspaces {
+                    members.restore_registrations(
+                        result.map_err(session_registry::Failure::into_control),
+                    );
+                }
+            }
             Some(RegistryPending::Recovery(target)) if self.stopping.is_none() => {
+                let result = result.map(|mut records| records.pop());
                 if let Some(workspaces) = &mut self.workspaces {
+                    let registration = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|r| r.as_ref())
+                        .map(|r| r.id.clone());
                     workspaces.registered_recovery(&target, result);
+                    if let Some(id) = registration
+                        && let Err(error) = self.commit_observed_topology(inputs, true)
+                    {
+                        self.start_pump.durability.last_checkpoint_failure = Some(
+                            structural::persistence_error(error, vec![], vec![], vec![id], vec![]),
+                        );
+                    }
                 }
             }
             Some(RegistryPending::Action {
@@ -2606,13 +2857,13 @@ impl SupervisorState {
                 if let Some(workspaces) = &mut self.workspaces {
                     workspaces.release_registration(&request.id);
                 }
-                let reply = match result {
+                let reply = match result.map(|mut records| records.pop()) {
                     Ok(Some(registration)) if self.stopping.is_none() => {
                         // A completion is a turn of its own.
                         reconcile(self, inputs, config);
                         let capture = capture_reads(self, inputs, Some(generation));
                         self.start_pump.arm(capture);
-                        let reply = dispatch_registered_request(
+                        let reply = structural::dispatch(
                             request.clone(),
                             self,
                             inputs,
@@ -2817,9 +3068,50 @@ impl SupervisorState {
         snapshot.generation = self.component_generation.clone();
         snapshot.created_build = self.created_build.clone();
         snapshot.active_build = self.active_build.clone();
+        self.project_checkpoint_failure(&mut snapshot);
         snapshot.busy = self.busy(None);
         snapshot.focus = Some(self.keyboard_focus());
         Ok(snapshot)
+    }
+
+    fn project_checkpoint_failure(&self, snapshot: &mut Snapshot) {
+        let Some(mut failure) = self.start_pump.durability.last_checkpoint_failure.clone() else {
+            return;
+        };
+        let saved = self.start_pump.committed_checkpoint();
+        let unsaved: Vec<_> = snapshot
+            .workspaces
+            .iter()
+            .filter(|member| {
+                member.persistent_id.as_ref().is_some_and(|id| {
+                    !saved.is_some_and(|checkpoint| {
+                        checkpoint
+                            .core
+                            .sessions
+                            .iter()
+                            .any(|s| s.id == member.id && s.persistent_id.as_ref() == Some(id))
+                    }) || (self.start_pump.durability.sync_pending()
+                        && failure
+                            .checkpoint
+                            .as_ref()
+                            .is_some_and(|effect| effect.registrations.contains(id)))
+                })
+            })
+            .map(|member| member.id.as_str())
+            .collect();
+        if !unsaved.is_empty() {
+            failure.detail = format!(
+                "Session registration not saved to the workspace checkpoint ({}). {}",
+                unsaved.join(", "),
+                failure.detail
+            );
+            failure.detail.truncate(
+                failure
+                    .detail
+                    .floor_char_boundary(eon_workspace_protocol::current::MAX_DETAIL_BYTES),
+            );
+        }
+        snapshot.checkpoint_failure = Some(failure);
     }
 
     /// The window's busy terminals without `exclude`, derived from the
@@ -2881,6 +3173,7 @@ impl SupervisorState {
             snapshot.generation = self.component_generation.clone();
             snapshot.created_build = self.created_build.clone();
             snapshot.active_build = self.active_build.clone();
+            self.project_checkpoint_failure(&mut snapshot);
             prepared.push(snapshot);
         }
         let busy = match &self.attention {
@@ -2919,6 +3212,10 @@ impl SupervisorState {
     fn settle_initial_reservation(&mut self) {
         if let Some(set) = &mut self.workspaces
             && !set.settle_initial_reservation()
+            && !matches!(
+                self.start_pump.durability.initial_retry,
+                durability::InitialRetry::AwaitingPane
+            )
         {
             self.initial_child.retire_pending();
         }
@@ -3100,6 +3397,7 @@ fn reap_finished_sessions_at(
 ) {
     let mut index = 0;
     let mut paneless = Vec::new();
+    let mut before = None;
     while index < state.sessions.len() {
         let session = &mut state.sessions[index];
         let finished = match session_finished_at(session, now) {
@@ -3116,35 +3414,23 @@ fn reap_finished_sessions_at(
             let generation = state.component_generation.clone();
             let capture = capture_reads(state, inputs, Some(&generation));
             state.start_pump.arm(capture);
+            if before.is_none() && state.start_pump.checkpoint_enabled() {
+                before = Some(structural::terminals(state));
+            }
             let session = state.sessions.remove(index);
             state.log.record(&session_end_line(&session, code));
-            let venus = state.presentation_name();
-            if let Some(workspace) = &mut state.workspaces {
+            if let Some(workspace) = &state.workspaces {
+                let can_start = workspace.pending_pair_sessions().contains(&session.id);
                 paneless.extend(workspace.paneless_after_end(&session.id));
-                let component_generation = &state.component_generation;
-                let sessions = &mut state.sessions;
-                let failed_starts = &mut state.failed_starts;
-                let start_pump = &mut state.start_pump;
-                let initial_child = &mut state.initial_child;
-                let editor_sockets = &mut state.editor_sockets;
-                let log = &state.log;
-                let result =
-                    workspace.session_ended(&session.id, SessionEnd::Exited, |operation| {
-                        apply_session_operation(
-                            inputs,
-                            config,
-                            log,
-                            component_generation,
-                            sessions,
-                            failed_starts,
-                            start_pump,
-                            initial_child,
-                            editor_sockets,
-                            operation,
-                            PairStart::Later,
-                            venus,
-                        )
-                    });
+                let result = state.with_workspace_operations(
+                    inputs,
+                    config,
+                    can_start,
+                    None,
+                    |workspace, operate| {
+                        workspace.session_ended(&session.id, SessionEnd::Exited, operate)
+                    },
+                );
                 report_session_end(
                     result,
                     "Cannot update workspace after terminal exit",
@@ -3164,6 +3450,9 @@ fn reap_finished_sessions_at(
             "Cannot close idle popups after an exit: {}",
             error.detail
         ));
+    }
+    if let Some(before) = before {
+        state.publish_observed_terminals(inputs, &before);
     }
 }
 
@@ -3420,7 +3709,10 @@ fn close_scope(
     for terminal in targets
         .iter()
         .map(|target| attention::busy_terminal(&snapshots, target))
-        .filter(|terminal| closing.contains(&terminal.target.terminal))
+        .filter(|terminal| {
+            closing.contains(&terminal.target.terminal)
+                && !workspace.is_placeholder(&terminal.target.terminal)
+        })
     {
         let run = state
             .sessions
@@ -3640,11 +3932,14 @@ fn scoped_close_response(
 /// (EON-C8).
 fn stop_closed_sessions(
     state: &mut SupervisorState,
-    sessions: Vec<String>,
+    mut sessions: Vec<String>,
     code: &str,
     untracked: &[String],
     timeout: Option<Duration>,
 ) -> Result<(), Failure> {
+    if let Some(workspaces) = &mut state.workspaces {
+        workspaces.close_placeholders(&mut sessions)?;
+    }
     let (ended, errors) = stop_owned_sessions(
         &mut state.sessions,
         &sessions,
@@ -3799,7 +4094,21 @@ fn stop_generation_sessions_until(
             orbit_logs.push_str(&session.orbit_log_suffix());
         }
     }
-    let stopped = result.map_err(|error| format!("{error}{orbit_logs}"))?;
+    let stopped: Vec<_> = state
+        .sessions
+        .iter()
+        .filter(|s| s.stopped() && !pending.contains(&s.id))
+        .map(|s| s.id.clone())
+        .collect();
+    let partial = |detail: String| {
+        let targets = partial_stop_targets(&stopped, &state.log);
+        format!("{targets}; {detail}")
+    };
+    result.map_err(|error| partial(format!("{error}{orbit_logs}")))?;
+    state
+        .failed_starts
+        .finish(deadline, &state.log)
+        .map_err(partial)?;
     state.sessions.clear();
     confirm_starts(pending_starts)?;
     state.failed_starts.finish(deadline, &state.log)?;
@@ -3807,6 +4116,52 @@ fn stop_generation_sessions_until(
         .into_iter()
         .filter(|session| !pending.contains(session))
         .collect())
+
+/// The Reserved Stop Failure has a bounded detail. Keep ordinary target lists
+/// literal and compact dense terminal numbers when the full spelling would not fit.
+fn partial_stop_targets(stopped: &[String], log: &DiagnosticLog) -> String {
+    let targets = format!("stopped [{}]", stopped.join(", "));
+    let limit = eon_workspace_protocol::current::MAX_DETAIL_BYTES;
+    if targets.len() < limit {
+        return targets;
+    }
+    let numbers: Option<Vec<u64>> = stopped
+        .iter()
+        .map(|id| id.strip_prefix("terminal-")?.parse().ok())
+        .collect();
+    if let Some(mut numbers) = numbers {
+        numbers.sort_unstable();
+        let mut numbers = numbers.into_iter().peekable();
+        let mut ranges = Vec::new();
+        while let Some(first) = numbers.next() {
+            let mut last = first;
+            while numbers
+                .peek()
+                .is_some_and(|&n| last.checked_add(1) == Some(n))
+            {
+                last = numbers.next().unwrap();
+            }
+            ranges.push(if first == last {
+                first.to_string()
+            } else {
+                format!("{first}-{last}")
+            });
+        }
+        let compact = format!("stopped terminal numbers [{}]", ranges.join(","));
+        if compact.len() < limit {
+            return compact;
+        }
+    }
+    let report = format!("Partial Stop: {targets}");
+    if let Some(path) = log.record_location(&report) {
+        format!("{} stopped targets in {}", stopped.len(), path.display())
+    } else {
+        log.note(&report);
+        format!(
+            "{} stopped targets; full list emitted to supervisor stderr",
+            stopped.len()
+        )
+    }
 }
 
 /// The live terminal session a request's `EON_TERMINAL` caller names; a
@@ -4036,8 +4391,9 @@ fn apply_session_operation(
     operation: SessionOperation,
     pair_start: PairStart<'_>,
     venus: Option<AttachName>,
+    prepared_run: Option<&str>,
 ) -> Result<(), String> {
-    let (session, directory, command, tab) = match operation {
+    let (session, directory, command, tab, proposal) = match operation {
         SessionOperation::CheckDirectory(path) => {
             return workspace::inspect_directory(
                 path,
@@ -4050,7 +4406,8 @@ fn apply_session_operation(
             directory,
             command,
             tab,
-        } => (session, directory, command, tab),
+            proposal,
+        } => (session, directory, command, tab, proposal),
         SessionOperation::Stop(id) => {
             // A stopped terminal is visible before the operation replies, so
             // the state captured before it no longer answers reads.
@@ -4116,6 +4473,31 @@ fn apply_session_operation(
         }
     };
     failed_starts.prepare_claim(&session.endpoint, component_generation, sessions)?;
+    let new_id;
+    let run_id = if let Some(id) = prepared_run {
+        id
+    } else {
+        new_id = new_run_id();
+        &new_id
+    };
+    let retry_initial = proposal
+        .as_ref()
+        .is_some_and(|p| p.first_pane_on_initial_tab)
+        && matches!(
+            start_pump.durability.initial_retry,
+            durability::InitialRetry::AwaitingPane
+        );
+    if let Some(proposal) = proposal {
+        if prepared_run.is_none()
+            && let Some(core) =
+                start_pump.start_intent_core(&proposal, sessions, &session.id, run_id)?
+        {
+            let result = start_pump.commit_checkpoint(core, None);
+            start_pump.finish_start_intent(&proposal, result)?;
+        }
+    } else if start_pump.checkpoint_enabled() {
+        return Err("terminal start lacks its checkpoint proposal".into());
+    }
     let mut pending = false;
     let mut quick_start = None;
     let initial_pane =
@@ -4164,6 +4546,7 @@ fn apply_session_operation(
     #[cfg(test)]
     let start = crate::start_pump::tests::launch_start(start, 15);
     let started = start_orbit(
+        run_id,
         inputs,
         config,
         &session.endpoint,
@@ -4189,6 +4572,9 @@ fn apply_session_operation(
     let mut running = match started {
         Ok(running) => running,
         Err(error) => {
+            if initial_pane && start_pump.checkpoint_enabled() {
+                start_pump.durability.initial_retry = durability::InitialRetry::AwaitingPane;
+            }
             // A rollback that could not confirm its cleanup may leave the pair
             // running: its marker stays, so a recovery stops it rather than
             // adopting it, and the record's cleanup removes the marker later.
@@ -4205,11 +4591,22 @@ fn apply_session_operation(
             return Err(error.detail);
         }
     };
+    if initial_pane && retry_initial {
+        start_pump.durability.initial_retry = durability::InitialRetry::None;
+    }
     if let Some(marker) = &quick_start {
         pair::quick_search_admitted(marker, Instant::now());
     }
     // Before the reply that shows Venus the terminal (EON-C11).
     name_presentation(std::slice::from_mut(&mut running), venus, true, log);
+    if prepared_run.is_none() {
+        let result = start_pump
+            .confirmation_core(&session.id, run_id)
+            .and_then(|core| core.map_or(Ok(()), |core| start_pump.commit_checkpoint(core, None)));
+        if let Err(error) = result {
+            start_pump.confirmation_failed(&session.id, error);
+        }
+    }
     sessions.push(running);
     if initial_pane {
         initial_child.started(&session.id);
@@ -4340,42 +4737,25 @@ fn stop_owned_sessions(
 /// (EON-C18): each stays on as its tab's Files, and its tab's first pane
 /// starts.
 fn dismiss_pending_pairs(state: &mut SupervisorState, inputs: &Inputs, config: &Path) {
-    let venus = state.presentation_name();
+    if state.workspaces.is_none() {
+        return;
+    }
+    let before = state
+        .start_pump
+        .checkpoint_enabled()
+        .then(|| structural::terminals(state));
     let generation = state.component_generation.clone();
     let capture = capture_reads(state, inputs, Some(&generation));
     state.start_pump.arm(capture);
-    let SupervisorState {
-        component_generation,
-        workspaces,
-        sessions,
-        failed_starts,
-        start_pump,
-        initial_child,
-        editor_sockets,
-        log,
-        ..
-    } = state;
-    let Some(workspaces) = workspaces.as_mut() else {
-        return;
-    };
-    let result = workspaces.dismiss_pending_pairs(|operation| {
-        apply_session_operation(
-            inputs,
-            config,
-            log,
-            component_generation,
-            sessions,
-            failed_starts,
-            start_pump,
-            initial_child,
-            editor_sockets,
-            operation,
-            PairStart::Later,
-            venus,
-        )
-    });
-    start_pump.disarm();
-    report_session_end(result, "Cannot dismiss pending tab", log);
+    let result =
+        state.with_workspace_operations(inputs, config, true, None, |workspace, operate| {
+            workspace.dismiss_pending_pairs(operate)
+        });
+    state.start_pump.disarm();
+    report_session_end(result, "Cannot dismiss pending tab", &state.log);
+    if let Some(before) = before {
+        state.publish_observed_terminals(inputs, &before);
+    }
 }
 
 fn reap_presentation(
@@ -4733,6 +5113,14 @@ fn dispatch_as(
             return Dispatched::Reply(refused(&request.action, error), false);
         }
     };
+    if let Err(error) = state.confirm_before_change(inputs, config, &request, required.effects) {
+        return Dispatched::Reply(refused(&request.action, error), false);
+    }
+    if required.effects.contains(admission::Effect::Run)
+        && let Err(error) = state.repair_before_start(inputs, config)
+    {
+        return Dispatched::Reply(refused(&request.action, error), false);
+    }
     if matches!(request.action, Action::Subscribe { .. }) && state.stopping.is_none() {
         let reply = match subscribe(state, &request, generation) {
             Ok(subscriber) => Dispatched::Subscribe(Box::new(subscriber)),
@@ -4745,9 +5133,8 @@ fn dispatch_as(
     }
     super::diagnostics::bench_trace("request", &request.id);
     // Registration can check the home directory before submitting work.
-    let capture = required
-        .effects
-        .contains(admission::Effect::Run)
+    let capture = (required.effects.contains(admission::Effect::Run)
+        || (state.start_pump.checkpoint_enabled() && structural::tracks_checkpoint(&request.action)))
         .then(|| capture_reads(state, inputs, Some(generation)))
         .flatten();
     state.start_pump.arm(capture);
@@ -4996,10 +5383,10 @@ fn dispatch_control_request(
     runtime: &Path,
     generation: &str,
 ) -> (ControlResponse, bool) {
-    dispatch_registered_request(request, state, inputs, config, runtime, generation, None)
+    structural::dispatch(request, state, inputs, config, runtime, generation, None)
 }
 
-fn dispatch_registered_request(
+fn dispatch_workspace_request(
     request: Request,
     state: &mut SupervisorState,
     inputs: &Inputs,
@@ -5423,83 +5810,84 @@ fn dispatch_registered_request(
                     "popup-stop",
                 ));
             }
-            let venus = state.venus.as_ref().and_then(|venus| venus.name);
-            let mut operate = |operation| {
-                mark_before_start(snapshot.as_ref(), &mut marked, operation, |operation| {
-                    apply_session_operation(
-                        inputs,
-                        config,
-                        &state.log,
-                        &state.component_generation,
-                        &mut state.sessions,
-                        &mut state.failed_starts,
-                        &mut state.start_pump,
-                        &mut state.initial_child,
-                        &mut state.editor_sockets,
-                        operation,
-                        PairStart::Later,
-                        venus,
-                    )
-                })
-            };
             let mut edited = None;
-            let result = match (&jump, &action) {
-                (Some((target_workspace, _)), Action::FocusAttention { tab, target }) => workspace
-                    .jump(
-                        &request.id,
-                        caller.as_deref(),
-                        target_workspace,
-                        tab,
-                        target,
-                        None,
-                    ),
-                (_, Action::Edit { file }) => workspace
-                    .edit(
-                        &request.id,
-                        caller.as_deref(),
-                        file.clone(),
-                        |directory, file, live, available| {
-                            managed_environment::prepare_edit(
-                                config,
-                                &inputs.defaults,
-                                &inputs.managed,
-                                directory,
-                                file,
-                                live,
-                                available,
-                                Some(&state.log),
+            let can_start =
+                workspace::required_effects(&action, Some((workspace, caller.as_deref())))
+                    .effects
+                    .contains(admission::Effect::Run);
+            let log = Arc::clone(&state.log);
+            let result = state
+                .with_workspace_operations(
+                    inputs,
+                    config,
+                    can_start,
+                    Some(&request.id),
+                    |workspace, operate| match (&jump, &action) {
+                        (Some((target_workspace, _)), Action::FocusAttention { tab, target }) => {
+                            workspace
+                                .jump(
+                                    &request.id,
+                                    caller.as_deref(),
+                                    target_workspace,
+                                    tab,
+                                    target,
+                                    None,
+                                )
+                                .map(|()| None)
+                        }
+                        (_, Action::Edit { file }) => workspace.edit(
+                            &request.id,
+                            caller.as_deref(),
+                            file.clone(),
+                            |directory, file, live, available| {
+                                managed_environment::prepare_edit(
+                                    config,
+                                    &inputs.defaults,
+                                    &inputs.managed,
+                                    directory,
+                                    file,
+                                    live,
+                                    available,
+                                    Some(&log),
+                                )
+                            },
+                            &mut *operate,
+                        ).map(Some),
+                        _ => workspace
+                            .apply_action(
+                                &request.id,
+                                caller.as_deref(),
+                                action,
+                                registration,
+                                |command, directory| {
+                                    managed_environment::prepare_popup_command(
+                                        &snapshot_command(command, snapshot.as_ref()),
+                                        &inputs.managed,
+                                        directory,
+                                        config,
+                                        Some(runtime),
+                                        &inputs.defaults,
+                                        Some(&log),
+                                    )
+                                },
+                                |operation| {
+                                    mark_before_start(
+                                        snapshot.as_ref(),
+                                        &mut marked,
+                                        operation,
+                                        &mut *operate,
+                                    )
+                                },
                             )
-                        },
-                        &mut operate,
-                    )
-                    .and_then(|outcome| match outcome {
-                        workspace::EditOutcome::Reuse(reuse) => {
-                            enqueue_edit_reuse(&mut state.edit_queues, reuse)
-                        }
-                        workspace::EditOutcome::Started(target) => {
-                            edited = Some(target);
-                            Ok(())
-                        }
-                    }),
-                _ => workspace.apply_action(
-                    &request.id,
-                    caller.as_deref(),
-                    action,
-                    registration,
-                    |command, directory| {
-                        managed_environment::prepare_popup_command(
-                            &snapshot_command(command, snapshot.as_ref()),
-                            &inputs.managed,
-                            directory,
-                            config,
-                            Some(runtime),
-                            &inputs.defaults,
-                            Some(&state.log),
-                        )
+                            .map(|()| None),
                     },
-                    &mut operate,
-                ),
-            };
+                )
+                .and_then(|reuse| match reuse {
+                    Some(workspace::EditOutcome::Reuse(reuse)) => enqueue_edit_reuse(&mut state.edit_queues, reuse),
+                    Some(workspace::EditOutcome::Started(target)) => { edited = Some(target); Ok(()) },
+                    None => Ok(()),
+                });
+            let workspace = state.workspaces.as_ref().unwrap();
             if let Some(snapshot) = snapshot {
                 settle_snapshot(
                     &mut state.scrollback,
@@ -5648,56 +6036,43 @@ fn edit_terminal_history(
         .write(source, &history)
         .map_err(|detail| failure("popup-start", detail))?;
     let mut marked = None;
-    let venus = state.venus.as_ref().and_then(|venus| venus.name);
-    let component_generation = &state.component_generation;
-    let sessions = &mut state.sessions;
-    let failed_starts = &mut state.failed_starts;
-    let start_pump = &mut state.start_pump;
-    let initial_child = &mut state.initial_child;
-    let editor_sockets = &mut state.editor_sockets;
-    let log = &state.log;
-    // The target's tab is the shown workspace's active tab, which a request
-    // without a caller acts on.
-    let result = workspace.apply_action(
-        &request.id,
-        None,
-        Action::InvokePopup {
-            tab: target.tab.clone(),
-            entry,
-            expected_instance: None,
-            intent: InvokeIntent::Toggle,
-        },
-        None,
-        |command, directory| {
-            managed_environment::prepare_popup_command(
-                &snapshot_command(command, Some(&snapshot)),
-                &inputs.managed,
-                directory,
-                config,
+    let log = Arc::clone(&state.log);
+    let result = state.with_workspace_operations(
+        inputs,
+        config,
+        true,
+        Some(&request.id),
+        |workspace, operate| {
+            workspace.apply_action(
+                &request.id,
                 None,
-                &inputs.defaults,
-                Some(log),
+                Action::InvokePopup {
+                    tab: target.tab.clone(),
+                    entry,
+                    expected_instance: None,
+                    intent: InvokeIntent::Toggle,
+                },
+                None,
+                |command, directory| {
+                    managed_environment::prepare_popup_command(
+                        &snapshot_command(command, Some(&snapshot)),
+                        &inputs.managed,
+                        directory,
+                        config,
+                        None,
+                        &inputs.defaults,
+                        Some(&log),
+                    )
+                },
+                |operation| {
+                    mark_before_start(Some(&snapshot), &mut marked, operation, &mut *operate)
+                },
             )
         },
-        |operation| {
-            mark_before_start(Some(&snapshot), &mut marked, operation, |operation| {
-                apply_session_operation(
-                    inputs,
-                    config,
-                    log,
-                    component_generation,
-                    sessions,
-                    failed_starts,
-                    start_pump,
-                    initial_child,
-                    editor_sockets,
-                    operation,
-                    PairStart::Later,
-                    venus,
-                )
-            })
-        },
     );
+    let sessions = &mut state.sessions;
+    let log = &state.log;
+    let workspace = state.workspaces.as_ref().unwrap();
     let popup = marked.as_ref().map(|session| session.id.clone());
     settle_snapshot(
         &mut state.scrollback,
@@ -6218,7 +6593,7 @@ mod tests {
         .unwrap()
     }
 
-    const ADMITTED_VENUS: &str = "#!/bin/sh\nprintf ready-v1\nexec cat >/dev/null\n";
+    pub(super) const ADMITTED_VENUS: &str = "#!/bin/sh\nprintf ready-v1\nexec cat >/dev/null\n";
 
     #[cfg(target_os = "linux")]
     fn ready_focus() -> String {
@@ -6635,8 +7010,9 @@ mod tests {
             IDLE_ENTRY.with(|x| *x.borrow_mut() = Some((e, rl)));
             EXHAUSTED_TURN.with(|x| *x.borrow_mut() = Some(tx));
             let (i, log) = (crate::fixtures::inputs(), st.log.clone());
+            let cleanup = super::GenerationCleanup::new(&rt, &log);
             super::service(
-                &i, &cfg, &lock, &cfg, &rt, g, m, &log, st, lis, None, None, None,
+                &i, &cfg, &lock, &cfg, &cleanup, &rt, g, m, &log, st, lis, None, None, None,
             )
         });
         let inspect = || Action::Workspace(WorkspaceAction::InspectRuntime);
@@ -6729,6 +7105,7 @@ mod tests {
         let mut inputs = crate::fixtures::inputs();
         inputs.orbit = std::env::var_os("ORBIT_BIN").unwrap().into();
         super::start_orbit(
+            &super::new_run_id(),
             &inputs,
             root,
             endpoint,
@@ -7724,6 +8101,7 @@ mod tests {
             ),
         };
         let start = |file: &Path, id: &str| SessionOperation::Start {
+            proposal: None,
             session: session(id),
             directory: runtime.clone(),
             command: LaunchCommand::Tool(vec!["editor".into(), file.as_os_str().to_owned()]),
@@ -8069,7 +8447,7 @@ mod tests {
         for case in ["config", "launch", "base", "busy"] {
             let root = TempDir::private();
             let runtime = root
-                .join("a")
+                .join("generations")
                 .join(current_generation(&crate::fixtures::inputs()).unwrap());
             prepare_runtime(&runtime).unwrap();
             let registry = Registry::in_test_directory(root.join("state/eon/sessions"));
@@ -8387,7 +8765,7 @@ mod tests {
         for case in ["corrupt", "permissions", "held", "state-root", "worker"] {
             let root = TempDir::private();
             let runtime = root
-                .join("a")
+                .join("generations")
                 .join(current_generation(&crate::fixtures::inputs()).unwrap());
             prepare_runtime(&runtime).unwrap();
             fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
@@ -8413,6 +8791,7 @@ mod tests {
             super::record_launcher(&inputs, &runtime).unwrap();
             let log = DiagnosticLog::open_in(Ok(root.join("orbit-logs")), &generation, "eon");
             let live = super::start_orbit(
+                &super::new_run_id(),
                 &inputs,
                 &root,
                 &runtime.join("orbit.sock"),
@@ -8467,7 +8846,10 @@ mod tests {
                         snapshot,
                     ))) =
                         control::send_action(&socket, Action::Workspace(WorkspaceAction::Inspect))
-                    && snapshot.workspaces[0].registration_error.is_some()
+                    && snapshot.workspaces[0]
+                        .registration_error
+                        .as_ref()
+                        .is_some_and(|error| case != "corrupt" || error.code == "session-registry")
                 {
                     break snapshot;
                 }
@@ -8624,12 +9006,13 @@ mod tests {
         let mut inputs = crate::fixtures::inputs();
         inputs.orbit = std::env::var_os("ORBIT_BIN").unwrap().into();
         let generation = current_generation(&inputs).unwrap();
-        let runtime = root.join("a").join(&generation);
+        let runtime = crate::generation::generation_directory(&root, &generation);
         prepare_runtime(&runtime).unwrap();
         fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).unwrap();
         let log = DiagnosticLog::open_in(Ok(root.join("orbit-logs")), &generation, "eon");
 
         let mut cleanup = ReapOnDrop(Vec::new());
+        let mut leases = Vec::new();
         let mut expected = Vec::new();
         for number in [1usize, 2usize] {
             let endpoint = crate::workspace::terminal_endpoint(&runtime, number);
@@ -8639,6 +9022,7 @@ mod tests {
                 marker.display()
             );
             let live = super::start_orbit(
+                &super::new_run_id(),
                 &inputs,
                 &root,
                 &endpoint,
@@ -8669,7 +9053,7 @@ mod tests {
                 );
                 std::thread::sleep(Duration::from_millis(10));
             };
-            sessions::tests::release_lease(live);
+            leases.push(live);
             expected.push((number, endpoint, orbit, shell_pid));
         }
 
@@ -8722,9 +9106,8 @@ mod tests {
             }
         };
 
-        // EON-C11: surviving terminals without a committed identity refuse
-        // recovery and are never backfilled, first as pending pairs that
-        // recovery would stop, then as committed panes.
+        // Held leases make any attempt to acquire management fail as busy
+        // before the expected identity refusal, also for pending pairs.
         for pending in [true, false] {
             for (_, endpoint, ..) in &expected {
                 if pending {
@@ -8740,6 +9123,9 @@ mod tests {
                 !runtime.join("identity").exists(),
                 "refused recordless recovery backfilled the identity (pending: {pending})"
             );
+        }
+        for lease in leases {
+            sessions::tests::release_lease(lease);
         }
 
         // With the identity committed, Venus fails startup admission.
@@ -8841,6 +9227,128 @@ mod tests {
             terminal_access: crate::managed_environment::TerminalAccess::Window,
             send_enter_delay_ms: 300,
             send_typing_quiet_ms: 2000,
+        }
+    }
+
+    #[test]
+    fn failed_submit_does_not_retry_another_session() {
+        use crate::session_registry::{Registry, Worker};
+        use eon_workspace_protocol::current::WorkspaceTarget;
+
+        // A replacement worker opens the real registry. Give this child its own state.
+        let Some(root) = std::env::var_os("EON_TEST_FAILED_SUBMIT").map(PathBuf::from) else {
+            let root = TempDir::private();
+            assert!(
+                Command::new(std::env::current_exe().unwrap())
+                    .args([
+                        "--exact",
+                        "supervisor::tests::failed_submit_does_not_retry_another_session",
+                        "--nocapture"
+                    ])
+                    .env("EON_TEST_FAILED_SUBMIT", &root)
+                    .env("XDG_STATE_HOME", &root)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            return;
+        };
+        let inputs = crate::fixtures::inputs();
+        let mut saved = crate::checkpoint::tests::fixture();
+        saved.header.namespace = root.to_str().unwrap().into();
+        let generation = saved.header.generation.clone();
+        let runtime = crate::generation::generation_directory(&root, &generation);
+        prepare_runtime(&runtime).unwrap();
+        saved.core.sessions.truncate(2);
+        for member in &mut saved.core.sessions {
+            member.persistent_id = None;
+            member.tabs[0].directory = root.as_os_str().as_encoded_bytes().to_vec();
+        }
+        let (mut state, _lease, _) = leased_window(&runtime);
+        saved.core.sessions[0].tabs[0].columns[0].panes[0]
+            .run
+            .run_id = state.sessions[0].run_id().into();
+        let (members, _) = WorkspaceSet::restore_crashed(
+            &saved.core,
+            &state.sessions,
+            crate::workspace::IdAllocator::new(runtime.clone(), 0).unwrap(),
+            Some(Registry::new().unwrap()),
+            None,
+            &root,
+            inputs.defaults.popups.clone(),
+        )
+        .unwrap();
+        state.workspaces = Some(members);
+        state
+            .start_pump
+            .open_checkpoint(saved.header, None)
+            .unwrap();
+        state.registry_worker = Some(Worker::disconnected());
+        let poll = |state: &mut SupervisorState| {
+            state.poll_registry(&inputs, &root, &runtime, &generation)
+        };
+        poll(&mut state);
+        assert!(state.registry_worker.is_none());
+        let snapshot = |state: &SupervisorState| state.workspaces.as_ref().unwrap().snapshot();
+        let failure = snapshot(&state).workspaces[0]
+            .registration_error
+            .clone()
+            .unwrap();
+        assert!(failure.detail.contains("worker ended"), "{failure:?}");
+
+        for (id, count) in [("s2", 1), ("s1", 2)] {
+            for action in [
+                Action::Workspace(WorkspaceAction::SwitchWorkspace {
+                    workspace: WorkspaceTarget::LocalId(id.into()),
+                }),
+                Action::CreatePane {
+                    tab: None,
+                    argv: vec![],
+                    focus: true,
+                },
+            ] {
+                super::dispatch_control_request(
+                    super::Request {
+                        id: super::request_id(),
+                        caller: None,
+                        action,
+                    },
+                    &mut state,
+                    &inputs,
+                    &root,
+                    &runtime,
+                    &generation,
+                );
+            }
+            assert!(
+                matches!(&state.registry_pending, Some(super::RegistryPending::Recovery(target)) if target == id)
+            );
+            wait_until(
+                "registration did not finish",
+                Duration::from_secs(5),
+                || {
+                    poll(&mut state);
+                    state.registry_pending.is_none()
+                },
+            );
+            poll(&mut state);
+            assert!(
+                state.registry_pending.is_none(),
+                "unexpected retry after Start {id}"
+            );
+            assert_eq!(Registry::new().unwrap().list().unwrap().len(), count);
+            let view = snapshot(&state);
+            assert!(
+                view.workspaces
+                    .iter()
+                    .any(|w| w.id == id && w.persistent_id.is_some())
+            );
+            if id == "s2" {
+                assert_eq!(
+                    view.workspaces[0].registration_error.as_ref(),
+                    Some(&failure)
+                );
+            }
         }
     }
 
@@ -11427,7 +11935,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
 
     /// A window whose one pane is the live `terminal-1`, and the Orbit end of
     /// that terminal's lease, through which every read and send passes.
-    fn leased_window(root: &Path) -> (SupervisorState, UnixStream, String) {
+    pub(super) fn leased_window(root: &Path) -> (SupervisorState, UnixStream, String) {
         use orbit_protocol::management::TerminationReason::NaturalExit;
         let (state, peer, pane, _) = leased_window_at(root, 1, NaturalExit);
         (state, peer, pane)
@@ -12572,6 +13080,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
             crate::workspace::SessionOperation::Stop("terminal-9".into()),
             PairStart::Later,
             None,
+            None,
         );
         assert!(!state.start_pump.armed());
         drop((state, peer));
@@ -12612,7 +13121,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
     }
 
     /// Nothing reached the terminal's lease: no read, send or stop.
-    fn lease_untouched(peer: &UnixStream) -> bool {
+    pub(super) fn lease_untouched(peer: &UnixStream) -> bool {
         peer.set_nonblocking(true).unwrap();
         let mut byte = [0];
         let untouched = matches!(
@@ -15053,6 +15562,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
                     },
                     PairStart::Later,
                     None,
+                    None,
                 )
             };
             // Fails when a marker that cannot be cleared is reported as
@@ -15127,6 +15637,8 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
 
         let root = TempDir::new();
         let snapshot = Snapshot {
+            checkpoint_failure: None,
+            recovery: None,
             focus: None,
             input_lock: crate::fixtures::input_lock(),
             input_locked: false,
@@ -15153,6 +15665,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
             entries: Vec::new(),
             tabs: (1..=64)
                 .map(|number| Tab {
+                    inert: false,
                     id: format!("t{number}"),
                     directory: vec![b'/'; 4096],
                     pending: false,
@@ -15160,6 +15673,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
                     selected_popup: None,
                     columns: vec![Column {
                         panes: vec![Pane {
+                            stopped_reason: None,
                             label: format!("p{number}"),
                             pinned_name: None,
                             tag: None,
@@ -16798,8 +17312,9 @@ rows = 30
         let state = admission_state(&root, None, Vec::new());
         let (log, inputs) = (std::sync::Arc::clone(&state.log), crate::fixtures::inputs());
         let m = LaunchMode::Workspace;
+        let cleanup = super::GenerationCleanup::new(&rt, &log);
         super::service(
-            &inputs, &root, &lock, &root, &rt, g, m, &log, state, ctrl, None, None, None,
+            &inputs, &root, &lock, &root, &cleanup, &rt, g, m, &log, state, ctrl, None, None, None,
         )
         .unwrap();
         assert_eq!(reader.join().unwrap(), expected);
@@ -16861,7 +17376,20 @@ rows = 30
         });
         let m = LaunchMode::Workspace;
         super::service(
-            &inputs, &root, &lock, &root, &rt, &g, m, &log, state, ctrl, upd, None, None,
+            &inputs,
+            &root,
+            &lock,
+            &root,
+            &super::GenerationCleanup::new(&rt, &log),
+            &rt,
+            &g,
+            m,
+            &log,
+            state,
+            ctrl,
+            upd,
+            None,
+            None,
         )
         .unwrap();
         drop(lock);
@@ -17018,6 +17546,7 @@ rows = 30
             &root,
             &lock,
             &root,
+            &super::GenerationCleanup::new(&root, &log),
             &root,
             ADMISSION_GENERATION,
             LaunchMode::Workspace,

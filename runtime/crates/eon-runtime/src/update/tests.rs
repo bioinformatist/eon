@@ -980,8 +980,8 @@ fn the_endpoint_module_names_no_workspace_module() {
     for named in [
         "use eon_workspace_protocol::current::VERSION;",
         "crate::current::VERSION",
-        "use eon_workspace_protocol::v52::VERSION;",
-        "crate::v52",
+        "use eon_workspace_protocol::current::VERSION;",
+        "crate::current",
     ] {
         assert!(names_workspace_module(named), "{named}");
     }

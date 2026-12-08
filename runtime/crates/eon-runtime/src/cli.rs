@@ -5201,7 +5201,7 @@ mod tests {
     const ESCAPED_NAME: &str = r"A\u{2028}\u{202e}\u{301}B";
 
     #[test]
-    fn column_close_refusals_show_runtimes_scope() {
+    fn column_close_steps_follow_runtimes_answer() {
         use eon_workspace_protocol::current::{CloseTerminal, TerminalTarget, UntrackedRun};
         let mut scope = CloseScope {
             conditional: false,
@@ -7232,6 +7232,7 @@ mod tests {
             Sidebar, Tab, TargetId, TerminalTarget,
         };
         let pane = |id: &str, session: &str| Pane {
+            stopped_reason: None,
             id: id.into(),
             label: id.into(),
             pinned_name: None,
@@ -7251,6 +7252,8 @@ mod tests {
             name: name.into(),
         };
         let base_snapshot = || Snapshot {
+            checkpoint_failure: None,
+            recovery: None,
             focus: None,
             input_lock: crate::fixtures::input_lock(),
             input_locked: false,
@@ -7281,6 +7284,7 @@ mod tests {
             }],
             tabs: vec![
                 Tab {
+                    inert: false,
                     id: "t1".into(),
                     directory: b"/".to_vec(),
                     pending: false,
@@ -7294,6 +7298,7 @@ mod tests {
                     attention_rollup: None,
                 },
                 Tab {
+                    inert: false,
                     id: "t2".into(),
                     directory: b"/".to_vec(),
                     pending: false,
@@ -7303,6 +7308,10 @@ mod tests {
                     }],
                     selected_pane: Some("p2".into()),
                     popups: vec![Popup {
+                        stopped_reason: None,
+                        catalog_missing: false,
+                        launch_directory: None,
+                        saved_label: None,
                         id: "u1".into(),
                         entry: "git".into(),
                         session: "s4".into(),

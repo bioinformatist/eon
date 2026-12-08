@@ -127,6 +127,7 @@ impl<T: Clone + Debug + PartialEq> Codec<T> {
 fn responses() -> (Vec<Response>, Vec<LifecycleResponse>) {
     let pane = || terminal_target(TargetId::Pane("p2".into()), "terminal-2");
     let failure = Failure {
+        checkpoint: None,
         code: "busy".into(),
         detail: "no".into(),
     };
