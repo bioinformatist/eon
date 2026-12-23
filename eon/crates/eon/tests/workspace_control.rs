@@ -6489,11 +6489,11 @@ fn checkpoint_restores_original_ids_and_keeps_a_pending_picker_as_a_live_extra()
                 state.workspaces[0].persistent_id.as_deref() == Some(saved_id)
             });
             assert_eq!(attempts(), (1, 0));
-            assert!(
-                window
-                    .logs()
-                    .contains(&format!("{}Lookup({saved_id:?})", prefix(saved)))
-            );
+            assert!(window.logs().contains(&format!(
+                "{}Lookup({:?})",
+                prefix(saved),
+                saved_id.strip_prefix("ps-").unwrap()
+            )));
 
             switch(extra);
             let registry = window.root.join("state/eon/sessions");
@@ -6698,7 +6698,10 @@ fn damaged_checkpoint_keeps_real_runs_and_reopens_start_on_registration() {
             fs::read_dir(window.root.join("state/eon/sessions"))
                 .unwrap()
                 .filter_map(Result::ok)
-                .any(|entry| entry.file_name().to_string_lossy().contains(&original))
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .contains(original.strip_prefix("ps-").unwrap()))
         );
         assert_eq!(snapshot_sessions(&confirmed).len(), live.len() + 1);
         window.stop_generation(&mut replacement);
@@ -15981,7 +15984,7 @@ fn identity_record_retains_build_derived_launch_facts() {
     assert!(stopped.status.success(), "{stopped:?}");
     let result: serde_json::Value = serde_json::from_slice(&stopped.stdout).unwrap();
     assert_eq!(
-        result[0]["results"][0]["stopped"]["checkpoint_cleared"],
+        result["windows"][0]["results"][0]["stopped"]["checkpoint_cleared"],
         false
     );
     wait_for_successful_exit(&mut recovered.child);
@@ -24477,7 +24480,7 @@ fn other_eonw_windows_stop_with_the_reserved_stop() {
 
     // A recordless lifetime named after this build has no known active
     // build, so it is not current.
-    servers.push(other_eonw_supervisor(&runtime, current, &done, VERSION - 1));
+    servers.push(other_eonw_supervisor(&runtime, current, &done, 51));
     let listed = eon(&["window", "ls", "--json"], b"");
     let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
     let named = listed["windows"]
