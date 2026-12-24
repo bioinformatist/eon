@@ -336,17 +336,15 @@ pub(super) fn publish(path: &Path, bytes: &[u8]) -> Result<(), String> {
 
 /// Distinguishes failure before publication from a directory-sync failure after rename.
 pub(super) fn publish_outcome(path: &Path, bytes: &[u8]) -> Result<Result<(), String>, String> {
-    publication_outcome(publish_with(path, bytes, PublishMode::Replace, |_| Ok(())))
+    publish_outcome_with(path, bytes, |_| Ok(()))
 }
 
-#[cfg(test)]
-pub(super) fn publish_sync(
+pub(super) fn publish_outcome_with(
     path: &Path,
     bytes: &[u8],
-    unique: bool,
-    sync_directory: impl FnOnce(&File) -> io::Result<()>,
+    before: impl FnMut(Stage) -> Result<(), PublishError>,
 ) -> Result<Result<(), String>, String> {
-    publish_checked(path, bytes, unique, None, sync_directory)
+    publication_outcome(publish_with(path, bytes, PublishMode::Replace, before))
 }
 
 pub(super) fn publish_checked(
@@ -368,6 +366,7 @@ fn publication_outcome(result: Result<File, PublishError>) -> Result<Result<(), 
     }
 }
 
+/// Publishes through a temp of its own, for writers no lock serializes: the
 /// last rename wins and replaces whatever entry `path` held.
 pub(super) fn publish_unique(path: &Path, bytes: &[u8]) -> Result<(), String> {
     publish_with(path, bytes, PublishMode::Unserialized, |_| Ok(()))
@@ -509,11 +508,7 @@ fn publish_with_sync(
         published = true;
         before(Stage::DirectorySync)
             .map_err(PublishError::into_detail)
-            .and_then(|()| {
-                handle.check()?;
-                sync_directory(&handle.file)
-                    .map_err(|e| format!("cannot sync {}: {e}", handle.path.display()))
-            })
+            .and_then(|()| { handle.check()?; sync_directory(&handle.file).map_err(|e| format!("cannot sync {}: {e}", handle.path.display())) })
             .map_err(|detail| {
                 PublishError::Uncertain(format!(
                     "{} publication is uncertain after rename: {detail}",
