@@ -2236,6 +2236,7 @@ remains owned by `orb-vt-unicode-baselines-i32`; performance remains owned by
 
 ## Rules
 
+- [Orbit promises](PROMISES.md) lists the checks and gaps of the contracts it covers.
 - Each contract uses one `## ORB-CN — Name` heading and the required fields
   `Status`, `Consumer`, `Trigger`, `Result`, `Important failures`, `Owner`,
   `Boundary`, and `Proof`.
