@@ -246,6 +246,7 @@ fn subscribe(
         &mut output,
         &mut errors,
         stdout,
+        handshake(),
         deadline,
         take,
     );
@@ -553,16 +554,21 @@ enum Item<'a> {
 type Taken = std::io::Result<Option<i32>>;
 type Take<'t> = &'t mut dyn FnMut(&mut dyn Write, &mut dyn Write, Item<'_>) -> Taken;
 
+fn handshake() -> Instant {
+    Instant::now() + endpoint::CONTROL_TIMEOUT
+}
+
 fn consume(
     stream: &mut std::os::unix::net::UnixStream,
     output: &mut dyn Write,
     errors: &mut dyn Write,
     stdout: &Output,
+    handshake: Instant,
     deadline: Option<Instant>,
     take: Take,
 ) -> std::io::Result<i32> {
     use wire::SubscriptionMessage as Message;
-    let handshake = Some(Instant::now() + endpoint::CONTROL_TIMEOUT);
+    let handshake = Some(handshake);
     let subscribed = match read_message(stream, stdout, handshake)? {
         Message::Subscribed(value) => value,
         Message::Failure(error) => return refused(output, errors, stdout, &error, take),
@@ -570,6 +576,14 @@ fn consume(
     };
     bound_io(stream, stream.set_read_timeout(None))?;
     // The subscription's snapshot, then each gap's, reads its tabs before it is taken.
+    let mut read = |initial: bool| {
+        let limit = if initial { handshake } else { deadline };
+        let message = read_message(stream, stdout, limit)?;
+        if !initial && deadline.is_some_and(|end| Instant::now() >= end) {
+            return Err(std::io::ErrorKind::TimedOut.into());
+        }
+        Ok(message)
+    };
     let (mut seq, mut snapshot) = (subscribed.seq, Some(None::<wire::Gap>));
     loop {
         let taken = if let Some(gap) = snapshot.take() {
@@ -577,20 +591,20 @@ fn consume(
                 .as_ref()
                 .map_or(subscribed.snapshot.as_ref(), |gap| Some(&gap.snapshot));
             // The deadline bounds a gap's tabs, never the first snapshot's.
-            match read_tabs(stream, stdout, state, gap.as_ref().and(deadline)) {
+            match read_tabs(state, || read(gap.is_none())) {
                 Ok(TabRead::Complete(tabs)) => take(
                     output,
                     errors,
                     Item::Snapshot(&subscribed, gap.as_ref(), &tabs),
                 )?,
                 Ok(TabRead::End(ended)) => take(output, errors, Item::End(ended))?,
-                Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+                Err(error) if gap.is_some() && error.kind() == std::io::ErrorKind::TimedOut => {
                     take(output, errors, Item::Timeout)?
                 }
                 Err(error) => return Err(error),
             }
         } else {
-            match read_message(stream, stdout, deadline) {
+            match read(false) {
                 Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
                     take(output, errors, Item::Timeout)?
                 }
@@ -783,15 +797,13 @@ enum TabRead {
 }
 
 fn read_tabs(
-    stream: &mut std::os::unix::net::UnixStream,
-    stdout: &Output,
     snapshot: Option<&wire::WindowSnapshot>,
-    deadline: Option<Instant>,
+    mut read: impl FnMut() -> std::io::Result<wire::SubscriptionMessage>,
 ) -> std::io::Result<TabRead> {
     let mut groups: Vec<wire::Tabs> = Vec::new();
     let mut terminals = 0;
     for _ in 0..snapshot.map_or(0, |snapshot| snapshot.tab_messages) {
-        let group = match read_message(stream, stdout, deadline)? {
+        let group = match read()? {
             wire::SubscriptionMessage::Tabs(group) => group,
             wire::SubscriptionMessage::End(end) => return Ok(TabRead::End(end)),
             _ => return Err(invalid("expected TABS")),
@@ -839,7 +851,9 @@ pub(super) fn has_agent(socket: &Path, caller: Option<String>, id: &str) -> Resu
             wire::SubscriptionMessage::Failure(failure) => return Ok(Err(failure)),
             _ => return Err(invalid("expected SUBSCRIBED")),
         };
-        match read_tabs(&mut stream, &stdout, head.snapshot.as_ref(), deadline)? {
+        match read_tabs(head.snapshot.as_ref(), || {
+            read_message(&mut stream, &stdout, deadline)
+        })? {
             TabRead::Complete(tabs) => Ok(Ok((head, tabs))),
             TabRead::End(_) => Err(invalid("the window ended")),
         }
@@ -1260,7 +1274,15 @@ pub(super) mod tests {
         });
         let (mut output, mut errors) = (Vec::new(), Vec::new());
         let stdout = Output::default();
-        let result = consume(&mut reader, &mut output, &mut errors, &stdout, None, take);
+        let result = consume(
+            &mut reader,
+            &mut output,
+            &mut errors,
+            &stdout,
+            handshake(),
+            None,
+            take,
+        );
         // A sink that ends early leaves the writer its unread frames.
         drop(reader);
         sender.join().unwrap();
@@ -1658,6 +1680,7 @@ pub(super) mod tests {
             &mut &socket,
             &mut Vec::new(),
             &output,
+            handshake(),
             None,
             &mut |output, errors, item| print(true, output, errors, item),
         )
@@ -1696,6 +1719,7 @@ pub(super) mod tests {
                     &mut &socket,
                     &mut Vec::new(),
                     &output,
+                    handshake(),
                     None,
                     &mut |output, errors, item| print(true, output, errors, item),
                 );
@@ -1753,6 +1777,7 @@ pub(super) mod tests {
                 &mut output,
                 &mut errors,
                 &Output::default(),
+                handshake(),
                 None,
                 &mut |output, errors, item| print(false, output, errors, item)
             )
@@ -1779,6 +1804,7 @@ pub(super) mod tests {
                     &mut Vec::new(),
                     &mut Vec::new(),
                     &Output::default(),
+                    handshake(),
                     None,
                     &mut |output, errors, item| print(true, output, errors, item),
                 ),
@@ -1866,6 +1892,78 @@ pub(super) mod tests {
     fn waiting(rest: &str) -> Waiter {
         parse_wait(&wait_args(rest)).unwrap().1
     }
+    #[test]
+    fn expired_wait_ignores_queued_idle() {
+        use AttentionState::{Idle, Working};
+        let (snapshot, mut tabs) = state();
+        tabs.tabs[0].columns[0].panes[0].attention = attention(Some(Working));
+        tabs.tabs[0].attention_rollup = Some(Working);
+        let mut idle = tabs.clone();
+        idle.tabs[0].columns[0].panes[0].attention = attention(Some(Idle));
+        idle.tabs[0].attention_rollup = Some(Idle);
+        let gap = M::Gap(wire::Gap {
+            seq: 1,
+            reason: wire::GapReason::Overflow,
+            snapshot: snapshot.clone(),
+        });
+        for tail in [
+            vec![report(1, "p1", "terminal-1", Some(Idle), false)],
+            vec![gap, M::Tabs(idle)],
+            vec![M::End(wire::End::TargetsGone)],
+        ] {
+            let (mut reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            let initial = [subscribed(Some(snapshot.clone())), M::Tabs(tabs.clone())];
+            for message in initial.into_iter().chain(tail) {
+                writer
+                    .write_all(&wire::encode_subscription_message(&message).unwrap())
+                    .unwrap();
+            }
+            let (mut output, mut errors) = (Vec::new(), Vec::new());
+            let (.., mut waiter, deadline) =
+                parse_wait(&wait_args("p1 --until settled --timeout 0 --json")).unwrap();
+            let status = consume(
+                &mut reader,
+                &mut output,
+                &mut errors,
+                &Output::default(),
+                handshake(),
+                deadline,
+                &mut |out, err, item| waiter.take(out, err, item),
+            )
+            .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&output).unwrap();
+            assert_eq!(status, 1, "{json}");
+            assert_eq!(json["error"]["code"], "wait-timeout");
+            assert!(json.get("type").is_none() && errors.is_empty());
+        }
+    }
+
+    #[test]
+    fn missing_initial_tabs_exhaust_the_handshake() {
+        let (mut reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let head = subscribed(Some(state().0));
+        writer
+            .write_all(&wire::encode_subscription_message(&head).unwrap())
+            .unwrap();
+        let stdout = Output::default();
+        let now = Instant::now();
+        let result = consume(
+            &mut reader,
+            &mut Vec::new(),
+            &mut Vec::new(),
+            &stdout,
+            now,
+            Some(now),
+            &mut |_, _, _| panic!("incomplete initial snapshot reached the waiter"),
+        );
+        assert_eq!(
+            result.as_ref().unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert_eq!(stream_result(result, &stdout).unwrap_err().status, 4);
+        drop(writer);
+    }
+
     // EON-C39 `pane wait`: each condition against every attention state, delivered by the
     // snapshot, an event or a gap, as the contract lists the states each one takes.
     #[test]
@@ -2038,6 +2136,7 @@ pub(super) mod tests {
                 &mut output,
                 &mut errors,
                 &stdout,
+                handshake(),
                 deadline,
                 take,
             );

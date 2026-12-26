@@ -2657,6 +2657,8 @@ a wait started before an agent's first report does not return at once. The
 wait follows the target's terminal, as `--target` does, so a parked popup that
 becomes a pane is still the same target. There is no default timeout;
 `--timeout SECONDS` (decimal, 0 tests the current state) bounds the wait.
+A zero timeout tests the initial snapshot only. Once the timeout passes, even
+queued events cannot satisfy the wait.
 
 It exits 0 and prints the target's last attention: its state, or `none`, or
 with `--json` `{"schema_version": 1, "attention": ...}` with the attention

@@ -10,6 +10,11 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon pane wait` now exits 1 with `wait-timeout` when the limit passes even
+  if events keep arriving. `--timeout` starts before the connection is set
+  up. Setup has its own time limits, and the first snapshot is always tested,
+  also with a zero timeout. If that snapshot stalls, `eon pane wait` and
+  `eon events` exit 4 when the setup time runs out (`eon-3uvrz`).
 - `eon agent inbox` now saves `-h` and `--help` in option values and message
   text, and delivers answers even when the target file contains non-UTF-8
   bytes or an earlier message quotes the answer. Put `--` before text that
