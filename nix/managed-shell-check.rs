@@ -51,6 +51,21 @@ impl Shell {
         .unwrap();
         // These scenarios have a host Atuin, which records its calls and searches nothing.
         let mut path = format!("{}/libexec/eon/bin", args[1]);
+        if name.contains("older") {
+            let older = home.join("older/libexec/eon/bin");
+            fs::create_dir_all(&older).unwrap();
+            // `managed_path` knows a build by this link, so take the packaged one.
+            let nu = fs::read_link(Path::new(&path).join("nu")).unwrap();
+            std::os::unix::fs::symlink(nu, older.join("nu")).unwrap();
+            let atuin = older.join("atuin");
+            let script = format!(
+                "#!{}\nprintf 'older %s\\n' \"$*\" >>\"$HOME/atuin-calls\"\nexit 1\n",
+                args[6]
+            );
+            fs::write(&atuin, script).unwrap();
+            fs::set_permissions(&atuin, fs::Permissions::from_mode(0o755)).unwrap();
+            path = older.display().to_string();
+        }
         if name.contains("proxy") {
             // The real Atuin at args[7], set to start its PTY proxy.
             fs::create_dir(home.join(".config/atuin")).unwrap();
@@ -297,7 +312,8 @@ fn common(shell: &str, name: &str, rc: &str, settings: &str, term: &str) {
         );
         s.command("test -n \"${BLE_ATTACHED-}\"", 0);
     }
-    if name == "bash-preexec-host" {
+    if name.starts_with("bash-preexec") {
+        // bash-preexec misses the first command, so this one goes before those that count.
         s.command("test -n \"${bash_preexec_imported-}\"", 0);
     }
     let success = s.command("printf '%s%s\\n' hel lo", 0);
@@ -309,6 +325,7 @@ fn common(shell: &str, name: &str, rc: &str, settings: &str, term: &str) {
     } else if name.ends_with("host") {
         // Observe the hook's real CLI call, without depending on Atuin's async DB commit.
         s.command("bash -c 'for _ in {1..100}; do grep -qE \"^history end --exit[= ]7 \" \"$HOME/atuin-calls\" && break; sleep .05; done'", 0);
+        s.command("atuin plain", 0);
         // A later PATH change moves the plain command, not the hooks.
         s.command("bash -c 'mkdir decoy; ln -s $SHELL decoy/atuin'", 0);
         s.command(
@@ -329,6 +346,7 @@ fn common(shell: &str, name: &str, rc: &str, settings: &str, term: &str) {
         for expected in [
             "history start -- printf '%s%s\\n' hel lo",
             "history end --exit 7",
+            "plain",
             "history start -- echo pinned",
             "search",
         ] {
@@ -399,7 +417,9 @@ fn main() {
     common("bash", "bash-default", "", "", "eon");
     common("nu", "nu-default", "", "", "eon");
     common("nu", "nu-vscode", "", "", "vscode");
-    common("nu", "nu-host", "", "", "eon");
+    for name in ["nu-host", "nu-older-host"] {
+        common("nu", name, "", "", "eon");
+    }
     common(
         "nu",
         "nu-host-off",
@@ -423,7 +443,11 @@ fn main() {
         off,
         "eon",
     );
-    for (name, framework) in [("bash-preexec-host", &args[3]), ("blesh", &args[4])] {
+    for (name, framework) in [
+        ("bash-preexec-host", &args[3]),
+        ("bash-preexec-older-host", &args[3]),
+        ("blesh", &args[4]),
+    ] {
         common(
             "bash",
             name,

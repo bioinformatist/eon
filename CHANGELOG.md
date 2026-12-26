@@ -10,6 +10,11 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- When you start this version by its path from a terminal of another Eon version,
+  the new window no longer inherits that version's private tool folders. Your own
+  Atuin is found first there too, and so is your own Helix with the `no-helix`
+  package. Plain `eon` in the older terminal still opens the older version
+  (`eon-44uof`, EON-C9).
 - Action needed: if you want the Agent popup to start a new Claude conversation
   each time, as before, set `conversation = "new"` under `[popups.agent]`. The
   new default `"same"` reopens the tab's own Claude conversation, and asks first

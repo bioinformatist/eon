@@ -8,7 +8,7 @@ use std::{
     io::{self, Write},
     iter,
     ops::RangeInclusive,
-    os::unix::{ffi::OsStrExt, fs::MetadataExt, process::CommandExt},
+    os::unix::{ffi::OsStrExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -3142,19 +3142,25 @@ fn parse_configuration_text(source: &str, path: &Path) -> Result<EonConfig, Stri
         .map_err(|error: toml::de::Error| invalid_configuration_error(path, error))
 }
 
-/// `path` between `prefix` and `tail`, each there once. The tail leaves its earlier places under
-/// any absolute name, so a nested Eon never promotes it over the host's directories. A relative
-/// entry stays: it names another directory in the terminal than in this process.
+/// `path` between `prefix` and `tail`, each there once. An absolute entry that resolves to `tail` or
+/// to a private tool directory of any Eon build is left out, so a window started from an older Eon
+/// does not inherit that build's directories before the host's. A build is known by its `nu` link. A
+/// relative entry stays: it names another directory in the terminal than in this process.
 fn managed_path(
     prefix: &Path,
     tail: Option<&Path>,
     path: Option<&OsStr>,
 ) -> Result<OsString, String> {
-    let identity = |path: &Path| {
-        let metadata = fs::metadata(path).ok()?;
-        Some((metadata.dev(), metadata.ino()))
+    let own_tail = tail.and_then(|tail| fs::canonicalize(tail).ok());
+    let eon_owned = |path: &Path| {
+        fs::canonicalize(path).is_ok_and(|real| {
+            own_tail.as_ref() == Some(&real)
+                || (real.ends_with("libexec/eon/bin")
+                    || real.ends_with("libexec/eon/atuin-fallback"))
+                    && fs::read_link(real.join("../bin/nu"))
+                        .is_ok_and(|link| link == Path::new("../../../bin/eon-nu"))
+        })
     };
-    let tail_identity = tail.and_then(identity);
     let inherited = path
         .map(env::split_paths)
         .into_iter()
@@ -3162,9 +3168,7 @@ fn managed_path(
         .filter(|path| {
             path != prefix
                 && Some(path.as_path()) != tail
-                && (path.is_relative()
-                    || tail_identity.is_none()
-                    || identity(path) != tail_identity)
+                && (path.is_relative() || !eon_owned(path))
         });
     let paths = iter::once(prefix.to_path_buf())
         .chain(inherited)
@@ -5898,37 +5902,92 @@ label = "Browse"
     #[test]
     fn session_path_contains_one_managed_prefix() {
         let root = TempDir::new();
-        let [tail, alias, other] = ["tail", "alias", "other"].map(|name| root.join(name));
-        fs::create_dir(&tail).unwrap();
-        fs::create_dir(&other).unwrap();
-        std::os::unix::fs::symlink(&tail, &alias).unwrap();
-        let [tail, alias, other] = [tail, alias, other].map(|p| p.to_str().unwrap().to_owned());
+        let dir = |name: &str| {
+            let path = root.join(name);
+            fs::create_dir_all(&path).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let link = |target: &str, name: &str| {
+            let path = root.join(name);
+            std::os::unix::fs::symlink(target, &path).unwrap();
+            path.to_str().unwrap().to_owned()
+        };
+        let tail = dir("tail");
+        let other = dir("other");
+        let new_bin = dir("new/libexec/eon/bin");
+        let new_tail = dir("new/libexec/eon/atuin-fallback");
+        let old_bin = dir("old/libexec/eon/bin");
+        let old_tail = dir("old/libexec/eon/atuin-fallback");
+        let nix_atuin = dir("store/0123456789abcdef-atuin-18.17.0/bin");
+        let profile = dir("profile/bin");
+        let similar = dir("old/libexec/eon/bin-other");
+        // The person's own directory, beside a launcher link to an installed Eon.
+        let person = dir("person/libexec/eon/bin");
+        fs::write(format!("{}/eon", dir("person/bin")), "").unwrap();
+        link("/usr/bin/nu", "person/libexec/eon/bin/nu");
+        for build in ["new", "old"] {
+            link(
+                "../../../bin/eon-nu",
+                &format!("{build}/libexec/eon/bin/nu"),
+            );
+        }
+        let alias = link(&tail, "alias");
+        let other_link = link(&other, "other-link");
+        let old_bin_link = link(&old_bin, "old-bin-link");
+        let old_tail_link = link(&old_tail, "old-tail-link");
         // The tail from this process's directory, which a terminal elsewhere resolves differently.
         let depth = std::env::current_dir().unwrap().components().count() - 1;
         let relative = format!("{}{}", "../".repeat(depth), &tail[1..]);
-        assert!(Path::new(&relative).is_dir());
+        let relative_old = format!("{}{}", "../".repeat(depth), &old_bin[1..]);
+        assert!(Path::new(&relative).is_dir() && Path::new(&relative_old).is_dir());
         // An Eon inside Eon inherits both directories; a missing tail still goes last.
-        for (tail, path, expected) in [
+        for (prefix, tail, path, expected) in [
             (
+                "/m/bin",
                 None,
                 Some("/m/bin:/usr/bin:/m/bin".into()),
                 "/m/bin:/usr/bin".into(),
             ),
-            (None, None, "/m/bin".into()),
-            (Some(&tail), None, format!("/m/bin:{tail}")),
+            ("/m/bin", None, None, "/m/bin".into()),
             (
-                Some(&tail),
+                "/m/bin",
+                Some(tail.as_str()),
+                None,
+                format!("/m/bin:{tail}"),
+            ),
+            (
+                "/m/bin",
+                Some(tail.as_str()),
                 Some(format!("{alias}:/m/bin:{relative}::{tail}/:{other}:")),
                 format!("/m/bin:{relative}::{other}::{tail}"),
             ),
             (
-                Some(&"/gone".into()),
+                "/m/bin",
+                Some("/gone"),
                 Some("/missing:/gone:/usr/bin".into()),
                 "/m/bin:/missing:/usr/bin:/gone".into(),
             ),
+            // Two builds, link to older folder, Nix-store Atuin, profile, look-alikes.
+            (
+                new_bin.as_str(),
+                Some(new_tail.as_str()),
+                Some(format!(
+                    "{old_bin}/:{old_bin_link}:{profile}:{nix_atuin}:{other_link}:{similar}:{person}:{relative_old}:/missing/libexec/eon/bin:{old_tail}:{old_tail_link}"
+                )),
+                format!(
+                    "{new_bin}:{profile}:{nix_atuin}:{other_link}:{similar}:{person}:{relative_old}:/missing/libexec/eon/bin:{new_tail}"
+                ),
+            ),
+            // No Atuin on PATH, and no-helix: the older folder goes so the person's folder wins.
+            (
+                new_bin.as_str(),
+                Some(new_tail.as_str()),
+                Some(format!("{old_bin}:{other}:{old_tail}")),
+                format!("{new_bin}:{other}:{new_tail}"),
+            ),
         ] {
             let path = path.as_deref().map(OsStr::new);
-            let joined = managed_path(Path::new("/m/bin"), tail.map(Path::new), path).unwrap();
+            let joined = managed_path(Path::new(prefix), tail.map(Path::new), path).unwrap();
             assert_eq!(joined.to_str().unwrap(), expected, "{path:?}");
         }
     }

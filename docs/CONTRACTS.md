@@ -330,6 +330,7 @@ names its socket. CLI JSON names a session `session` and a terminal
   Amended on 2026-12-01 (approved by eon-desk, item 4) by `eon-28737`: optional Anima playback fallback.
   Amended on 2026-12-01 (approved by eon-desk, item 2) by `eon-grp8v`: Reload's Nix store check.
   Amended on 2026-12-21 (approved by eon-desk under Lucca's delegation) by `eon-0w5w1`: the Atuin fallback input and a local Atuin's fingerprint.
+  Amended on 2026-12-25 (approved by eon-desk) by `eon-44uof`: EON-C9's check of tool directories on the inherited PATH.
 - **Consumer:** Eon launch and every distribution channel.
 - **Trigger:** A channel supplies exact component artifacts to Eon.
 - **Result:** Eon receives explicit component paths, treats Nix store paths as
@@ -357,6 +358,8 @@ names its socket. CLI JSON names a session `session` and a terminal
 - **Consumes:** EON-C2's component graph.
 - **Boundary:** Runtime code does not construct, persist, inspect, or derive
   identity from Nix store paths. As an exception, EON-C11 Reload checks that the requested Venus is a canonical, non-writable executable in `/nix/store`.
+  EON-C9 recognizes the private tool directories of other builds on the
+  inherited PATH by their layout and derives nothing else from them.
   The source digest reads workspace files, never store or profile paths.
   The local artifact fingerprint is computed by Nix at composition time
   and supplied as opaque metadata. Runtime and the source digest do not
@@ -1392,6 +1395,7 @@ names its socket. CLI JSON names a session `session` and a terminal
   Amended on 2026-12-21 (approved by eon-desk under Lucca's delegation) by `eon-0w5w1`: the Atuin on the person's PATH comes before the bundled one.
   On 2026-12-22 eon-desk also approved the exception for Atuin's PTY proxy.
   Amended on 2026-12-22 (approved by eon-desk) by `eon-r0ydh`: configuration checks report a deprecated key that is set, with the code `deprecated-key`.
+  Amended on 2026-12-25 (approved by eon-desk) by `eon-44uof`: the inherited PATH leaves out the private tool directories of every Eon build.
 - **Consumer:** People and agents inspecting Eon configuration defaults and
   paths, checking configuration or importing Nova configuration, Eon terminals
   launched under Nushell or Bash,
@@ -1513,7 +1517,11 @@ names its socket. CLI JSON names a session `session` and a terminal
     `shell.atuin = false` suppresses Eon's activation.
   - The private terminal PATH places the bundled Atuin in a fallback-only
     directory after the inherited PATH, including for arbitrary terminal
-    argv and plain `atuin` commands. Other managed commands retain their
+    argv and plain `atuin` commands. The inherited PATH leaves out the managed
+    command directory and the Atuin fallback directory of every Eon build,
+    also when a symbolic link names them, and keeps every other entry in its
+    place and order. A directory mounted at another path is not recognized and
+    stays. Other managed commands retain their
     existing prefix. Managed Bash after native `~/.bashrc` and Nushell
     after native env/config and before user autoload relocate any existing
     fallback entries to one tail entry, preserving their removal if native
