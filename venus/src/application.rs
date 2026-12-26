@@ -8631,6 +8631,7 @@ fn workspace_focus_lost(focus: WorkspaceFocus, before: &Snapshot, after: &Snapsh
                 || active_popup(before).map(|popup| popup.id.as_str())
                     != active_popup(after).map(|popup| popup.id.as_str())
         }
+        WorkspaceFocus::Header(WorkspaceHeaderControl::CloseTab) => switched_tab,
         WorkspaceFocus::Sidebar => switched_workspace,
         _ => false,
     }

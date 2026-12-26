@@ -7753,6 +7753,74 @@ fn eon_bar_empty_drag_reaches_rune_host_hook_and_ignores_non_bar_input() {
     assert_eq!(send(host, btn(l, down), Ok(())), 2);
 }
 
+/// Switches to `shown` among tabs t1 to t`count`, each with its own pane, then draws `frames`.
+fn show_tab(rig: &mut HeadingRig, count: usize, shown: &str, frames: usize) {
+    let mut snapshot = heading_snapshot(count, 1, false, false);
+    let mut tab = snapshot.tabs.remove(0);
+    for (index, column) in std::mem::take(&mut tab.columns).into_iter().enumerate() {
+        let mut tab = tab.clone();
+        tab.id = format!("t{}", index + 1);
+        tab.selected_pane = Some(column.expanded.clone());
+        tab.columns = vec![column];
+        snapshot.tabs.push(tab);
+    }
+    snapshot.workspaces[0].tab_count = snapshot.tabs.len();
+    snapshot.active_tab = shown.into();
+    let app = &mut rig.rt.state.app;
+    app.handle_workspace(snapshot_event(snapshot));
+    rig.frames(frames);
+}
+
+#[test]
+fn stale_accessible_close_tab_never_closes_the_tab_shown_in_its_place() {
+    use accesskit::Action::Click;
+    let mut rig = HeadingRig::new(busy_host(|| {}));
+    let (transport, queued) = WorkspaceTransport::capture();
+    rig.rt.state.app.workspace_transport = Some(transport);
+    let _link = activate_a11y(&mut rig.rt);
+    rig.rt.state.window_event(WindowEvent::Focused(true));
+    let [old, new] = ["t1", "t2"].map(|tab| {
+        show_tab(&mut rig, 2, tab, 4);
+        let tree = rig.rt.accessibility_tree();
+        let close = tree.nodes.iter().map(|(_, node)| node).find(|node| {
+            node.supports_action(Click) && node.label().is_some_and(|l| l.starts_with("Close tab"))
+        });
+        close.unwrap().author_id().unwrap().to_owned()
+    });
+    let close = WorkspaceAction::Workspace(CommonAction::CloseTab { tab: "t2".into() });
+    for (key, closed) in [(old, None), (new, Some(Outgoing::Action(close)))] {
+        rig.rt.accessibility_action(&key, Click, None);
+        rig.frame();
+        assert_eq!(queued.try_recv().ok().map(|(action, _)| action), closed);
+    }
+}
+
+#[test]
+fn held_close_tab_press_closes_only_the_tab_it_began_on() {
+    let mut rig = HeadingRig::new(busy_host(|| {}));
+    let (transport, queued) = WorkspaceTransport::capture();
+    rig.rt.state.app.workspace_transport = Some(transport);
+    let close = WorkspaceAction::Workspace(CommonAction::CloseTab { tab: "t1".into() });
+    for (count, shown, frames, closed) in [
+        (2, "t2", 0, None),
+        (2, "t2", 4, None),
+        (3, "t1", 4, Some(Outgoing::Action(close))),
+    ] {
+        show_tab(&mut rig, 2, "t1", 4);
+        let scene = rig.rt.state.app.workspace_scene().unwrap();
+        let mut controls = scene.header_controls();
+        let control = controls.find(|control| control.kind == WorkspaceHeaderControl::CloseTab);
+        let (x, y) = centre(control.unwrap().rect);
+        rig.rt.state.app.cursor = PhysicalPosition::new(x.into(), y.into());
+        left(&mut rig.rt.state, ElementState::Pressed);
+        assert!(rig.rt.state.app.header_press.is_some());
+        show_tab(&mut rig, count, shown, frames);
+        left(&mut rig.rt.state, ElementState::Released);
+        let sent = queued.try_recv().ok().map(|(action, _)| action);
+        assert_eq!(sent, closed, "{count} tabs, {shown} shown, {frames} frames");
+    }
+}
+
 /// A refused accessibility action opens, moves, forgets and sends nothing (eon-l2urc).
 #[test]
 fn accessibility_acts_only_on_the_open_dialog() {

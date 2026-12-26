@@ -967,6 +967,7 @@ fn workspace_switch_retires_item_focus_even_when_ids_match() {
         Panes,
         PaneAction(PaneHeaderAction::Close),
         Sidebar,
+        Header(WorkspaceHeaderControl::CloseTab),
         HeadingAction(crate::HeadingAction::CloseStack(0)),
         HeadingAction(crate::HeadingAction::HidePopup),
     ] {
@@ -975,9 +976,45 @@ fn workspace_switch_retires_item_focus_even_when_ids_match() {
     for focus in [
         Terminal,
         Header(WorkspaceHeaderControl::Shortcuts),
+        Header(WorkspaceHeaderControl::NewTab),
+        Header(WorkspaceHeaderControl::WindowMenu),
         HeadingAction(crate::HeadingAction::HideSidebar),
     ] {
         assert!(!workspace_focus_lost(focus, &before, &after), "{focus:?}");
+    }
+}
+
+#[test]
+fn close_tab_focus_never_closes_a_tab_switched_in_from_outside() {
+    let focus = WorkspaceFocus::Header(WorkspaceHeaderControl::CloseTab);
+    let close = WorkspaceAction::Workspace(CommonAction::CloseTab { tab: "t2".into() });
+    for code in [KeyCode::Enter, KeyCode::Space] {
+        let mut rig = JumpRig::new();
+        rig.app.set_workspace_focus(focus);
+        let mut elsewhere = rig.reached.clone();
+        elsewhere.active_tab = "t1".into();
+        elsewhere.tabs[1].directory = b"/elsewhere".to_vec();
+        let update = WorkspaceEvent::Response(Response::Snapshot(elsewhere));
+        rig.app.handle_workspace(update);
+        assert_eq!(rig.app.workspace_focus, focus);
+        let _target = JumpRig::attach_to(&mut rig.app, rig.reached.clone());
+        let left = rig.app.workspace_focus;
+        rig.app.prepare_workspace();
+        let shown = rig.app.presentation.candidate(None);
+        rig.app.presentation.publish(shown);
+        for closed in [None, Some(Outgoing::Action(close.clone()))] {
+            if closed.is_some() {
+                rig.app.set_workspace_focus(focus);
+            }
+            rig.app.handle_shortcut_key(&ShortcutKey {
+                physical_key: PhysicalKey::Code(code),
+                state: ElementState::Pressed,
+                repeat: false,
+            });
+            let sent = rig.queued.try_recv().ok().map(|(action, _)| action);
+            assert_eq!(sent, closed, "{code:?}");
+        }
+        assert_eq!(left, WorkspaceFocus::Terminal);
     }
 }
 

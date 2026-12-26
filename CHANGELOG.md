@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Switching to another tab or session clears the keyboard focus on the Close tab
+  button, so Enter or Space no longer closes the tab that just appeared
+  (`eon-dud7p`).
 - On Linux, a window or client that stops reading but keeps sending can no longer
   freeze its terminal. The terminal disconnects it within about five seconds
   (`eon-t163a`).
