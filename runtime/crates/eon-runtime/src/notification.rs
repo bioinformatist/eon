@@ -13,7 +13,7 @@
 use super::{
     attention::{NoticeDispatch, NoticeKind},
     running::window_label,
-    windows::canonical_window_id,
+    windows::{canonical_window_id, stop_command},
 };
 use eon_workspace_protocol::v52::WindowEntry;
 use std::sync::mpsc;
@@ -53,7 +53,7 @@ pub(super) struct NoticeWindow {
     name: String,
     /// The independent window's ID; `None` in the default namespace.
     id: Option<String>,
-    /// The window's ID, cut to 8 digits so that a lifetime ID fits a small notice.
+    /// Full typed ID of the window or default-namespace lifetime.
     attach_id: String,
     stop_command: String,
     terminals: usize,
@@ -63,12 +63,12 @@ pub(super) struct NoticeWindow {
 
 impl NoticeWindow {
     pub(super) fn new(window: &WindowEntry) -> Self {
-        let id = canonical_window_id(window.window.as_deref(), &window.generation);
+        let independent = window.window.as_deref();
         Self {
             name: window_label(window),
             id: window.window.clone(),
-            attach_id: id.chars().take("w-g1-01234567".len()).collect(),
-            stop_command: format!("eon window stop {id}"),
+            stop_command: stop_command(independent, &window.generation),
+            attach_id: canonical_window_id(independent, &window.generation),
             terminals: window.live_terminals.unwrap_or(0).into(),
             unclean: false,
         }
@@ -336,10 +336,13 @@ pub(super) fn notice_text(window: &NoticeWindow, actions: bool) -> (String, Stri
     };
     let to_return = match &window.id {
         _ if window.unclean => format!(
-            "Run `eon window attach {}` to return. Log: `eon report` there.",
+            "Run `eon window attach {:.13}` to return. Log: `eon report` there.",
             window.attach_id
         ),
-        None => "Open Eon to return.".to_owned(),
+        None => format!(
+            "Open Eon to return. After an update, run `eon window attach {:.13}`.",
+            window.attach_id
+        ),
         Some(id) => format!("Run `eon window attach {id}` to return."),
     };
     let mut body = format!("{count} {to_return}");
@@ -363,7 +366,7 @@ fn confirm_text(window: &NoticeWindow) -> (String, String) {
 
 /// A failed Stop may have stopped some terminals, and the window stays for a
 /// retried Stop (EON-C11).
-fn failure_text(window: &NoticeWindow) -> (String, String) {
+pub(super) fn failure_text(window: &NoticeWindow) -> (String, String) {
     (
         format!("Eon could not quit {}", window.name),
         escape_body(&format!(
@@ -1408,14 +1411,7 @@ mod linux {
         }
 
         fn window() -> NoticeWindow {
-            NoticeWindow {
-                name: "w".into(),
-                id: None,
-                attach_id: "default".into(),
-                stop_command: "eon window stop default".into(),
-                terminals: 1,
-                unclean: false,
-            }
+            super::super::tests::window("w", None, 1)
         }
 
         fn log() -> Arc<DiagnosticLog> {
@@ -1440,7 +1436,7 @@ mod linux {
                     destination: destination.into(),
                     replaces,
                     summary: "Eon window w is still running".into(),
-                    body: "1 terminal keeps running in the background. Open Eon to return.".into(),
+                    body: "1 terminal keeps running in the background. Open Eon to return. After an update, run `eon window attach w-g1-01234567`.".into(),
                     actions: &[QUIT, "Quit"],
                     sound: Sound::Default,
                 })
@@ -2265,7 +2261,7 @@ mod other {
 mod tests {
     use super::*;
 
-    fn window(name: &str, id: Option<&str>, terminals: u16) -> NoticeWindow {
+    pub(super) fn window(name: &str, id: Option<&str>, terminals: u16) -> NoticeWindow {
         NoticeWindow::new(&WindowEntry {
             created_build: Some("g1-00000000000000000000000000000001".into()),
             active_build: Some("g1-00000000000000000000000000000001".into()),
@@ -2284,20 +2280,21 @@ mod tests {
             notice_text(&window("refs", None, 1), true),
             (
                 "Eon window refs is still running".into(),
-                "1 terminal keeps running in the background. Open Eon to return.".into()
+                "1 terminal keeps running in the background. Open Eon to return. After an update, run `eon window attach w-g1-01234567`.".into()
             )
         );
         assert_eq!(
             notice_text(&window("~", None, 0), true).1,
-            "A picker still runs. Open Eon to return."
+            "A picker still runs. Open Eon to return. After an update, run `eon window attach w-g1-01234567`."
         );
+        let independent = "w-0a1b2c3d --generation g1-0123456789abcdef0123456789abcdef";
         for (id, typed, full) in [
             (
                 None,
                 "w-g1-01234567",
                 "w-g1-0123456789abcdef0123456789abcdef",
             ),
-            (Some("w-0a1b2c3d"), "w-0a1b2c3d", "w-0a1b2c3d"),
+            (Some("w-0a1b2c3d"), "w-0a1b2c3d", independent),
         ] {
             for (terminals, runs) in [
                 (0, "A picker still runs."),
@@ -2318,6 +2315,7 @@ mod tests {
         assert_eq!(
             notice_text(&window("refs", None, 1), false).1,
             "1 terminal keeps running in the background. Open Eon to return. \
+             After an update, run `eon window attach w-g1-01234567`. \
              Run `eon window stop w-g1-0123456789abcdef0123456789abcdef` to stop it."
         );
         assert_eq!(
@@ -2325,7 +2323,7 @@ mod tests {
             (
                 "Eon window eon is still running".into(),
                 "3 terminals keep running in the background. \
-                 Run `eon window attach w-0a1b2c3d` to return. Run `eon window stop w-0a1b2c3d` to stop it."
+                 Run `eon window attach w-0a1b2c3d` to return. Run `eon window stop w-0a1b2c3d --generation g1-0123456789abcdef0123456789abcdef` to stop it."
                     .into()
             )
         );
@@ -2336,7 +2334,7 @@ mod tests {
                 "Eon window <a&b> is still running".into(),
                 "2 terminals keep running in the background. \
                  Run `eon window attach &lt;&amp;&gt;` to return. \
-                 Run `eon window stop &lt;&amp;&gt;` to stop it."
+                 Run `eon window stop &lt;&amp;&gt; --generation g1-0123456789abcdef0123456789abcdef` to stop it."
                     .into()
             )
         );
@@ -2364,11 +2362,11 @@ mod tests {
         );
         assert_eq!(
             failure_text(&window("w", Some("w-0a1b2c3d"), 4)).1,
-            "Some terminals may still run; run `eon window stop w-0a1b2c3d` to try again."
+            "Some terminals may still run; run `eon window stop w-0a1b2c3d --generation g1-0123456789abcdef0123456789abcdef` to try again."
         );
         assert_eq!(
             failure_text(&window("<a&b>", Some("<&>"), 2)).1,
-            "Some terminals may still run; run `eon window stop &lt;&amp;&gt;` to try again."
+            "Some terminals may still run; run `eon window stop &lt;&amp;&gt; --generation g1-0123456789abcdef0123456789abcdef` to try again."
         );
     }
 

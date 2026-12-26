@@ -307,24 +307,38 @@ close button or, on macOS, Command+Q, quits it as Alt+Shift+Q does (see
 running instead, press Alt+Shift+D: it detaches the desktop without asking. Each time, on Linux, Eon shows a desktop
 notification naming the window and how many terminals still run, with a Quit
 button where the desktop supports notification actions. Quit asks first and
-then stops them. The same notification comes when the window crashed or was
+then stops them. After a clean detach, the default window's notice says
+“Open Eon to return. After an update, run `eon window attach ID`.”
+Use the short ID after `attach`. Opening Eon after an update can bring up
+the new build's default window instead. An independent window's notice says
+“Run `eon window attach ID` to return.” Without a Quit button the notice
+ends “Run `COMMAND` to stop it.” For a default window, the command is
+`eon window stop ID` with its full lifetime ID. For an independent window,
+it is `eon window stop ID --generation GEN`. Copy the whole command to
+stop only that lifetime.
+
+The same notification comes when the window crashed or was
 killed, or when a failed Reload left no window, but not yet for a window
 carried through an in-place update. It then gives the
-`eon window attach` command that brings the window back. If Eon says that its
-short `w-g1-` ID starts the IDs of several windows, use the full ID from
-`eon window ls --json`. Run `eon report` in
-that window to find its log. An eonbase window has no Quit, so closing it
+`eon window attach ID` command that brings the window back. Run `eon report`
+in that window to find its log. If the short ID in either notice matches
+several windows, retry with the full `id` from `eon window ls --json`.
+An eonbase window has no Quit, so closing it
 detaches; so does closing a window whose supervisor does not answer, or that failed to stop.
 Alt+Shift+D detaches the window without stopping its terminals, but logging out
 can still end them, depending on your system. Save your work before you log
 out. On KDE Plasma 6, logging out asks Eon to close, so an idle window quits
 and a busy one normally asks first.
 
-Reconnect with:
+To reconnect, use the window ID in the notice. If the notice is missing or
+cut short, find the ID with `eon window ls`. Without an ID, `eon window attach`
+can open another window.
 
 ```sh
-eon window attach
+eon window attach ID
 ```
+
+If two builds share an independent window, [choose the build first](#shared-window-id).
 
 Press **Alt+/** inside Eon to open the native Shortcuts dialog while unlocked.
 It lists the input-lock toggle, fixed bindings and enabled popup bindings.
@@ -623,8 +637,12 @@ Alt+Shift+Q and closing the window (and, on macOS, Command+Q) follow the
 same rule with a prompt in the window that names the busy terminals: Enter
 quits, Esc cancels, and Alt+Shift+D detaches instead; closing again leaves the prompt open. If a quit
 does not finish, the window says `Quit did not finish; press Alt+Shift+Q to
-retry.` and `eon` commands that reach it say to retry `eon window stop ID`. A
-terminal started for an explicit command, such as `pane create -- COMMAND`,
+retry.` The first failed Stop reports what went wrong. When the window
+refuses a later request because cleanup is incomplete, it gives the same
+retry command as the failure notification. Use `eon window stop ID` with
+the full lifetime ID for a default window or
+`eon window stop ID --generation GEN` for an independent window.
+A terminal started for an explicit command, such as `pane create -- COMMAND`,
 counts as running. Files and Git count as idle. An Agent popup counts as
 idle when a fresh Orbit report says its agent is idle, or when a fresh
 report has no attention record and confirms its default shell is at the
@@ -632,10 +650,12 @@ prompt. A running agent without attention records counts as busy. Eon does
 not see a shell builtin or a background job of an idle shell. Outside Eon,
 `eon quit` quits the only running full-Eon window, asking the same
 way with `Quit window NAME?`; when several run, it lists each by its ID
-and name with the `eon window stop ID` command that stops it, or
+and name with the exact Stop command above, or
 `cannot stop: REASON` when this `eon` cannot stop it, and stops nothing. The
 listing includes each window's state and live terminal count; an
-uninspectable count is `unknown`. If Quit cannot establish a peer's product,
+uninspectable count is `unknown`. The label can say `w-default`, but the
+command gives the full ID so it still selects that window after an update.
+If Quit cannot establish a peer's product,
 as for a window of another EONW without its identity record, it refuses and shows the named Stop command or why Stop is unavailable. The
 `w-default` Stop alias also refuses an unidentified target. `eon quit --all`,
 `eon window stop previous` and `eon window stop all` report those refusals and
@@ -2490,10 +2510,19 @@ arguments. A consumer that closes stdout early leaves the checks' exit status in
   fetches only external inputs; Orbit, Venus and Eon Runtime build
   from this repository.
 - **A session command reports a missing supervisor:** run `eon`, then retry.
-- **The window closed but commands remain:** this is detach behavior
-  (Alt+Shift+D, an eonbase window's close, or a lost window). Use
-  `eon window attach` to return, or `eon quit` or the notification's Quit to
-  end them.
+- <a name="shared-window-id"></a>**The window closed but commands remain:**
+  For a full Eon window, run `eon window attach ID` with the ID in the Linux
+  detach notice. On macOS there is no notice. Use `eon window ls` there or
+  if the notice is missing or cut short. When two builds run in one independent
+  window, two rows of `eon window ls --json` share the same `id`. The `eon`
+  you run determines which lifetime opens. Choose the row you want and attach only if
+  `attach.available` is `true`. In `eon window attach ID`, replace `eon`
+  with that row's `executable` or, if it is `null`, use that build's own `eon`.
+  To end just that lifetime, get the full `id` and `generation`
+  from `eon window ls --json`. Run `eon window stop ID` for a default window
+  or `eon window stop ID --generation GEN` for an independent window.
+  For eonbase, use `eonbase generations`, then `eonbase attach GENERATION`
+  or `eonbase stop GENERATION`.
 - **A window closed on its own:** each Eon or eonbase supervisor keeps a log
   in `$XDG_STATE_HOME/eon/logs` (`~/.local/state/eon/logs` by default), named
   `GENERATION-SECONDS-PID.log` (`GENERATION-SECONDS-PID.N.log` when an update
@@ -2536,8 +2565,11 @@ arguments. A consumer that closes stdout early leaves the checks' exit status in
   error. Update or remove that Atuin. Set `atuin = false` under `[shell]` to
   silence the warning. Eon's choice is described under
   [Managed tools](CONFIGURATION.md#managed-tools).
-- **A replacement window rejects configuration:** fix `config.toml` and run
-  `eon window attach`; the existing terminals remain alive.
+- **A replacement window rejects configuration:** fix `config.toml`. For full
+  Eon, run `eon window attach ID` with the ID from the notice or `eon window ls`
+  (see [shared window IDs](#shared-window-id)). For eonbase, run
+  `eonbase generations`, then `eonbase attach GENERATION`.
+  The existing terminals remain alive.
 - **Graphics fail outside native Wayland or on unproved hardware:** that
   environment is outside the supported boundary.
 

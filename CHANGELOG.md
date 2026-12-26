@@ -10,6 +10,12 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Stop commands in notifications, retry messages and `eon quit` now target
+  only the listed lifetime, even when you run them after an update
+  (`eon-azsnc`).
+- For default windows started by this version, the Linux detach notice
+  gives a command with a short window ID so you can return after an update
+  (`eon-4448t`).
 - In Eon's Helix, Alt+R in normal mode now shows the current file in Files
   without any configuration. Your own Alt+R binding still takes precedence
   (`eon-ktgvf`).

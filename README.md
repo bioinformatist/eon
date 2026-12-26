@@ -182,10 +182,12 @@ describes the harness.
 | Alt+Shift+D | Detach: hide the window, keep terminals running |
 | Alt+Shift+Q | Quit this window. Closing it or pressing Command+Q on macOS does the same |
 
-Detach whenever you like. To come back or end work:
+Detach whenever you like. To return, use the window ID in the notice.
+If the notice is missing or cut short, find the ID with `eon window ls`.
+Without an ID, `eon window attach` can open another window.
 
 ```sh
-eon window attach        # return to your terminals
+eon window attach ID     # return to your terminals
 eon window ls            # list running windows
 eon window stop ID       # end one window's terminals
 ```
@@ -322,8 +324,10 @@ and `init.scm`. The movement grid is the same: `Alt+H/J/K/L` moves focus,
 `Alt+Shift+Y`, `J`, `L`, `M` and `A` open Files, Git, Agent, Commands and
 Anima. `Alt+Shift+H` toggles the sidebar and `Alt+Shift+B` the shortcut hints.
 
-Because Eon owns its terminals, they keep running apart from the window:
-`Alt+Shift+D` hides it and `eon window attach` brings back every tab and pane.
+Because Eon owns its terminals, they keep running when you hide the window
+with `Alt+Shift+D`. Run `eon window attach ID` with the ID from the notice or
+`eon window ls` to bring back every tab and pane. If two builds share the ID,
+[choose the build first](docs/USAGE.md#shared-window-id).
 Settings live in `~/.config/eon/config.toml`, and the command is `eon` where
 Nova had `yzx`. `eon import nova` brings your Nova settings over: it writes
 `config.toml` when you have none, or prints the TOML to paste, and lists each

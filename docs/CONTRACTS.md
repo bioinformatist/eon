@@ -701,6 +701,8 @@ names its socket. CLI JSON names a session `session` and a terminal
   Amended on 2026-12-11 (direction approved by Lucca on 2026-12-06, Rex API comparison, exact text approved under the owner's delegation on 2026-12-11) by `eon-tlam2`: Stop hints name a full typed window.
   Amended on 2026-12-22 (exact text approved by eon-desk) by `eon-rljvg`: the detach notice also covers an unclean end of Venus and a Reload that leaves no window. It then gives `eon window attach` in both namespaces and names `eon report`.
   Amended on 2026-12-23 (approved by eon-desk) by `eon-7cf0y.20`: detaching does not promise that terminals outlive a logout.
+  Amended on 2026-12-26 (approved by eon-desk) by `eon-4448t`: the clean detach notice gives the return command after an update, with the same default-namespace lifetime prefix as the unclean notice.
+  Amended on 2026-12-26 (approved by eon-desk) by `eon-azsnc`: the notification and retry text name the exact lifetime to stop.
   Estimated shared Rust LOC: Child B, +362 production / +288 test.
   Typed hint proof remains open.
 - **Consumer:** One local Eon session user.
@@ -908,23 +910,26 @@ names its socket. CLI JSON names a session `session` and a terminal
     live terminals keep running, counted as EON-C23's `this` terminals, and
     how to return. When that count is 0, only pickers are left, and the body
     says "A picker still runs." instead. After a clean end, the way back is
-    "Open Eon to return." in the default namespace, or "Run `eon window attach
-    ID` to return." in an independent window, ID being its full EON-C23 window
-    ID. After an unclean end (a nonzero exit or a signal) or such a Reload, it
-    is that command in both namespaces, and the body names `eon report`, run
-    in that window, for its log. In the default namespace, ID is then `w-g1-`
-    and the first 8 hex digits of the lifetime ID, a prefix under EON-C23.
+    "Open Eon to return. After an update, run `eon window attach ID`." in the
+    default namespace, or "Run `eon window attach ID` to return." in an
+    independent window, ID being its full EON-C23 window ID. After an unclean
+    end (a nonzero exit or a signal) or such a Reload, it is that command in
+    both namespaces, and the body names `eon report`, run
+    in that window, for its log. In both notices, the default-namespace ID is
+    `w-g1-` and the first 8 hex digits of the lifetime ID, a prefix under EON-C23.
+    If attach refuses that prefix as ambiguous, the person runs it with the ID
+    that the refusal lists beside the window's name.
     When supervisors of two builds run in one independent window, attach
     follows EON-C23: it can bring back the other build's window or refuse as
     ambiguous. The lost window's terminals keep running, and the same command
-    run with its own build's `eon` brings it back. If
-    attach refuses that prefix as ambiguous, the person runs it with the ID
-    that the refusal lists beside the window's name. When the
+    run with its own build's `eon` brings it back. When the
     notification service advertises the `actions` capability, the
-    notification offers Quit; otherwise its body ends "Run `eon window stop ID`
-    to stop it.", with the full typed EON-C23 ID of the independent window or
-    exact default-namespace lifetime. A failed Stop's notification names the
-    same command. A pre-v52 window can still emit its original bare-hex hint.
+    notification offers Quit; otherwise its body ends "Run `COMMAND` to stop it."
+    COMMAND is `eon window stop ID` with the full typed ID of the exact
+    default-namespace lifetime, or `eon window stop ID --generation GEN` with
+    the full typed EON-C23 ID of the independent window and its lifetime.
+    A failed Stop's notification and its retry text name the same command.
+    A pre-v52 window can still emit its original bare-hex hint.
     A v52 or later CLI rejects that bare operand (exit 2). Use the hint with
     the emitting build, or obtain the typed ID from `eon window ls --json`
     and use it with `eon window stop`.
@@ -3782,6 +3787,7 @@ popup or automatic tutorial launch.
   independent-window row prints `eon window stop ID --generation GEN` with the
   full typed ID (default rows, the unclassified-peer refusal, and unavailable
   rows keep their existing text).
+  Amended on 2026-12-26 (approved by eon-desk) by `eon-azsnc`: the list and the `stop-unavailable` case name the exact lifetime to stop, including for a peer whose product cannot be established.
 - **Consumer:** Eon and eonbase users launching or targeting a product generation.
 - **Trigger:** Launch current generation, inspect an older live generation,
   present a compatible existing surface, stop one window, stop a selected set of
@@ -3949,8 +3955,9 @@ popup or automatic tutorial launch.
     product cannot be established, such as one without a record, `eon window
     stop` with the preferred default window selector (`w-default` from EONW
     v52), `previous` or `all`, as well as `eon quit` and `eon quit --all`, send
-    no Stop and report it `stop-unavailable` with the `eon window stop ID`
-    command, which names its ID and sends the Reserved Stop. Every other Stop
+    no Stop and report it `stop-unavailable` with the command that stops it,
+    as the `stop-unavailable` case of `eon quit` below gives it, which names
+    its ID and sends the Reserved Stop. Every other Stop
     of it, through `eon window stop`, `eon quit` or `eon quit --all`, sends
     the Reserved Stop (below) after this `eon` asks any question the command
     asks. Its live and busy terminals are unknown here, so human-mode `eon
@@ -4180,16 +4187,20 @@ popup or automatic tutorial launch.
     nothing stops. Run without `EON_TERMINAL`, it considers full-Eon windows
     in the default namespace and every independent namespace (EON-C23).
     If a possibly live peer's product cannot be established, it fails with
-    `stop-unavailable` and names the peer. It gives the `eon window stop ID`
-    command that stops it or, when this `eon` cannot stop it, `cannot stop:
+    `stop-unavailable` and names the peer. It gives the command that stops it
+    (`eon window stop ID --generation GEN` with the full typed ID for an
+    independent window, or `eon window stop ID` with the full typed ID of the
+    exact lifetime for a default-namespace row, never `w-default`) or,
+    when this `eon` cannot stop it, `cannot stop:
     REASON`. It sends no Stop.
     Otherwise it stops the only full-Eon window. With none it fails with
     `missing-supervisor`. With several it fails with `ambiguous-window`,
     stops nothing, and names each one's window ID as `eon window ls` shows it,
     its name, state, live terminal count when inspectable (otherwise unknown)
     and the command that stops it (`eon window stop ID --generation GEN` with
-    the full typed ID for an independent window, or `eon window stop ID` for a
-    default-namespace row), or, when this `eon` cannot stop it, `cannot stop:
+    the full typed ID for an independent window, or `eon window stop ID` with
+    the full typed ID of the exact lifetime for a default-namespace row, never
+    `w-default`), or, when this `eon` cannot stop it, `cannot stop:
     REASON`.
     `eon quit --all [--json]` attempts Stop of every identified full-Eon
     window, in `eon window stop all`'s order, the caller's own window last.
@@ -5523,6 +5534,7 @@ popup or automatic tutorial launch.
   `eon window stop ID --generation GEN [--json]` stops only one confirmed
   lifetime, leaves newly started siblings running, and refuses without
   substituting another generation when that lifetime is not running.
+  Amended on 2026-12-26 (approved by eon-desk) by `eon-azsnc`: the `stop-unavailable` command follows EON-C11 for the exact lifetime.
 - **Consumer:** A full-Eon user on native x86_64 Linux Wayland.
 - **Trigger:** `eon window new [--dir DIR] [--no-anima]`, the desktop
   launcher's New Eon Window action, or Venus's Alt+Shift+N shortcut.
@@ -5703,7 +5715,7 @@ popup or automatic tutorial launch.
   `unknown-caller` (exit 3) and send no Stop. `w-default`, `previous` and `all`
   send no Stop to a window whose product EON-C11 cannot establish, such as
   one of another EONW without a committed record, and report it
-  `stop-unavailable` with the `eon window stop ID` command that stops it.
+  `stop-unavailable` with the command that stops it (EON-C11).
   `eon quit --all` covers the same windows as `all` (EON-C11). Human mode asks before each
   window, under EON-C11's Stop rules. Piped confirmations remain available to
   later windows, one answer per prompt. With `--json`, `eon window stop` asks

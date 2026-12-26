@@ -545,8 +545,8 @@ impl GenerationRecord {
     pub(super) fn unclassified_stop(&self, namespace: Namespace<'_>, subject: &str) -> Failure {
         let message = format!("Cannot establish the product of {subject}");
         let detail = if self.stop.available {
-            let id = canonical_window_id(namespace.window_id().as_deref(), &self.id);
-            format!("{message}. Run `eon window stop {id}`.")
+            let command = super::windows::stop_command(namespace.window_id().as_deref(), &self.id);
+            format!("{message}. Run `{command}`.")
         } else {
             format!(
                 "{message} (cannot stop: {}).",
@@ -2454,6 +2454,19 @@ pub(crate) mod tests {
             super::window_json(&record, "1a2b", "default", true, false),
             window("null", "")
         );
+    }
+
+    #[test]
+    fn unclassified_independent_stop_names_one_lifetime() {
+        let id = "g1-0123456789abcdef0123456789abcdef";
+        let base = Path::new("/runtime");
+        let root = base.join("w/abcd1234");
+        let mut record = super::dead_generation(id, "previous", root.clone(), "unknown");
+        record.stop.available = true;
+        let namespace = Namespace { base, root: &root };
+        let error = record.unclassified_stop(namespace, "peer");
+        let command = format!("`eon window stop w-abcd1234 --generation {id}`");
+        assert!(error.detail.contains(&command), "{error:?}");
     }
 
     #[test]

@@ -143,6 +143,13 @@ impl Listed {
     }
 }
 
+pub(super) fn stop_command(window: Option<&str>, generation: &str) -> String {
+    match window {
+        Some(id) => format!("eon window stop {id} --generation {generation}"),
+        None => format!("eon window stop w-{generation}"),
+    }
+}
+
 /// The full public ID for a typed independent namespace or a default lifetime.
 pub(super) fn canonical_window_id(window: Option<&str>, generation: &str) -> String {
     window.map_or_else(
@@ -803,10 +810,11 @@ pub(super) fn quit(inputs: &Inputs, json: bool, arguments: &[OsString]) -> Resul
                 let id = window.short_id.escape_debug().to_string();
                 let command = if !record.stop.available {
                     format!("cannot stop: {}", terminal_text(&record.stop.reason))
-                } else if window.root != base && valid_generation(&record.id) {
-                    format!("eon window stop {} --generation {}", window.id, record.id)
                 } else {
-                    format!("eon window stop {id}")
+                    stop_command(
+                        (window.root != base).then_some(window.id.as_str()),
+                        &record.id,
+                    )
                 };
                 let terminals = record.terminal_count("unknown");
                 detail.push_str(&format!(

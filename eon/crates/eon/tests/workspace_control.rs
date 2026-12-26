@@ -17418,7 +17418,6 @@ fn quit_outside_eon_stops_the_only_window_and_refuses_several() {
         "window w-default name=",
         "state=live",
         "terminals=1",
-        "; eon window stop w-default\n",
         "eon quit --all",
     ] {
         assert!(
@@ -17426,8 +17425,7 @@ fn quit_outside_eon_stops_the_only_window_and_refuses_several() {
             "{output:?}"
         );
     }
-    // Each row names the window as `eon window ls` shows it, and the command
-    // that stops it; no generation appears.
+    // Only the label is short. The command identifies the exact lifetime.
     let row = result["error"]["detail"]
         .as_str()
         .unwrap()
@@ -17444,8 +17442,17 @@ fn quit_outside_eon_stops_the_only_window_and_refuses_several() {
         )),
         "{row}"
     );
+    let default_command = format!(
+        "; eon window stop w-{}",
+        generation.file_name().unwrap().to_str().unwrap()
+    );
+    let names_default = |detail: &str| {
+        detail
+            .lines()
+            .any(|row| row.starts_with("window w-default name=") && row.ends_with(&default_command))
+    };
     assert!(
-        !stdout(&output).contains(generation.file_name().unwrap().to_str().unwrap()),
+        names_default(result["error"]["detail"].as_str().unwrap()),
         "{output:?}"
     );
     assert!(default.child.try_wait().unwrap().is_none());
@@ -17463,11 +17470,7 @@ fn quit_outside_eon_stops_the_only_window_and_refuses_several() {
     assert!(detail.contains("error ambiguous-window:"), "{detail}");
     assert!(detail.contains("\nwindow "), "{detail}");
     assert!(!detail.contains(r"\n"), "{detail}");
-    assert!(detail.contains("; eon window stop w-default\n"), "{detail}");
-    assert!(
-        !detail.contains(generation.file_name().unwrap().to_str().unwrap()),
-        "{detail}"
-    );
+    assert!(names_default(&detail), "{detail}");
     let corrupt = runtime.join("generations").join("bad\n\u{1b}[31m");
     fs::create_dir(&corrupt).unwrap();
     let output = quit_command(&root).arg("quit").output().unwrap();

@@ -3316,21 +3316,26 @@ fn stop_consented_runs(
         });
         if state.sessions.is_empty() {
             state.stopping = Some(StopReason::StopRequired);
-            *error = failure(
+            *error = scoped_close_failure(
                 "column-close-failed",
-                format!(
-                    "{}; {}",
-                    stop_incomplete(
-                        LaunchMode::Workspace,
-                        state.window.as_deref(),
-                        &scope.generation
-                    ),
-                    error.detail
-                ),
+                state.window.as_deref(),
+                &scope.generation,
+                &error.detail,
             );
         }
     }
     result
+}
+
+fn scoped_close_failure(
+    code: &str,
+    window: Option<&str>,
+    generation: &str,
+    detail: &str,
+) -> Failure {
+    // The detail limit may cut off the list of late arrivals. Keep the retry intact.
+    let retry = stop_incomplete(LaunchMode::Workspace, window, generation);
+    failure(code, format!("{retry}; {detail}"))
 }
 
 /// A scoped close never sweeps: a late arrival stays for the person's Stop.
@@ -3377,12 +3382,11 @@ fn scoped_close_response(
                     .join("; "),
                 Err(detail) => detail,
             };
-            Err(failure(
+            Err(scoped_close_failure(
                 code,
-                format!(
-                    "{detail}; {}",
-                    stop_incomplete(LaunchMode::Workspace, state.window.as_deref(), generation)
-                ),
+                state.window.as_deref(),
+                generation,
+                &detail,
             ))
         }
     }
@@ -4671,13 +4675,12 @@ fn subscribe(
 
 /// Why generation `generation`, in independent window `window` or the
 /// default namespace, refuses requests after a failed Stop. Eon names the
-/// window by its durable ID, which every build's `eon window stop` selects
-/// (EON-C8); eonbase keeps its generation form.
+/// exact lifetime to retry (EON-C8); eonbase keeps its generation form.
 fn stop_incomplete(mode: LaunchMode, window: Option<&str>, generation: &str) -> String {
     match mode {
         LaunchMode::Workspace => format!(
-            "window cleanup is incomplete; retry `eon window stop {}`",
-            super::windows::canonical_window_id(window, generation)
+            "window cleanup is incomplete; retry `{}`",
+            super::windows::stop_command(window, generation)
         ),
         LaunchMode::Terminal => {
             format!("generation cleanup is incomplete; retry `eonbase stop {generation}`")
@@ -6796,8 +6799,10 @@ mod tests {
         assert!(state.sessions.is_empty());
         let mut late =
             start_column_run(&state, &root, "terminal-10", &root.join("terminal-10.sock"));
+        state.window = Some("w-abcd1234".into());
+        let lifetime = ADMISSION_GENERATION;
         let error =
-            super::scoped_close_response(&mut state, &root, "g1-test", "column-close-failed", None)
+            super::scoped_close_response(&mut state, &root, lifetime, "column-close-failed", None)
                 .unwrap_err();
         assert_eq!(error.code, "column-close-failed");
         assert!(
@@ -6805,7 +6810,8 @@ mod tests {
                 .detail
                 .contains("terminal-10 started while the close ran and was not stopped")
         );
-        assert!(error.detail.contains("eon window stop "));
+        let stop = format!("eon window stop w-abcd1234 --generation {lifetime}");
+        assert!(error.detail.contains(&stop));
         assert!(state.stopping.is_some());
         assert!(sessions::session_finished(&mut late).unwrap().is_none());
         state.sessions.push(late);
@@ -12715,6 +12721,160 @@ mod tests {
         );
     }
 
+    fn advice_peer(
+        root: &Path,
+        inputs: &crate::Inputs,
+        id: &'static str,
+        fail: bool,
+    ) -> impl FnOnce() -> usize + use<> {
+        use super::{lock_supervisor_lifecycle, supervisor_lock_path};
+        use crate::control::{Incoming, failure, read_client, stop_failure};
+        use crate::generation::tests::{bind_private_socket, fixture_runtime_reply};
+        use eon_workspace_protocol::stop::{Reply, encode_reply};
+        use std::io::Write;
+
+        let dir = root.join("generations").join(id);
+        super::prepare_runtime(&dir).unwrap();
+        super::record_launcher(inputs, &dir).unwrap();
+        let lock = lock_supervisor_lifecycle(&supervisor_lock_path(root, id)).unwrap();
+        let socket = dir.join("eon.sock");
+        let listener = bind_private_socket(&socket);
+        let build = current_generation(inputs).unwrap();
+        let runtime =
+            fixture_runtime_reply(id, ((&build, &build), Some("test"), true, true, false));
+        let (done, finished) = std::sync::mpsc::channel();
+        let peer = std::thread::spawn(move || {
+            let mut stops = 0;
+            loop {
+                let mut client = read_client(listener.accept().unwrap().0).unwrap();
+                let encoded;
+                let reply = match client.incoming {
+                    Err(_) if finished.try_recv().is_ok() => return stops,
+                    Err(_) => continue,
+                    Ok(Incoming::Request(_)) => &runtime,
+                    Ok(Incoming::Stop(generation)) => {
+                        assert_eq!(generation, id);
+                        stops += 1;
+                        let result = if fail && stops == 1 {
+                            stop_failure(failure("stop-failed", "injected cleanup failure"))
+                        } else {
+                            Reply::Stopped {
+                                generation,
+                                terminals: vec![],
+                            }
+                        };
+                        encoded = encode_reply(&result).unwrap();
+                        &encoded
+                    }
+                };
+                client.stream.write_all(reply).unwrap();
+            }
+        });
+        move || {
+            done.send(()).unwrap();
+            drop(UnixStream::connect(socket).unwrap());
+            drop(lock);
+            peer.join().unwrap()
+        }
+    }
+
+    #[test]
+    fn printed_window_commands() {
+        use crate::generation::InventoryInspection;
+        use crate::windows::{self, Window, select_routed_window};
+        use std::ffi::OsStr;
+
+        const A: &str = "g1-0123456789abcdef0123456789abcdef";
+        const B: &str = "g1-0123456889abcdef0123456789abcdef";
+        const TEST: &str = "supervisor::tests::printed_window_commands";
+        const COMMAND: &str = "EON_TEST_PRINTED_COMMAND";
+        let old = crate::fixtures::inputs();
+        let mut new = crate::fixtures::inputs();
+        new.assembly = b"second-build";
+        if let Ok(command) = std::env::var(COMMAND) {
+            if command == "quit" {
+                assert_eq!(windows::quit(&old, false, &[]).unwrap(), 1);
+            } else {
+                let args = command.strip_prefix("eon window stop ").unwrap();
+                let (id, gen_id) = args
+                    .split_once(" --generation ")
+                    .map_or((args, None), |(id, g)| (id, Some(OsStr::new(g))));
+                let status = windows::stop_window(&new, OsStr::new(id), gen_id, false).unwrap();
+                eprintln!("status={status}");
+            }
+            return;
+        }
+
+        let mut failures = Vec::new();
+        for independent in [false, true] {
+            let base = TempDir::private();
+            let window = base.join("w/abcd1234");
+            let root: &Path = if independent { &window } else { &base };
+            let a = advice_peer(root, &old, A, independent);
+            let b = advice_peer(root, &new, B, false);
+            let answers = base.join("answers");
+            fs::write(&answers, "yes\nyes\n").unwrap();
+            let run = |command: &str| {
+                let output = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env("EON_RUNTIME_DIR", &base)
+                    .env(COMMAND, command)
+                    .stdin(fs::File::open(&answers).unwrap())
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{output:?}");
+                String::from_utf8(output.stderr).unwrap()
+            };
+            let (mut state, _peer, _) = leased_window(&base);
+            state.component_generation = A.into();
+            state.active_build = current_generation(&old).unwrap();
+            state.created_build.clone_from(&state.active_build);
+            let command = if independent {
+                let error = run(&format!("eon window stop w-abcd1234 --generation {A}"));
+                assert!(error.contains("injected cleanup failure"), "{error}");
+                state.window = Some("w-abcd1234".into());
+                state.stopping = Some(StopReason::StopRequired);
+                let request = super::Request {
+                    id: super::request_id(),
+                    caller: None,
+                    action: Action::CreateColumn,
+                };
+                let refusal =
+                    super::admit_request(Principal::Owner, &request, &state, A).unwrap_err();
+                let retry = refusal.detail.split('`').nth(1).unwrap();
+                let notice = crate::notification::failure_text(&state.notice_window().unwrap()).1;
+                if notice.split('`').nth(1) != Some(retry) {
+                    failures.push(format!("retry {retry} differs from {notice}"));
+                }
+                retry.to_owned()
+            } else {
+                let body =
+                    crate::notification::notice_text(&state.notice_window().unwrap(), true).1;
+                let command = body.split('`').nth(1).unwrap_or_default();
+                let id = command.strip_prefix("eon window attach ").unwrap_or("");
+                let inspect = || InventoryInspection::workspace(None);
+                for (name, inputs) in [("attach A", &old), ("attach B", &new)] {
+                    let selected = select_routed_window(inputs, &base, id, inspect());
+                    if !matches!(selected, Ok((Window::Default(g) | Window::Other(g), _)) if g == A)
+                    {
+                        failures.push(format!("{name}: {body}"));
+                    }
+                }
+                let listing = run("quit");
+                let row = listing.lines().find(|s| s.starts_with("window w-default "));
+                row.unwrap().split_once("; ").unwrap().1.to_owned()
+            };
+            let result = run(&command);
+            let stops = (a(), b());
+            let asked = result.matches("[y/N]").count();
+            let expected = (1 + usize::from(independent), 0);
+            if stops != expected || asked != 1 || !result.contains("status=0") {
+                failures.push(format!("{command}: {stops:?} {result}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
     /// After a failed Stop, Eon names the window by its durable ID, never
     /// `default`, which another build's `eon` takes as its own window, and
     /// eonbase names its own Stop.
@@ -12728,8 +12888,15 @@ mod tests {
         );
         assert_eq!(
             stop_incomplete(LaunchMode::Workspace, Some("w-abcd1234"), generation),
-            "window cleanup is incomplete; retry `eon window stop w-abcd1234`"
+            "window cleanup is incomplete; retry `eon window stop w-abcd1234 --generation g1-0123456789abcdef0123456789abcdef`"
         );
+        let limit = eon_workspace_protocol::v52::MAX_DETAIL_BYTES;
+        let window = Some("w-abcd1234");
+        let error =
+            super::scoped_close_failure("close-failed", window, generation, &"x".repeat(limit));
+        assert_eq!(error.detail.len(), limit);
+        let retry = stop_incomplete(LaunchMode::Workspace, window, generation);
+        assert!(error.detail.starts_with(&retry), "{}", error.detail);
         assert_eq!(
             stop_incomplete(LaunchMode::Terminal, None, generation),
             format!("generation cleanup is incomplete; retry `eonbase stop {generation}`")
