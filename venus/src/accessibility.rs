@@ -26,6 +26,7 @@ use rune::El;
 
 const WINDOW: NodeId = NodeId(0);
 const CONTENT: NodeId = NodeId(1);
+const POPUP_PANEL: NodeId = NodeId(2);
 const TAB_LIST: NodeId = NodeId(3);
 const DIALOG: NodeId = NodeId(5);
 const NEW_TAB: NodeId = NodeId(6);
@@ -307,6 +308,10 @@ impl Snapshot {
             .workspace
             .as_ref()
             .map_or_else(Vec::new, |scene| self.bar_nodes(scene));
+        let popup_label = self
+            .workspace
+            .as_ref()
+            .and_then(WorkspaceScene::popup_label);
         let mut root_children = if let Some(workspace) = &self.workspace {
             let mut children = workspace
                 .workspace_label
@@ -323,7 +328,9 @@ impl Snapshot {
             if workspace.sidebar().is_some() {
                 children.push(SIDEBAR);
             }
-            if terminal {
+            if popup_label.is_some() {
+                children.push(POPUP_PANEL);
+            } else if terminal {
                 children.push(CONTENT);
             }
             // The clock sits at the hints' left end.
@@ -357,6 +364,17 @@ impl Snapshot {
         let visible_terminal = self.rune_terminal.map(|(_, clip)| clip);
 
         let mut nodes = vec![(WINDOW, root)];
+        if let Some(label) = popup_label {
+            let mut panel = Node::new(Role::TabPanel);
+            panel.set_label(label);
+            if terminal {
+                panel.set_children(vec![CONTENT]);
+            }
+            if let Some(bounds) = visible_terminal {
+                panel.set_bounds(rect(bounds));
+            }
+            nodes.push((POPUP_PANEL, panel));
+        }
         if terminal {
             let mut content = Node::new(Role::Terminal);
             content.set_label(self.title.as_str());
@@ -1033,6 +1051,7 @@ impl Projection<'_> {
             Role::Link => "link",
             Role::Tab => "tab",
             Role::TabList => "tablist",
+            Role::TabPanel => "tabpanel",
             Role::Terminal => "terminal",
             _ => "group",
         };
@@ -3245,10 +3264,17 @@ pub(crate) mod tests {
             &crate::CellText(CellMetrics::for_scale(1.0)),
         );
         let mut snapshot = test_snapshot(size);
+        let state = popup_snapshot();
+        let metrics = CellMetrics::for_scale(1.0);
+        let popup = WorkspaceScene::from_snapshot(&state, size, metrics, 0.0, 0.0, |_, text| {
+            (text.into(), text.len() as f32 * metrics.width)
+        });
+        snapshot.set_workspace(Some(&popup));
         snapshot.dialog = Some(viewer);
         let update = snapshot.tree();
 
         assert_eq!(node(&update, WINDOW).children(), &[DIALOG]);
+        assert!(update.nodes.iter().all(|(id, _)| *id != POPUP_PANEL));
         assert_eq!(node(&update, DIALOG).role(), Role::Dialog);
         assert!(node(&update, DIALOG).is_modal());
         let toggle = eon_workspace_protocol::shortcuts::shortcut(
@@ -5000,11 +5026,8 @@ pub(crate) mod tests {
         );
     }
 
-    #[test]
-    fn popup_and_pending_attachment_expose_only_visible_accessibility_targets() {
-        let size = PhysicalSize::new(800, 600);
-        let metrics = CellMetrics::for_scale(1.0);
-        let mut state = WorkspaceSnapshot {
+    fn popup_snapshot() -> WorkspaceSnapshot {
+        WorkspaceSnapshot {
             focus: None,
             released_shortcuts: Default::default(),
             input_locked: false,
@@ -5062,11 +5085,138 @@ pub(crate) mod tests {
             busy: None,
             sidebar: eon_workspace_protocol::v52::Sidebar::Open,
             attention_queue: Vec::new(),
-        };
-        let workspace =
-            WorkspaceScene::from_snapshot(&state, size, metrics, 0.0, 0.0, |_, text| {
-                (text.into(), text.len() as f32 * 10.0)
+        }
+    }
+
+    #[test]
+    fn popup_panel_keeps_its_catalog_name_and_terminal_targets_across_title_changes() {
+        let metrics = CellMetrics::for_scale(1.0);
+        for width in [800, 40] {
+            let size = PhysicalSize::new(width, 600);
+            let mut state = popup_snapshot();
+            let mut tab = workspace_tab("t1", &["p1"], "p1");
+            tab.popups = std::mem::take(&mut state.tabs[0].popups);
+            tab.selected_popup = Some("u1".into());
+            state.tabs[0] = tab;
+            let project = |state: &WorkspaceSnapshot| {
+                WorkspaceScene::from_snapshot(state, size, metrics, 0.0, 0.0, |_, text| {
+                    (text.into(), text.len() as f32 * 10.0)
+                })
+            };
+            let workspace = project(&state);
+            let hide = workspace.heading_action(HeadingAction::HidePopup);
+            assert_eq!(hide.is_some(), width == 800);
+            let visible = workspace.visible_terminal().unwrap();
+            let mut snapshot = Snapshot::rune(false);
+            let (mut runtime, mut held) = (None, None);
+            let uri = "https://example.com/";
+            let mut scene = linked_scene(1, uri);
+            for (title, label) in [("", "Venus"), ("yazi", "yazi"), ("Files", "Files")] {
+                scene.title = title.into();
+                let update = snapshot.rune_update(
+                    Some(&workspace),
+                    None,
+                    Some((&scene, workspace.terminal, visible)),
+                    Some(1),
+                    Some(WorkspaceFocus::Terminal),
+                    Some(("3", Some(visible))),
+                    size,
+                    metrics,
+                );
+                let root = node(&update, WINDOW).children();
+                let panel = root
+                    .iter()
+                    .map(|&id| node(&update, id))
+                    .find(|n| n.role() == Role::TabPanel)
+                    .expect("open popup needs a tab panel");
+                assert_eq!(panel.label(), Some("Files"));
+                assert_eq!(panel.children(), &[CONTENT]);
+                assert_eq!(panel.bounds(), Some(rect(visible)));
+                assert_eq!(node(&update, CONTENT).label(), Some(label));
+                assert_eq!(node(&update, CONTENT).bounds(), Some(rect(visible)));
+                assert_eq!(update.focus, CONTENT);
+                assert_eq!(root.last(), Some(&SCROLLBACK));
+                let click = |id| snapshot.action_target(id, Action::Click);
+                assert_eq!(click(SCROLLBACK), Some(AccessibilityTarget::ReturnToLive));
+                let link = tree_node_id(&update, uri);
+                assert!(node(&update, CONTENT).children().contains(&link));
+                assert!(matches!(
+                    click(link),
+                    Some(AccessibilityTarget::Link { copy: false, .. })
+                ));
+                let tree = assert_rune_projection_in(&mut runtime, snapshot.clone(), update, 1.0);
+                let ids = (link, tree_node_id(&tree, uri), tree.focus);
+                assert_eq!(*held.get_or_insert(ids), ids);
+            }
+
+            state.entries.push(PopupEntry {
+                id: "git".into(),
+                label: "Git".into(),
+                shortcut: PopupKey::Unbound,
             });
+            state.tabs[0].popups.push(Popup {
+                id: "u2".into(),
+                entry: "git".into(),
+                session: "s2".into(),
+                endpoint: b"/run/git.sock".to_vec(),
+                attention: None,
+            });
+            state.tabs[0].selected_popup = Some("u2".into());
+            let git = project(&state);
+            let terminal = Some((&scene, git.terminal, git.visible_terminal().unwrap()));
+            let focus = Some(WorkspaceFocus::Terminal);
+            let update =
+                snapshot.rune_update(Some(&git), None, terminal, None, focus, None, size, metrics);
+            assert_eq!(node(&update, CONTENT).label(), Some("Files"));
+            let tree = assert_rune_projection_in(&mut runtime, snapshot.clone(), update, 1.0);
+            let nodes = tree.nodes.iter();
+            let mut panels = nodes.filter(|(_, n)| n.role() == Role::TabPanel);
+            assert_eq!(panels.next().unwrap().1.label(), Some("Git"));
+            assert!(panels.next().is_none());
+
+            state.tabs[0].selected_popup = None;
+            let pane = project(&state);
+            let update = snapshot.rune_update(
+                Some(&pane),
+                None,
+                Some((&scene, pane.terminal, pane.visible_terminal().unwrap())),
+                None,
+                Some(WorkspaceFocus::Terminal),
+                None,
+                size,
+                metrics,
+            );
+            assert!(node(&update, WINDOW).children().contains(&CONTENT));
+            assert_eq!(node(&update, CONTENT).label(), Some("Files"));
+            assert!(update.nodes.iter().all(|(_, n)| n.role() != Role::TabPanel));
+            assert_rune_projection_in(&mut runtime, snapshot, update, 1.0);
+        }
+    }
+
+    #[test]
+    fn popup_and_pending_attachment_expose_only_visible_accessibility_targets() {
+        let size = PhysicalSize::new(800, 600);
+        let metrics = CellMetrics::for_scale(1.0);
+        let mut state = popup_snapshot();
+        state.entries[0].label = "Project".into();
+        let measure = |text: &str| text.chars().count() as f32 * metrics.width;
+        let keys = crate::attention_inbox_hints();
+        let hints =
+            crate::ShortcutHintsScene::new(keys, size, metrics, Some(100.0), Some(50.0), measure);
+        let workspace = WorkspaceScene::from_snapshot_with_bar(
+            &state,
+            EonBar {
+                clock: Some(&crate::LocalClock::new(&jiff::Zoned::UNIX_EPOCH)),
+                version: Some("9.8.7"),
+                ..EonBar::default()
+            },
+            size,
+            metrics,
+            0.0,
+            0.0,
+            |_, text| (text.into(), measure(text)),
+            Some(hints),
+        );
         let popup_scene = linked_scene(1, "");
         let visible = workspace.visible_terminal().unwrap();
         let mut snapshot = Snapshot::rune(false);
@@ -5082,6 +5232,13 @@ pub(crate) mod tests {
         );
         let tab = snapshot.tab_ids["t1"];
         let mut reader = accesskit_consumer::Tree::new(update.clone(), true);
+        let panel = tree_node_id(&update, "Project");
+        let order = [
+            TAB_LIST, NEW_TAB, SHORTCUTS, CLOSE_TAB, panel, CLOCK, HINTS, VERSION,
+        ];
+        assert_eq!(node(&update, WINDOW).children(), order);
+        assert_eq!(node(&update, panel).role(), Role::TabPanel);
+        assert_eq!(node(&update, panel).children(), &[CONTENT]);
         assert_eq!(node(&update, CONTENT).bounds(), Some(rect(visible)));
         assert_eq!(update.focus, CONTENT);
         assert!(node(&update, tab).supports_action(Action::Click));
@@ -5123,6 +5280,8 @@ pub(crate) mod tests {
         accesskit_consumer::Tree::new(attaching.clone(), true);
         reader.update_and_process_changes(attaching.clone(), &mut StatusAlerts::default());
         assert!(attaching.nodes.iter().all(|(id, _)| *id != CONTENT));
+        assert_eq!(node(&attaching, panel).label(), Some("Project"));
+        assert!(node(&attaching, panel).children().is_empty());
         assert_eq!(attaching.focus, tab);
         assert!(node(&attaching, tab).supports_action(Action::Click));
         assert_eq!(snapshot.action_target(CONTENT, Action::Click), None);

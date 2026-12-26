@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Screen readers can now identify the open popup by name, even when its
+  program has no title or the Hide button is hidden (`eon-5mikh`, VEN-C18).
 - When a terminal closes while Eon waits for an earlier reply, `eon pane send`,
   `eon pane read` and `eon pane history` now report `terminal-ended` as soon as
   Eon sees it. Before, they could wait two seconds, and a send could still write
