@@ -141,6 +141,17 @@ prints `held: REASON; retrying for up to DURATION` once and repeats its reading
 lines only when they change; at the deadline it exits 75 with
 `REASON; still held after waiting DURATION`. Without `--wait` an admission
 makes one attempt. The popup takes no `--wait`.
+No attempt starts at the deadline. When the next retry would leave less than
+10 seconds and more than 10 seconds are left, a waiter looks once more 10
+seconds before the deadline. With the default retry interval, `--wait 30s`
+looks at 0 and 20 seconds, and a wait of 10 seconds or less looks once. Then,
+with that interval, the waiter sleeps out the rest. Once the deadline has
+passed, an attempt reads no further backend, starts no `refresh`, writes no
+folder trust, starts no `prepare` command and does not admit. A project guard,
+a backend check or a `prepare` command that already runs may still finish late.
+An already-started backend check may finish its access and quota commands,
+except that no `refresh` starts late. The deadline covers admission only, not
+the work that follows it.
 
 Exit codes: 75 for a hold that waiting can change (quota, a spent observation,
 a cap, a guard or account check, a project cap, a busy admission lock, or the

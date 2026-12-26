@@ -332,9 +332,12 @@ fn a_waiter_admits_once_the_reading_drops_under_the_limit() {
 fn a_hold_exits_75_at_the_deadline() {
     // How many attempts fit, and when the held line prints, are proved on a fake clock: here
     // only the outcome is checked, with a first attempt that may or may not cross the deadline.
-    // A slow one (its reader sleeps 3 s) crosses it, and its hold is final.
+    // A slow one (its reader sleeps 3 s) crosses it, and its hold is final. The 60 s retry
+    // leaves room for one attempt.
     for (run, slow) in [(false, false), (true, false), (false, true), (true, true)] {
         let root = root();
+        let cfg = root.read("config.toml").replace("= 1\n", "= 60\n");
+        root.put("config.toml", &cfg);
         root.put("week", "10");
         if slow {
             root.put("delay", "3");

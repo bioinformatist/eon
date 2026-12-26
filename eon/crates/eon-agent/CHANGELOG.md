@@ -5,6 +5,17 @@ see.
 
 ## Unreleased
 
+- When `--wait` runs out during an admission, `launch` and `run` now hold with
+  exit 75, also with `--dry-run`. After the deadline the admission reads no
+  further backend and starts no quota `refresh`, folder-trust write or `prepare`
+  command. A project guard, a backend check or a `prepare` command that already
+  runs may still finish late. An already-started backend check may finish its
+  access and quota commands, except that no `refresh` starts late. The new hold
+  reason is `wait deadline expired`. No attempt starts at the deadline any more.
+  When the next retry would leave less than 10 seconds and more than 10 seconds
+  are left, an attempt starts 10 seconds before the deadline. With the default
+  retry interval, a wait of 10 seconds or less looks once. Work after admission
+  is unchanged (`eon-ud05w`).
 - `inbox` saves `-h` and `--help` in option values and message text, delivers
   answers when the target file contains non-UTF-8 bytes or an earlier message
   quotes the answer, and exits 2 for an unknown argument before a help flag

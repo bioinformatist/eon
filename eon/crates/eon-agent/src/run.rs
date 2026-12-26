@@ -2,7 +2,7 @@ use crate::child::Why;
 use crate::command::{self, valid_name};
 use crate::config::{Backend, Config, Role, Run, RunEnv, Stdin};
 use crate::launch::{
-    Admission, Entry, Failure, io_failure, lock, log, print_readings, project_holds,
+    Admission, Entry, Failure, io_failure, lock, log, prepare_pick, print_readings, project_holds,
     record_admission, supported, unsupported_refusal,
 };
 use crate::platform::RUN_STOP as STOP;
@@ -694,11 +694,7 @@ fn admit(
         ));
     }
     // Candidates are read in configured order until one admits; the rest are not checked.
-    let mut readings: Vec<_> = config
-        .backends
-        .iter()
-        .map(|_| readings::not_checked())
-        .collect();
+    let mut readings = vec![readings::not_checked(); config.backends.len()];
     let (normal, reasons) = supported(config, &indices, &mut readings, |index| {
         let backend = &config.backends[index];
         if let Some(problem) = readings::static_problem(backend, cwd) {
@@ -726,7 +722,7 @@ fn admit(
         fallback: None,
     };
     let mode = if attempt.first() {
-        readings::QuotaMode::Admit
+        readings::QuotaMode::Admit(attempt.expired)
     } else {
         readings::QuotaMode::Retry
     };
@@ -735,6 +731,7 @@ fn admit(
         if let Some(reason) = project
             .as_ref()
             .and_then(|p| projects::backend_hold(p, options.role, &backend.name, &live))
+            .or_else(|| (attempt.expired)().then(|| wait::EXPIRED.into()))
         {
             return decision::Reading {
                 problem: Some(reason),
@@ -753,15 +750,7 @@ fn admit(
         attempt,
     );
     let pick = pick.map_err(|e| (e.code, e.message))?;
-    let backend = &config.backends[pick.index];
-    for prepare in &backend.prepare {
-        readings::probe(backend, prepare, 30, cwd).map_err(io_failure)?;
-    }
-    if let Err(problem) = readings::recheck_cap(backend, &mut readings[pick.index]) {
-        log(config, &entry, &readings, None, None)?;
-        attempt.reason(&backend.name, &problem);
-        return Err((wait::HOLD, problem));
-    }
+    prepare_pick(config, &entry, &pick, &mut readings, attempt)?;
     Ok(Admission {
         pick,
         project: projects::Chosen::of(project.as_ref()),
@@ -1423,5 +1412,119 @@ mod tests {
         assert!(scrubbed(&settings, "TERMINAL_SOCKET"));
         assert!(!scrubbed(&settings, "DISPLAY2"));
         assert!(!scrubbed(&settings, "XTERMINAL_SOCKET"));
+    }
+    #[test]
+    fn nothing_starts_once_the_wait_has_run_out() {
+        use crate::launch::{self, AdmitMode::*};
+        use std::sync::atomic::AtomicBool;
+        struct Unblock<'a>(&'a Path, &'a AtomicBool);
+        impl Drop for Unblock<'_> {
+            fn drop(&mut self) {
+                if !self.1.load(Ordering::Acquire) {
+                    let _ = File::open(self.0);
+                }
+            }
+        }
+        const BODY: &str = "[backends.commands]\nmedium=['true','{prompt}']\n\
+            high=['true','{prompt}']\n[backends.run]\nstdin='brief'\nefforts=['high']\n\
+            default_effort='high'\n[backends.run.commands]\nimplement=['true']\n";
+        let mut wrong = Vec::new();
+        // Each command appends its name to `trace`, and the clock passes the deadline once `late`
+        // appears there. For `trust`, a FIFO passes the deadline right after the settings read.
+        // `trust` is appended to `steps` when the settings file was written. `None` is `run`.
+        for (mode, waits, late, ran, records) in [
+            (Some(Real), true, "a", "a rd", 1),
+            (Some(Real), true, "b", "a rd ref rd b", 2),
+            (Some(Real), true, "trust", "a rd ref rd b", 2),
+            (Some(Real), true, "one", "a rd ref rd b one trust", 2),
+            (Some(Real), true, "two", "a rd ref rd b one two trust", 2),
+            (Some(Precheck), true, "a", "a rd", 1),
+            (Some(Precheck), true, "b", "a rd ref rd b", 1),
+            (Some(DryRun), true, "b", "a rd b", 0),
+            (None, true, "a", "a rd", 1),
+            (None, true, "b", "a rd ref rd b", 2),
+            (None, true, "one", "a rd ref rd b one", 2),
+            (None, true, "two", "a rd ref rd b one two", 2),
+            (Some(Real), false, "a", "a rd ref rd b one two trust", 1),
+            (None, false, "a", "a rd ref rd b one two", 1),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = fs::canonicalize(dir.path()).unwrap();
+            let r = root.display();
+            fs::write(root.join("brief"), "brief\n").unwrap();
+            fs::write(root.join("step"), "echo \"$1\" >> \"${0%/*}/trace\"\n").unwrap();
+            let text = format!(
+                "state_file='{r}/s/a'\nlog_file='{r}/log'\n[[backends]]\nname='a'\n\
+                 roles=['implement']\nguard=['sh','{r}/step','a']\n{BODY}[backends.quota]\n\
+                 parser='remaining_json'\ncommand=['sh','{r}/step','rd']\n\
+                 refresh=['sh','{r}/step','ref']\n[[backends]]\nname='b'\nroles=['implement']\n\
+                 allow_unknown_quota=true\nguard=['sh','{r}/step','b']\n\
+                 trusted_settings='{r}/trust'\n\
+                 prepare=[['sh','{r}/step','one'],['sh','{r}/step','two']]\n{BODY}"
+            );
+            let config = Config::parse(&text, "rota").unwrap();
+            let host = crate::cli::Host::rota(&|_| Err("no facts".into()));
+            let wait = wait::parse("10s").unwrap();
+            let start = Instant::now();
+            let (fifo, trace) = (root.join("trust"), root.join("trace"));
+            let passed = AtomicBool::new(false);
+            if late == "trust" {
+                let status = Command::new("mkfifo").arg(&fifo).status().unwrap();
+                assert!(status.success());
+            }
+            let now = || {
+                let seen = fs::read_to_string(&trace).is_ok_and(|s| s.lines().any(|l| l == late));
+                start + wait.limit * u32::from(passed.load(Ordering::Acquire) || seen)
+            };
+            let result = thread::scope(|s| {
+                let _unblock = (late == "trust").then(|| {
+                    s.spawn(|| {
+                        let mut f = OpenOptions::new().write(true).open(&fifo).unwrap();
+                        passed.store(true, Ordering::Release);
+                        let _ = f.write_all(b"{}\n");
+                    });
+                    Unblock(&fifo, &passed)
+                });
+                wait::retry_with(
+                    waits.then_some(&wait),
+                    "rota",
+                    now,
+                    |_| panic!("a late hold is final"),
+                    |_| {},
+                    |attempt| {
+                        let Some(mode) = mode else {
+                            let line = format!("--brief {r}/brief --name n --timeout 5 --cwd {r}");
+                            let options = parse(&args(&line)).unwrap();
+                            return admit(&config, &options, &prepare(&options)?, &host, attempt);
+                        };
+                        let options =
+                            launch::parse(&args(&format!("--cwd {r} {r}/brief"))).unwrap();
+                        let prepared = launch::prepare(&options, None)?;
+                        let (c, o, p) = (&config, &options, &prepared);
+                        launch::admit_with(c, o, p, &host, attempt, mode, |b, d, q, l| {
+                            readings::check(b, d, q, l, host.session)
+                        })
+                    },
+                )
+            });
+            let traced = fs::read_to_string(&trace).unwrap_or_default();
+            let mut steps: Vec<_> = traced.lines().collect();
+            fifo.is_file().then(|| steps.push("trust"));
+            let log = fs::read_to_string(&config.log_file).unwrap_or_default();
+            let refused = log.lines().last().is_some_and(|l| {
+                l.contains("\"REFUSAL\"")
+                    && l.contains(wait::EXPIRED)
+                    && (late != "a" || l.contains("quota unreadable"))
+            });
+            let got = (result.err(), steps.join(" "), log.lines().count(), refused);
+            let why = [wait::EXPIRED, "no backend available, refusing"][usize::from(late == "a")];
+            let msg = format!("{why}; still held after waiting 10s");
+            let hold = waits.then_some((wait::HOLD, msg));
+            let want = (hold, ran.to_string(), records, waits && records > 0);
+            if got != want {
+                wrong.push(format!("{mode:?} waits {waits} late {late}: {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 }

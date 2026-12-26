@@ -13,11 +13,14 @@ use std::time::{Duration, Instant};
 /// A hold: waiting can change it (quota, a spent observation, cap, access checks, project cap,
 /// a busy admission lock, the wait deadline). sysexits' EX_TEMPFAIL.
 pub const HOLD: u8 = 75;
+pub(crate) const EXPIRED: &str = "wait deadline expired";
 /// A refusal waiting cannot change (no enabled backend serves the role, the options or the
 /// directory; an unknown project or `--only` backend). sysexits' EX_UNAVAILABLE.
 pub const REFUSED: u8 = 69;
 /// `wait_retry_seconds` when the configuration leaves it out.
 pub const DEFAULT_RETRY_SECONDS: u64 = 60;
+/// How long before the deadline a waiter looks once more when a retry would leave less.
+const LAST_LOOK: Duration = Duration::from_secs(10);
 /// The longest `--wait`: one day.
 pub const MAX_WAIT_SECONDS: u64 = 24 * 3600;
 
@@ -67,14 +70,16 @@ pub fn parse(text: &str) -> Result<Wait, Failure> {
 /// What one attempt is told, and the stderr lines it reports. The lines are printed after the
 /// attempt returns, so they follow the release of its admission lock, and only when they differ
 /// from the last attempt's.
-pub struct Attempt {
+pub struct Attempt<'a> {
     first: bool,
     lines: Vec<String>,
     reasons: Vec<serde_json::Value>,
     retry: Duration,
+    /// Whether `--wait` has run out, on the wait's own clock. Never without `--wait`.
+    pub(crate) expired: &'a dyn Fn() -> bool,
 }
 
-impl Attempt {
+impl Attempt<'_> {
     /// The first attempt of this admission: the only one that may run a quota `refresh`.
     pub fn first(&self) -> bool {
         self.first
@@ -107,8 +112,9 @@ fn stderr_line(text: &str) {
 
 /// Runs `attempt` until it succeeds, fails with anything but [`HOLD`], or the wait ends. Without
 /// `wait` it runs once. Between attempts it sleeps up to the attempt's retry interval, never past
-/// the deadline; the deadline gates the start of an attempt, a sleep cut to the deadline is
-/// followed by one last attempt, and a hold at or after the deadline is final.
+/// the deadline. When the next retry would leave less than [`LAST_LOOK`], it looks once more
+/// [`LAST_LOOK`] before the deadline. No attempt starts at or after the deadline, and a hold
+/// there is final.
 pub fn admit<T>(
     wait: Option<&Wait>,
     program: &str,
@@ -151,6 +157,7 @@ pub(crate) fn retry_with<T>(
     mut attempt: impl FnMut(&mut Attempt) -> Result<T, Failure>,
 ) -> Result<T, Failure> {
     let deadline = wait.map(|wait| (now() + wait.limit, wait));
+    let expired = || deadline.is_some_and(|(at, _)| now() >= at);
     let mut shown: Option<Vec<String>> = None;
     let mut first = true;
     loop {
@@ -159,6 +166,7 @@ pub(crate) fn retry_with<T>(
             lines: Vec::new(),
             reasons: Vec::new(),
             retry: Duration::from_secs(DEFAULT_RETRY_SECONDS),
+            expired: &expired,
         };
         // The attempt's lock and records are dropped when it returns, before anything below.
         let result = attempt(&mut current);
@@ -179,8 +187,7 @@ pub(crate) fn retry_with<T>(
                 format!("{message}; still held after waiting {}", wait.text),
             ))
         };
-        let left = deadline.saturating_duration_since(now());
-        if left.is_zero() {
+        if expired() {
             return final_hold();
         }
         if first {
@@ -189,11 +196,15 @@ pub(crate) fn retry_with<T>(
                 wait.text
             ));
         }
-        // A sleep cut to the deadline runs over a little; the deadline attempt still follows, and
-        // its hold is final. Only an uncut sleep that ran past the deadline skips it.
-        let cut = current.retry >= left;
-        sleep(current.retry.min(left));
-        if !cut && now() > *deadline {
+        // Measured after the held line, which may block. While more than `LAST_LOOK` is left,
+        // stop at least `LAST_LOOK` before the deadline so the last look still has room to admit.
+        let left = deadline.saturating_duration_since(now());
+        sleep(if left > LAST_LOOK {
+            current.retry.min(left - LAST_LOOK)
+        } else {
+            current.retry.min(left)
+        });
+        if expired() {
             return final_hold();
         }
         first = false;
@@ -300,38 +311,45 @@ mod tests {
     }
 
     #[test]
-    fn the_last_attempt_starts_at_the_deadline() {
-        let (result, starts, sleeps, _) = drive(Some(&wait(150)), 60, Duration::ZERO, held);
-        assert_eq!((starts, sleeps), (vec![0, 60, 120, 150], vec![60, 60, 30]));
-        assert_eq!(
-            result,
-            Err((
-                HOLD,
-                "no backend available, refusing; still held after waiting 150s".into()
-            ))
-        );
+    fn a_waiter_looks_once_more_before_the_deadline_and_never_at_it() {
+        let mut wrong = Vec::new();
+        // A real sleep runs a little over, as in the 1 ms row.
+        for (limit, retry, over, starts, sleeps) in [
+            (150, 60, 0, vec![0, 60, 120, 140], vec![60, 60, 20, 10]),
+            (150, 60, 1, vec![0, 60, 120, 140], vec![60, 60, 19, 9]),
+            (125, 60, 0, vec![0, 60, 115], vec![60, 55, 10]),
+            (30, 60, 0, vec![0, 20], vec![20, 10]),
+            (10, 60, 0, vec![0], vec![10]),
+            (3, 1, 0, vec![0, 1, 2], vec![1, 1, 1]),
+        ] {
+            let got = drive(Some(&wait(limit)), retry, Duration::from_millis(over), held);
+            let detail =
+                format!("no backend available, refusing; still held after waiting {limit}s");
+            if (&got.0, &got.1, &got.2) != (&Err((HOLD, detail)), &starts, &sleeps) {
+                wrong.push(format!("wait {limit} retry {retry} over {over}: {got:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]
-    fn a_wait_shorter_than_the_interval_makes_two_attempts() {
-        let (result, starts, sleeps, _) = drive(Some(&wait(2)), 60, Duration::ZERO, held);
-        assert_eq!((starts, sleeps), (vec![0, 2], vec![2]));
+    fn a_slow_held_line_counts_against_the_wait() {
+        let clock = Cell::new(Instant::now());
+        let pass = |d: Duration| clock.set(clock.get() + d);
+        let slept = Cell::new(Duration::ZERO);
+        let result: Result<(), _> = retry_with(
+            Some(&wait(30)),
+            "rota",
+            || clock.get(),
+            |d| {
+                slept.set(slept.get() + d);
+                pass(d);
+            },
+            |_| pass(Duration::from_secs(25)),
+            |_| Err((HOLD, "busy".into())),
+        );
         assert_eq!(result.unwrap_err().0, HOLD);
-    }
-
-    #[test]
-    fn a_sleep_cut_to_the_deadline_that_runs_over_still_makes_the_deadline_attempt() {
-        // A real sleep always runs a little over; the attempt it was cut for still happens.
-        let over = Duration::from_millis(1);
-        let (result, starts, sleeps, _) = drive(Some(&wait(2)), 60, over, held);
-        assert_eq!((starts, sleeps), (vec![0, 2], vec![2]));
-        assert_eq!(
-            result.unwrap_err().1,
-            "no backend available, refusing; still held after waiting 2s"
-        );
-        // Each uncut sleep runs over too, so the cut one is 29.998 s.
-        let (_, starts, sleeps, _) = drive(Some(&wait(150)), 60, over, held);
-        assert_eq!((starts, sleeps), (vec![0, 60, 120, 150], vec![60, 60, 29]));
+        assert_eq!(slept.get(), Duration::from_secs(5));
     }
 
     #[test]

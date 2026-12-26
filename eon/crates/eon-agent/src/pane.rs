@@ -280,7 +280,8 @@ pub fn run(
     let caller = std::env::current_dir()
         .and_then(fs::canonicalize)
         .map_err(io_failure)?;
-    let mut rd = |b: &Backend, c: &Path, m, l: &Ledger| readings::check(b, c, m, l, host.session);
+    let mut rd =
+        |b: &Backend, c: &Path, m: QuotaMode, l: &Ledger| readings::check(b, c, m, l, host.session);
     let mut cli = |a: &[String], lim| exec_eon(eon, a, lim);
     let mut slp = std::thread::sleep;
     let mut emit = |stdout: bool, s: &str| {
@@ -596,8 +597,9 @@ mod tests {
         };
         let (clk, slp) = (Cell::new(Instant::now()), RefCell::new(Vec::new()));
         let (outs, errs) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
-        let mut rd =
-            |b: &Backend, c: &Path, m, l: &Ledger| readings::check_quota_only(b, c, m, l, sess);
+        let mut rd = |b: &Backend, c: &Path, m: QuotaMode, l: &Ledger| {
+            readings::check_quota_only(b, c, m, l, sess)
+        };
         let mut sf = |d: Duration| {
             slp.borrow_mut().push(d.as_secs());
             clk.set(clk.get() + d);

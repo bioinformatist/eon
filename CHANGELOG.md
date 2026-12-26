@@ -10,6 +10,16 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- When `--wait` runs out during an admission, `eon agent launch` and
+  `eon agent run` now hold with exit 75. After the deadline the admission reads
+  no further backend and starts no quota `refresh`, folder-trust write or
+  `prepare` command. A project guard, a backend check or a `prepare` command
+  that already runs may still finish late. An already-started backend check may
+  finish its access and quota commands, except that no `refresh` starts late.
+  No attempt starts at the deadline any more. When the next retry would leave
+  less than 10 seconds and more than 10 seconds are left, an attempt starts 10
+  seconds before the deadline. With the default retry interval, a wait of 10
+  seconds or less looks once. Work after admission is unchanged (`eon-ud05w`).
 - When you close panes or tabs in quick succession, the last-tab warning
   now appears even if an earlier close is still in progress. If that close
   fails and another pane or tab would remain, the warning closes by itself

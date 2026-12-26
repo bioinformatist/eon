@@ -378,7 +378,7 @@ fn refresh_rechecks_cap_after_a_slow_failed_probe() {
         rota::readings::read(
             &backend,
             std::path::Path::new("."),
-            rota::readings::QuotaMode::Admit,
+            rota::readings::QuotaMode::Admit(&|| false),
             &ledger,
             &|_| panic!("custom reader called Runtime"),
         )

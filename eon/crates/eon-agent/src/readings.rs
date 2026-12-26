@@ -250,25 +250,26 @@ fn running_in(proc: &Path, uid: u32, cap: &Cap) -> Result<usize, String> {
 pub type SessionReader<'a> = dyn Fn(Instant) -> Result<String, String> + 'a;
 
 /// How much of a backend's quota a check reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum QuotaMode {
+#[derive(Clone, Copy)]
+pub enum QuotaMode<'a> {
     /// Lead launches: the quota reader never runs.
     Skip,
     /// Status and dry runs: read, never refresh.
     Read,
     /// Real admissions: read, and run a configured refresh (below the cap) after a failed read
-    /// or when the observation was already spent or is too old.
-    Admit,
+    /// or when the observation was already spent or is too old. The function says whether the
+    /// wait has run out. No refresh starts after that.
+    Admit(&'a dyn Fn() -> bool),
     /// A waiting admission's later attempts: as `Admit`, but never refresh and never read again
     /// for a spent or old observation, so a waiter spends no quota on refreshes after its first
     /// attempt. Stale Claude facts still get their one in-process re-read.
     Retry,
 }
 
-impl QuotaMode {
+impl QuotaMode<'_> {
     /// A real admission, which may consume the reading.
     fn admits(self) -> bool {
-        matches!(self, Self::Admit | Self::Retry)
+        matches!(self, Self::Admit(_) | Self::Retry)
     }
 }
 
@@ -491,17 +492,19 @@ fn read_quota(
                 });
         Hold::Quota(format!("quota unreadable on account {account}: {e}"))
     };
-    let refresh = reader.refresh.as_ref().filter(|_| mode == QuotaMode::Admit);
     let mut refreshed = false;
-    let mut run_refresh = |reading: &mut Reading| -> Result<(), Hold> {
-        if let Some(refresh) = refresh
+    let mut run_refresh = |reading: &mut Reading| -> Result<bool, Hold> {
+        if let (QuotaMode::Admit(expired), Some(refresh)) = (mode, &reader.refresh)
             && !refreshed
         {
             refreshed = true;
             recheck_cap(backend, reading).map_err(Hold::Access)?;
+            if expired() {
+                return Ok(false);
+            }
             let _ = probe(backend, refresh, reader.refresh_timeout_seconds, cwd);
         }
-        Ok(())
+        Ok(true)
     };
     let mut quota = get();
     // Set once the one in-process re-read for stale Claude facts is spent: after it, anything
@@ -523,8 +526,10 @@ fn read_quota(
         }) {
             reread = true;
             quota = get();
-        } else if refresh.is_some() {
-            run_refresh(reading)?;
+        } else if matches!(mode, QuotaMode::Admit(_))
+            && reader.refresh.is_some()
+            && run_refresh(reading)?
+        {
             quota = get();
         }
     }
@@ -557,13 +562,11 @@ fn read_quota(
     if !reread
         && let Some(Err(recheck @ (Recheck::Refresh(_) | Recheck::Reread(_)))) = &fresh
         && match recheck {
-            Recheck::Refresh(_) => mode == QuotaMode::Admit,
+            Recheck::Refresh(_) => matches!(mode, QuotaMode::Admit(_)),
             _ => mode.admits(),
         }
+        && (!matches!(recheck, Recheck::Refresh(_)) || run_refresh(reading)?)
     {
-        if matches!(recheck, Recheck::Refresh(_)) {
-            run_refresh(reading)?;
-        }
         quota = get().map_err(|e| unreadable(reading, e))?;
         (fresh, stale) = check_freshness(&quota);
     }
@@ -670,6 +673,9 @@ pub(crate) fn check_quota_only(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A real admission whose wait has not run out.
+    const ADMIT: QuotaMode = QuotaMode::Admit(&|| false);
 
     fn backend(extra: &str) -> Backend {
         toml::from_str(&format!(
@@ -1051,7 +1057,7 @@ mod tests {
         );
         assert_eq!(calls.get(), 1);
         assert!(!marker.exists());
-        let launch = read(&backend, root.path(), QuotaMode::Admit, &empty(), &source);
+        let launch = read(&backend, root.path(), ADMIT, &empty(), &source);
         assert_eq!((launch.problem, launch.quota_problem), (None, None));
         assert_eq!(launch.remaining.unwrap()["300m/0"], 80.0);
         assert_eq!(calls.get(), 3);
@@ -1233,7 +1239,7 @@ mod tests {
         ledger.record("acct", at - 1).unwrap();
         let limited = limited_claude("eon_claude", "");
         for backend in [&limited, &backend("[quota]\nparser = 'eon_claude'\n")] {
-            let reading = read(backend, Path::new("."), QuotaMode::Admit, &ledger, &host);
+            let reading = read(backend, Path::new("."), ADMIT, &ledger, &host);
             assert_eq!((reading.problem, reading.quota_problem), (None, None));
             assert_eq!(reading.remaining.unwrap()["10080m/0"], 80.0);
             let stale = reading.source.unwrap().stale.unwrap();
@@ -1252,7 +1258,7 @@ mod tests {
         let reading = read(
             &limited_claude("eon_codex", ""),
             Path::new("."),
-            QuotaMode::Admit,
+            ADMIT,
             &ledger,
             &|_| Ok(codex_facts.clone()),
         );
@@ -1287,13 +1293,9 @@ mod tests {
         ] {
             let facts = claude_facts(at, left, Some(at + 1));
             let backend = limited_claude("eon_claude", rule);
-            let reading = read(
-                &backend,
-                Path::new("."),
-                QuotaMode::Admit,
-                &empty(),
-                &|_| Ok(facts.clone()),
-            );
+            let reading = read(&backend, Path::new("."), ADMIT, &empty(), &|_| {
+                Ok(facts.clone())
+            });
             assert_eq!(reading.quota_problem, None, "{rule}/{left}");
             assert!(reading.source.as_ref().unwrap().stale.is_some());
             assert!(reading.detail.contains(" stale 10m "), "{}", reading.detail);
@@ -1318,7 +1320,7 @@ mod tests {
         let past = now_ms() - 1_860_000;
         let stale = claude_facts(past, 80.0, Some(past + 1));
         let calls = std::cell::Cell::new(0);
-        let reading = read(&backend, dir.path(), QuotaMode::Admit, &empty(), &|_| {
+        let reading = read(&backend, dir.path(), ADMIT, &empty(), &|_| {
             calls.set(calls.get() + 1);
             Ok(stale.clone())
         });
@@ -1335,7 +1337,7 @@ mod tests {
             .replace("\"state\":\"fresh\"", "\"state\":\"stale\"");
         assert!(old.contains("\"state\":\"stale\""), "{old}");
         calls.set(0);
-        let reading = read(&backend, dir.path(), QuotaMode::Admit, &empty(), &|_| {
+        let reading = read(&backend, dir.path(), ADMIT, &empty(), &|_| {
             calls.set(calls.get() + 1);
             Ok(old.clone())
         });
@@ -1354,9 +1356,13 @@ mod tests {
         // Without a newer failure, an unreadable reading still refreshes as before.
         let plain =
             claude_facts(hour, 80.0, None).replace("\"state\":\"fresh\"", "\"state\":\"stale\"");
-        let _ = read(&backend, dir.path(), QuotaMode::Admit, &empty(), &|_| {
-            Ok(plain.clone())
-        });
+        let _ = read(
+            &backend,
+            dir.path(),
+            ADMIT,
+            &empty(),
+            &|_| Ok(plain.clone()),
+        );
         assert!(
             marker.exists(),
             "other unreadable readings keep their refresh"
@@ -1372,7 +1378,7 @@ mod tests {
             }
         };
         calls.set(0);
-        let reading = read(&backend, dir.path(), QuotaMode::Admit, &empty(), &|_| {
+        let reading = read(&backend, dir.path(), ADMIT, &empty(), &|_| {
             calls.set(calls.get() + 1);
             Ok(hour_then_past(calls.get()))
         });
@@ -1382,7 +1388,7 @@ mod tests {
         // A good read that landed meanwhile admits on the re-read.
         let fresh = claude_facts(now_ms() - 1_000, 70.0, None);
         calls.set(0);
-        let reading = read(&backend, dir.path(), QuotaMode::Admit, &empty(), &|_| {
+        let reading = read(&backend, dir.path(), ADMIT, &empty(), &|_| {
             calls.set(calls.get() + 1);
             Ok(if calls.get() == 1 {
                 stale.clone()
@@ -1422,7 +1428,7 @@ mod tests {
         let spent = claude_facts(spent_at, 70.0, None);
         let mut ledger = Ledger::load(&dir.path().join("anchor"));
         ledger.record("acct", spent_at).unwrap();
-        let reading = read(&backend, dir.path(), QuotaMode::Admit, &ledger, &|_| {
+        let reading = read(&backend, dir.path(), ADMIT, &ledger, &|_| {
             calls.set(calls.get() + 1);
             Ok(if calls.get() == 1 {
                 old.clone()
@@ -1453,12 +1459,12 @@ mod tests {
             calls.set(calls.get() + 1);
             Ok(facts.clone())
         };
-        let first = read(&backend, dir.path(), QuotaMode::Admit, &ledger, &host);
+        let first = read(&backend, dir.path(), ADMIT, &ledger, &host);
         assert_eq!(first.quota_problem, None);
         // The launcher spends the admitted observation (`launch::record_admission`).
         ledger.record("acct", at).unwrap();
         calls.set(0);
-        let second = read(&backend, dir.path(), QuotaMode::Admit, &ledger, &host);
+        let second = read(&backend, dir.path(), ADMIT, &ledger, &host);
         assert_eq!(calls.get(), 2, "a spent observation is read once more");
         assert_eq!(
             second.quota_problem,
@@ -1523,27 +1529,21 @@ mod tests {
         );
         assert_eq!(retried.quota_problem, Some(repeat(first)));
         assert!(!refreshed.exists());
+        // An expired wait skips refresh and keeps the spent reason, source, detail and remaining.
+        let late = QuotaMode::Admit(&|| true);
+        let expired = read(&limited, root, late, &ledger, &|_| unreachable!());
+        assert_eq!(expired.quota_problem, Some(repeat(first)));
+        assert_eq!(expired.remaining.unwrap()["week"], 80.0);
+        assert!(expired.source.is_some() && !expired.detail.is_empty() && !refreshed.exists());
         // A real admission refreshes once, reads again, and admits the later observation.
-        let admitted = read(
-            &limited,
-            root,
-            QuotaMode::Admit,
-            &ledger,
-            &|_| unreachable!(),
-        );
+        let admitted = read(&limited, root, ADMIT, &ledger, &|_| unreachable!());
         assert!(refreshed.exists());
         assert_eq!(admitted.quota_problem, None);
         assert_eq!(admitted.source.unwrap().observed_at_ms, Some(later));
         assert_eq!(admitted.remaining.unwrap()["week"], 70.0);
         // A refresh that brings nothing later still holds, naming the account.
         ledger.record("acct", later).unwrap();
-        let held = read(
-            &limited,
-            root,
-            QuotaMode::Admit,
-            &ledger,
-            &|_| unreachable!(),
-        );
+        let held = read(&limited, root, ADMIT, &ledger, &|_| unreachable!());
         assert_eq!(held.quota_problem, Some(repeat(later)));
     }
 
@@ -1560,13 +1560,7 @@ mod tests {
                  [limits.implement.min_remaining]\nweek = 10\n"
             ))
         };
-        let held = read(
-            &limited(""),
-            root,
-            QuotaMode::Admit,
-            &empty(),
-            &|_| unreachable!(),
-        );
+        let held = read(&limited(""), root, ADMIT, &empty(), &|_| unreachable!());
         assert_eq!(
             held.quota_problem.as_deref(),
             Some("quota reading on account acct is 1805 s old (max_age_seconds 600)")
@@ -1575,7 +1569,7 @@ mod tests {
         let wide = read(
             &limited("max_age_seconds = 2000"),
             root,
-            QuotaMode::Admit,
+            ADMIT,
             &empty(),
             &|_| unreachable!(),
         );
@@ -1583,13 +1577,7 @@ mod tests {
         let unlimited = backend(&format!(
             "[quota]\ncommand = {old}\nparser = 'remaining_json'\n"
         ));
-        let reading = read(
-            &unlimited,
-            root,
-            QuotaMode::Admit,
-            &empty(),
-            &|_| unreachable!(),
-        );
+        let reading = read(&unlimited, root, ADMIT, &empty(), &|_| unreachable!());
         assert_eq!((reading.problem, reading.quota_problem), (None, None));
         // A real admission refreshes an old reading once and admits the newer one; status never
         // refreshes.
@@ -1616,13 +1604,7 @@ mod tests {
                 .is_some_and(|p| p.ends_with(" s old (max_age_seconds 600)")),
             "{shown:?}"
         );
-        let admitted = read(
-            &refreshing,
-            root,
-            QuotaMode::Admit,
-            &empty(),
-            &|_| unreachable!(),
-        );
+        let admitted = read(&refreshing, root, ADMIT, &empty(), &|_| unreachable!());
         assert_eq!((admitted.problem, admitted.quota_problem), (None, None));
     }
 

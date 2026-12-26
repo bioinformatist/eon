@@ -205,16 +205,15 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     File::open(parent)?.sync_all()
 }
 
-pub fn trust_folder(path: &Path, cwd: &Path) -> Result<(), String> {
+fn trust_bytes(path: &Path, cwd: &Path) -> Result<Option<Vec<u8>>, String> {
     let mut json: serde_json::Value = match fs::read(path) {
         Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "invalid trusted settings JSON")?,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
         Err(e) => return Err(e.to_string()),
     };
-    let object = json
+    let trusted = json
         .as_object_mut()
-        .ok_or("trusted settings must be a JSON object")?;
-    let trusted = object
+        .ok_or("trusted settings must be a JSON object")?
         .entry("trustedWorkspaces")
         .or_insert_with(|| serde_json::json!([]))
         .as_array_mut()
@@ -223,13 +222,13 @@ pub fn trust_folder(path: &Path, cwd: &Path) -> Result<(), String> {
         return Err("trustedWorkspaces entries must be strings".into());
     }
     let folder = cwd.to_str().ok_or("working directory must be UTF-8")?;
-    if !trusted.iter().any(|v| v.as_str() == Some(folder)) {
-        trusted.push(folder.into());
-        let mut bytes = serde_json::to_vec_pretty(&json).map_err(|e| e.to_string())?;
-        bytes.push(b'\n');
-        atomic_write(path, &bytes).map_err(|e| e.to_string())?;
+    if trusted.iter().any(|v| v.as_str() == Some(folder)) {
+        return Ok(None);
     }
-    Ok(())
+    trusted.push(folder.into());
+    let mut bytes = serde_json::to_vec_pretty(&json).map_err(|e| e.to_string())?;
+    bytes.push(b'\n');
+    Ok(Some(bytes))
 }
 
 fn shell_quote(text: &str) -> String {
@@ -405,6 +404,45 @@ pub fn unsupported_refusal(
         wait::REFUSED,
         format!("no backend can take this {what}: {detail}"),
     )
+}
+
+/// Holds once `--wait` has run out, with a decision record unless `dry_run`.
+fn in_time(
+    config: &Config,
+    entry: &Entry<'_>,
+    readings: &[decision::Reading],
+    attempt: &wait::Attempt,
+    dry_run: bool,
+) -> Result<(), Failure> {
+    if !(attempt.expired)() {
+        return Ok(());
+    }
+    if !dry_run {
+        log(config, entry, readings, None, Some(wait::EXPIRED))?;
+    }
+    Err((wait::HOLD, wait::EXPIRED.into()))
+}
+
+/// The pick's `prepare` commands, each started only in time, then its cap and the deadline once
+/// more. A command that already runs is left to finish.
+pub(crate) fn prepare_pick(
+    config: &Config,
+    entry: &Entry<'_>,
+    pick: &decision::Pick,
+    readings: &mut [decision::Reading],
+    attempt: &mut wait::Attempt,
+) -> Result<(), Failure> {
+    let backend = &config.backends[pick.index];
+    for prepare in &backend.prepare {
+        in_time(config, entry, readings, attempt, false)?;
+        readings::probe(backend, prepare, 30, entry.cwd).map_err(io_failure)?;
+    }
+    if let Err(problem) = readings::recheck_cap(backend, &mut readings[pick.index]) {
+        log(config, entry, readings, None, None)?;
+        attempt.reason(&backend.name, &problem);
+        return Err((wait::HOLD, problem));
+    }
+    in_time(config, entry, readings, attempt, false)
 }
 
 /// The project's total and role caps and its role guard, checked before any backend is read
@@ -755,7 +793,7 @@ pub(crate) fn admit_with(
     let qmode = match (options.role, dry_run, attempt.first()) {
         (Role::Lead, _, _) => QuotaMode::Skip,
         (_, true, _) => QuotaMode::Read,
-        (_, false, true) => QuotaMode::Admit,
+        (_, false, true) => QuotaMode::Admit(attempt.expired),
         (_, false, false) => QuotaMode::Retry,
     };
     let result = decision::select(config, &candidates, options.role, &mut readings, |index| {
@@ -763,6 +801,7 @@ pub(crate) fn admit_with(
         match project
             .as_ref()
             .and_then(|p| projects::backend_hold(p, options.role, &backend.name, &live))
+            .or_else(|| (attempt.expired)().then(|| wait::EXPIRED.into()))
         {
             Some(reason) => decision::Reading {
                 problem: Some(reason),
@@ -783,19 +822,16 @@ pub(crate) fn admit_with(
         attempt,
     );
     let pick = result.map_err(|e| (e.code, e.message))?;
+    let trust = match (mode, &config.backends[pick.index].trusted_settings) {
+        (AdmitMode::Real, Some(p)) => trust_bytes(p, cwd).map_err(io_failure)?.map(|b| (p, b)),
+        _ => None,
+    };
+    in_time(config, &entry, &readings, attempt, dry_run)?;
+    if let Some((path, bytes)) = trust {
+        atomic_write(path, &bytes).map_err(io_failure)?;
+    }
     if mode == AdmitMode::Real {
-        let backend = &config.backends[pick.index];
-        if let Some(path) = &backend.trusted_settings {
-            trust_folder(path, cwd).map_err(io_failure)?;
-        }
-        for prepare in &backend.prepare {
-            readings::probe(backend, prepare, 30, cwd).map_err(io_failure)?;
-        }
-        if let Err(problem) = readings::recheck_cap(backend, &mut readings[pick.index]) {
-            log(config, &entry, &readings, None, None)?;
-            attempt.reason(&backend.name, &problem);
-            return Err((wait::HOLD, problem));
-        }
+        prepare_pick(config, &entry, &pick, &mut readings, attempt)?;
     }
     Ok(Admission {
         pick,
@@ -1026,8 +1062,9 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
-        trust_folder(&path, Path::new("/fictional/new")).unwrap();
-        trust_folder(&path, Path::new("/fictional/new")).unwrap();
+        let new = Path::new("/fictional/new");
+        atomic_write(&path, &trust_bytes(&path, new).unwrap().unwrap()).unwrap();
+        assert_eq!(trust_bytes(&path, new).unwrap(), None);
         let json: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(json["other"]["keep"], true);
         assert_eq!(json["trustedWorkspaces"].as_array().unwrap().len(), 2);
@@ -1036,7 +1073,7 @@ mod tests {
             0o640
         );
         fs::write(&path, "bad").unwrap();
-        assert!(trust_folder(&path, Path::new("/fictional/new")).is_err());
+        assert!(trust_bytes(&path, new).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "bad");
         let state = dir.path().join("nested/state");
         atomic_write(&state, b"alpha\n").unwrap();
