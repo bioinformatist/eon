@@ -10,6 +10,15 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- On Linux without Nix, installs and updates now check your `allowed_signers`
+  file once and work from a private copy, so another user cannot swap it
+  halfway. The installer refuses a file that every user can write or that
+  another user owns (root is fine). If the file's group can write it, you get a
+  warning and the install continues. `chmod go-w` on the file stops the warning.
+  The installer also stops when it cannot make a private folder in `TMPDIR`, as
+  on many disks without owners and permissions. Use `/tmp` there. Updates are
+  protected starting with the one after this release, because the version you
+  already have does the update (`eon-wixpk`).
 - `eon agent launch --pane` looks for its pane in the whole window when the
   session no longer lists it. When it cannot confirm that the pane is gone,
   `pane-close-failed` also says in which tab the pane is, or that Eon did not

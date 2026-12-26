@@ -550,7 +550,7 @@ fn transact(
             Some(14) => report.refuse(
                 "trust-unconfigured",
                 "verify",
-                "Provision an independently trusted allowed_signers file as docs/INSTALLER.md describes; see installer diagnostics".into(),
+                "The allowed_signers file is missing, unreadable, invalid, writable by every user or owned by another user. Write the record from docs/INSTALLER.md to a new file, set updates.allowed_signers to its absolute path, and see installer diagnostics".into(),
             ),
             _ => report.fail(
                 "selection-failed",

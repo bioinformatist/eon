@@ -46,6 +46,13 @@ describes signing authority and its limitations.
 Pass the record's absolute path as `--signers "$HOME/.config/eon/allowed_signers"`.
 The installer requires an absolute signer path and refuses a missing, unreadable,
 empty or invalid signer file before downloading anything or creating a prefix.
+It also refuses a file that every user can write, or that belongs to another
+user who is not root. If the file's group can write it, the installer prints a
+warning and continues. It then works from a private copy, so a later change to
+your file has no effect on the running install. The installer also stops
+when it cannot make a private folder in `TMPDIR`, as on many disks without
+owners and permissions. Use `/tmp` there.
+Installers of v0.2.1 and earlier do not have this rule and this copy.
 OpenSSH parses the record and checks for `eon-release`; signature verification
 still authorizes the downloaded checksums. The installer never downloads or
 trusts a key alongside the archive.

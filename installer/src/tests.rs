@@ -221,6 +221,7 @@ fn missing_signer_refuses_before_download_or_prefix_creation() {
     ] {
         let signers = temp.path().join(name);
         fs::write(&signers, text).unwrap();
+        fs::set_permissions(&signers, fs::Permissions::from_mode(0o600)).unwrap();
         invalid.push(signers);
     }
     if fs::metadata("/proc/self").unwrap().uid() != 0 {
@@ -251,6 +252,17 @@ fn missing_signer_refuses_before_download_or_prefix_creation() {
         );
         assert!(!prefix.exists());
     }
+    // What another program can put at the path after `install` looked at it. A FIFO must not block.
+    let fifo = temp.path().join("fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(open_record(&fifo).is_none());
+    assert!(open_record(temp.path()).is_none());
     let error = options(
         [
             "install",
@@ -262,6 +274,18 @@ fn missing_signer_refuses_before_download_or_prefix_creation() {
     .err()
     .unwrap();
     assert!(error.to_string().contains("--signers"), "{error}");
+}
+
+#[test]
+fn only_the_user_and_root_may_own_the_signer_record() {
+    for (owner, mode, refused) in [
+        (1000, 0o100600, false),
+        (0, 0o100644, false),
+        (1001, 0o100600, true),
+        (0, 0o100666, true),
+    ] {
+        assert_eq!(exposed(owner, mode, 1000), refused, "{owner} {mode:o}");
+    }
 }
 
 #[test]

@@ -421,13 +421,15 @@ checks the signature and installer digest first (`docs/INSTALLER.md:53`).
 
 The direct updater requires a signer file outside its managed prefix,
 requests interactive consent or `--yes` when consent is needed, and rechecks
-the selected installation after consent. It checks that the signer file is
-readable, regular and nonempty, but does not enforce a signer-file owner or
-mode policy (`eon/crates/eon/src/update/direct.rs:256`,
-`eon/crates/eon/src/update/direct.rs:480`,
-`eon/crates/eon/src/update.rs:2208`). A changed trust anchor can authorize a
-different signer; possession of a repository token alone does not establish
-release-signing authority.
+the selected installation after consent. `eon-install` owns the signer file's
+owner and mode rule, for updates and for installs started by hand. It refuses a
+file that every user can write or that another non-root user owns, and warns
+when the file's group can write it. It then verifies with a private copy
+(`eon-wixpk`). A program running as the same user can still change the file
+before the install starts, or replace Eon itself. A shared `TMPDIR` without the
+sticky bit lets its other writers replace files of a running install. A changed
+trust anchor can authorize a different signer; possession of a repository token
+alone does not establish release-signing authority.
 
 Nix composition declares a Cachix substituter and public key. The Linux cache
 workflow triggers on `edge` pushes, `v*` tag pushes or manual dispatch, restricts
@@ -536,7 +538,7 @@ finding across follow-up work; the referenced sections above supply evidence.
 | 12 | Low, conditional | Predictable fallback runtime paths permit precreation denial of service in shared temporary parents. | Use a private per-user parent or fail safely without one. |
 | 13 | High, conditional | A reachable Neovim Editor RPC socket is an additional host-execution route under `none`, with the authority impact of 5. | Boundary stated and tested (`eon-260mh.2.3`): Editor listeners stay under the runtime root, which a sandbox must deny. |
 | 14 | Low, verified | No terminal reply returns program-chosen control bytes or shell syntax; the OSC 5522 clipboard id echoes only `[A-Za-z0-9-_+.]`, at most 512 bytes, which a modal line editor can read as commands. | Keep title reports off; re-run the terminal-replies check on each libghostty update; eon-z7ghx.4 asks upstream about the id. |
-| 15 | Low, source-supported | Signer-file validation lacks an owner/mode policy. | Define a safe trust-anchor ownership and writability policy. |
+| 15 | Resolved (`eon-wixpk`) | Signer-file validation lacked an owner/mode policy, and the file could change between its check and its use. | Done: `eon-install` applies one owner and mode rule and verifies with a private copy. A group-writable file gets a warning. |
 | 16 | Resolved | Example Codex TUI commands include `--no-daemon`, and headless `codex exec` omits it intentionally. | Verify the supported backend version. |
 | 17 | Medium, source-inferred | Callerless Scrollback `Toggle` bypasses the `none` guard under the eligibility conditions above. | Distinguish native-window authority from unauthenticated EONW requests and cover the bypass. |
 | 18 | Resolved (`eon-260mh.2.4`) | A reachable Quick-search fzf listener accepted shell-execution actions when its API-key check permitted the request; an additional route to 5. | Done: Quick search runs no listener; Runtime leaves it with a non-text key through Orbit's management lease. |

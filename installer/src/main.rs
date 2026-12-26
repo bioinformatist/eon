@@ -414,6 +414,20 @@ fn checksum(text: &str, filename: &str) -> io::Result<String> {
     }
 }
 
+/// Whether an account other than `user` and root controls a file with this owner and mode.
+fn exposed(owner: u32, mode: u32, user: u32) -> bool {
+    (owner != user && owner != 0) || mode & 0o002 != 0
+}
+
+fn open_record(path: &Path) -> Option<(File, fs::Metadata)> {
+    // O_NONBLOCK on x86_64 Linux: a FIFO put at the path must be refused, not waited on.
+    const NONBLOCK: i32 = 0o4000;
+    let mut options = OpenOptions::new();
+    let file = options.read(true).custom_flags(NONBLOCK).open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    metadata.is_file().then_some((file, metadata))
+}
+
 fn install(prefix: &Path, url: &str, signers: &Path, dry_run: bool) -> io::Result<()> {
     let (base, filename, root) = release(url)?;
     let invalid_signers = || {
@@ -428,9 +442,35 @@ fn install(prefix: &Path, url: &str, signers: &Path, dry_run: bool) -> io::Resul
     if !fs::metadata(signers).is_ok_and(|metadata| metadata.is_file()) {
         return Err(invalid_signers());
     }
+    let (mut record, metadata) = open_record(signers).ok_or_else(invalid_signers)?;
+    // tempfile applies only the umask to directories, which can leave them open to the group.
+    let downloads = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    private_directory(downloads.path()).map_err(|error| {
+        let advice = "TMPDIR must be on a disk with owners and permissions, for example /tmp";
+        invalid(format!("{error}. {advice}"))
+    })?;
+    let user = fs::metadata("/proc/self")?.uid();
+    if exposed(metadata.uid(), metadata.mode(), user) {
+        let message = format!(
+            "the signer record {} belongs to another user, or every user can write it. As the user who runs eon-install, delete the file or choose a new path for --signers, write the record from the release key at https://github.com/eonterm/eon#linux-without-nix and run chmod 600 on it",
+            signers.display()
+        );
+        return Err(failure(14, invalid(message)));
+    }
+    if metadata.mode() & 0o020 != 0 {
+        eprintln!(
+            "eon-install: warning: the file's group can change {}. Run chmod go-w on it",
+            signers.display()
+        );
+    }
+    // ssh-keygen reads only this private copy, so later changes to `signers` have no effect.
+    let trusted = downloads.path().join("allowed_signers");
+    io::copy(&mut record, &mut File::create(&trusted)?)?;
     let parsed = Command::new("ssh-keygen")
         .args(["-Y", "match-principals", "-I", "eon-release", "-f"])
-        .arg(signers)
+        .arg(&trusted)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .output()
@@ -445,7 +485,6 @@ fn install(prefix: &Path, url: &str, signers: &Path, dry_run: bool) -> io::Resul
     if !parsed.status.success() {
         return Err(invalid_signers());
     }
-    let downloads = tempfile::tempdir()?;
     for name in ["SHA256SUMS", "SHA256SUMS.sig"] {
         download(&format!("{base}/{name}"), &downloads.path().join(name))?;
     }
@@ -453,7 +492,7 @@ fn install(prefix: &Path, url: &str, signers: &Path, dry_run: bool) -> io::Resul
         let sums = downloads.path().join("SHA256SUMS");
         let status = Command::new("ssh-keygen")
             .args(["-Y", "verify", "-f"])
-            .arg(signers)
+            .arg(&trusted)
             .args(["-I", "eon-release", "-n", "eon-bundle", "-s"])
             .arg(downloads.path().join("SHA256SUMS.sig"))
             .stdin(File::open(&sums)?)

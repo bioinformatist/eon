@@ -53,6 +53,7 @@ v=0.2.0
 base=https://github.com/eonterm/eon/releases/download/v$v
 mkdir -p ~/.config/eon && cd "$(mktemp -d)"
 echo 'eon-release namespaces="eon-bundle" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBOa/SOSVHjSVJiUD3cMiMH+BMeB/87JzMgi+Da8QChX' > ~/.config/eon/allowed_signers
+chmod 600 ~/.config/eon/allowed_signers
 curl -fL --remote-name-all "$base/eon-install-x86_64-linux" "$base/SHA256SUMS" "$base/SHA256SUMS.sig" &&
   ssh-keygen -Y verify -f ~/.config/eon/allowed_signers -I eon-release -n eon-bundle -s SHA256SUMS.sig < SHA256SUMS &&
   sha256sum -c --ignore-missing SHA256SUMS &&
@@ -60,9 +61,10 @@ curl -fL --remote-name-all "$base/eon-install-x86_64-linux" "$base/SHA256SUMS" "
   ./eon-install-x86_64-linux install "$base/eon-$v-x86_64-linux.tar.zst" --signers ~/.config/eon/allowed_signers
 ```
 
-The `echo` line saves the Eon release public key. The next lines check that
-the installer you downloaded matches the checksums that key signed, and the
-installer then checks the archive the same way before it installs anything.
+The `echo` and `chmod` lines save the Eon release public key in a file that
+only you can change. The next lines check that the installer you downloaded
+matches the checksums that key signed, and the installer then checks the
+archive the same way before it installs anything.
 With the GitHub CLI, `gh attestation verify eon-install-x86_64-linux -R
 eonterm/eon` also confirms that this repository's release workflow built the
 file.

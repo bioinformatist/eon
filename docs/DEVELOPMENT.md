@@ -1965,7 +1965,7 @@ glibc floor, the excluded store paths and the substitutes, and
 `closure-paths.txt` lists the store paths the tree ships.
 
 `nix build .#installer` builds the separate static Rust `installer/` workspace.
-Its seven focused tests exercise real archive boundaries, filesystem
+Its focused tests exercise real archive boundaries, filesystem
 selection/removal, timeout child cleanup and CLI environment fallback;
 `eon-test` runs them with the workspace suites. `nix/installer.nix` builds/tests the native musl artifact
 and rejects a dynamic bootstrap. Signed TLS delivery and native active-work

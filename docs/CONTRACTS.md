@@ -438,6 +438,7 @@ names its socket. CLI JSON names a session `session` and a terminal
   consolidation for the unpublished Linux slice).
   Amended on 2026-11-11 (landing approved by Lucca on 2026-11-12, per the bead) by `eon-igae.15.7`.
   Amended on 2026-12-01 (approved by eon-desk, comment 10757) by `eon-update-button-f10d1.8`: preflight.
+  Amended on 2026-12-22 (approved by eon-desk) by `eon-wixpk`: the installer checks who can write the signer file.
 - **Consumer:** A user installing Eon without adopting an unrelated toolchain.
 - **Trigger:** Install, upgrade, inspect, roll back or remove a direct Eon bundle.
 - **Result:** The operation affects only the selected Eon bundle and its owned
@@ -454,7 +455,9 @@ names its socket. CLI JSON names a session `session` and a terminal
   and leaves `current` unchanged. Rollback selects an installed digest.
   Removal deletes owned selectors. All payloads remain at their original
   paths to preserve live work. This introduces no automatic pruning or
-  runtime-liveness owner.
+  runtime-liveness owner. The installer refuses a signer file that another
+  non-root user owns or that every user can write, and verifies with a private
+  copy taken when it checks the file.
 - **Boundary:** `eon-p93` approves one Linux bundle and installer development
   sequence. Lucca approved publishing it on 2026-11-06 (`eon-igae.15`): from
   v0.2.0 each release carries the archive, the installer, `SHA256SUMS`, its
