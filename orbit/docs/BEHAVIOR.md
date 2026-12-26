@@ -272,9 +272,9 @@ publishing; either directory check alone suffices.
 
 ## Management lease
 
-On the management socket, Orbit drops aborted accepts and connections whose
-setup or UID lookup fails before Bend sees them. `WouldBlock` and `Interrupted`
-defer accept. Other accept errors end the host. A nontransient read or write
+On the management socket, Orbit drops connections whose setup or UID lookup
+fails before Bend sees them. [Accept errors](#accept-errors) are handled as on
+the interactive socket. A nontransient read or write
 error ends only that connection. For peers that pass setup, Bend decides every
 answer with the pure policy in [src/management.bend](../src/management.bend): a
 connection is admitted only while no other holds the slot and gets Busy
@@ -357,10 +357,9 @@ declined request and refusing a request that does not decode under the lease
 as before, both of which the management law caught.
 
 The four `_preserves_terminal` tests fail without the fix. They check child
-survival and lease replacement after an aborted accept, failed UID lookup,
-failed read or lost Lease reply (`EPROTOTYPE`).
+survival and lease replacement after a [failed accept](#accept-errors), failed
+UID lookup, failed read or lost Lease reply (`EPROTOTYPE`).
 `failed_contender_uid_keeps_lease` checks the holder's Status and a later Busy.
-`listener_exhaustion_ends_host` checks that `EMFILE` at accept remains fatal.
 
 The real-PTY management-lease check refuses a wrong identity, holds the slot
 with a silent connection so a contender is Busy until the one-second bound
@@ -727,7 +726,8 @@ Input that does not fit is refused whole: Bend answers `Failure(Terminal)` and
 ends that attachment, and the child keeps running. A
 client Bend refuses this way, or for a repeated role or a request that fails
 to decode, is closed only once its queued output, the Failure included, is
-written, within the one-second finish bound; its slot is free at once. A
+written, within the one-second finish bound and the
+[limit on closing peers](#refused-requests). Its slot is free at once. A
 client under output pressure is dropped at once (ORB-C7). The real-PTY
 refused-flush check floods a client that stops reading, overflows its input,
 and reads only whole messages ending in the Failure; on macOS, whose socket
@@ -1603,9 +1603,10 @@ fails when its part is removed. An observer may
 send nothing: once a whole header arrives from it
 Rust reports a message, and Bend answers `Failure(Protocol)` "metadata
 observers cannot send messages", or the decoder's detail for a malformed
-header, and frees the observer slot; Rust closes the observer once the failure
-is written, within the finish bound. A header of another ORBS version drops
-the observer silently. The Venus loop
+header, and frees the observer slot. Rust closes the observer once the failure
+is written, within the finish bound and the
+[limit on closing peers](#refused-requests). A header of another ORBS version
+drops the observer silently. The Venus loop
 asks the policy at each decision point, where its position gives the
 interactive slot and Bend's observer handle the observer slot, and carries out
 the answer. Rust still records the role Bend admitted, because frames and
@@ -2036,6 +2037,43 @@ reset. The real-PTY unsupported-request check covers all three refusals before
 the first attachment and again while a client is attached, a failing request
 that keeps the client, the repeated, malformed and other-version requests, and
 then reattaches to the same child.
+
+At most four refused clients and observers may still be writing their last
+output. One more closes the oldest at once, so the refused peers of a client
+that reconnects in a fast loop without reading stay few. A very small descriptor
+limit can still be reached, and then the accept rests (`Accept errors`). A peer
+pushed out this way may lose its reason or the rest of a message that is half
+written, and a window then tries again. A peer that takes its output at once
+counts toward no limit. The unit test
+`refused_peers_share_a_small_closing_limit` refuses four observers that do not
+read and one that does, and then dismisses a peer that does not read through the
+interactive client slot. Only the oldest closes, the other three observers and
+the dismissed peer still read their reason, and the host still reads the PTY.
+
+## Accept errors
+
+Both listeners treat a failed accept alike. An aborted connection
+(`ECONNABORTED`), an interrupted accept (`EINTR`) and an accept that finds no
+connection waiting (`EAGAIN`) change nothing, and the next wait polls the
+listener again. When the process or the machine has no free
+descriptor or memory for the connection (`EMFILE`, `ENFILE`, `ENOBUFS`,
+`ENOMEM`), that listener rests for 100 ms and then tries again. Without the
+rest, a connection that stays queued would wake the host in a tight loop. The
+terminal, the attached client and the other listener are served meanwhile. Any
+other accept error ends the host.
+
+`failed_accept_preserves_terminal` plants an aborted accept and each of the four
+shortages on the management socket and then replaces the lease.
+`a_listener_without_descriptors_waits_and_serves_the_terminal` runs in a
+process of its own with a low descriptor limit. With no descriptor free and
+clients waiting, it checks that the first failed accept takes the listener out
+of the wait, that the host reads the PTY before the next try, that repeated
+accepts keep their distance, and that a client is accepted once descriptors are
+free.
+
+A shortage can still fail work that needs a descriptor of its own: a new
+management lease, the exit record, and on Linux the check that a connection
+comes from the named window, which then gets Busy.
 
 ## Fatal-exit boundary
 

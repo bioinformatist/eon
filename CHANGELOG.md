@@ -10,6 +10,10 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- A client that reconnects in a fast loop without reading can no longer use up a
+  terminal's file descriptors and end it. A terminal that runs out of descriptors
+  for another reason keeps running and accepts connections again once some are
+  free (`eon-nuuv4`).
 - Terminals now survive supervisor connection setup and read failures on Linux
   and macOS, and disconnects during replies on macOS (`eon-kt6zd`).
 - A large paste into a busy program no longer ends the terminal when the program

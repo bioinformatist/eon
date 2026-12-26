@@ -356,9 +356,9 @@ none holds session state that Bend decides from.
 - Resource handles: the worker and its pipes, the listener and the
   management listener, record and connection, the attached client, the
   observer, a negotiating peer, a crowded connection and the last one turned
-  away, refused clients still writing their last output, the PTY master and
-  the direct child, libghostty's terminal, render state and gesture, whether
-  its clipboard writes are captured, which Bend's `Capture` sets, the PTY input queue, each
+  away, at most four refused peers still writing their last output, the PTY
+  master and the direct child, libghostty's terminal, render state and
+  gesture, whether its clipboard writes are captured, which Bend's `Capture` sets, the PTY input queue, each
   peer's socket, partial write and bounded output queue, the interactive
   client's resource queue with the one transfer's pixel copy (ORB-C16), and
   each management connection's buffers.
@@ -366,8 +366,16 @@ none holds session state that Bend decides from.
   probe, the synchronized-output watchdog and whether it is armed, the
   management connection's one-second bound, a text read held
   until no synchronized update is and its connection's output is written, the
-  source the next wait starts from, and each client's output bound. Bend
-  chooses every bound.
+  source the next wait starts from, each client's output bound, and each
+  listener's retry after an accept without a free descriptor or memory. Bend
+  sends five bounds at start: the finish bound, the pending peer's, the
+  synchronized output's, the interactive client's output bound and its resource
+  queue's. Rust fixes the others as mechanism bounds, among them the one second
+  of a management connection, the half-close probe, the four refused peers that
+  may still be closing and the 100 ms before a listener tries again. The last
+  two protect the host's own descriptors, and Bend has nothing to decide in
+  either case, since it has already let those peers go or the connection does
+  not exist yet.
 - Raw observations: whether the PTY is still open, whether the host has reported
   the child's exit, the child's pid and cached exit status, the surface size, a
   terminal reply that overflowed, the turn's clipboard writes and their

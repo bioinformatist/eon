@@ -195,11 +195,8 @@ impl Prepared {
 impl Owner {
     /// Accepts one waiting management connection for Bend to admit.
     pub(crate) fn accept(&mut self) -> io::Result<Option<Event>> {
-        let accepted = self.listener.listener.accept();
-        #[cfg(test)]
-        let accepted = accepted.and_then(|peer| tests::inject("accept").map(|()| peer));
-        match accepted {
-            Ok((stream, _)) => {
+        match self.listener.accept()? {
+            Some(stream) => {
                 // A failed setup must not leave Bend negotiating with a vanished peer.
                 let uid = stream
                     .set_nonblocking(true)
@@ -213,17 +210,7 @@ impl Owner {
                 self.incoming = Some((stream, uid));
                 Ok(Some(Event::Connect))
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::Interrupted
-                        | io::ErrorKind::ConnectionAborted
-                ) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error),
+            None => Ok(None),
         }
     }
 
@@ -959,11 +946,13 @@ fn atomic_replace(path: &Path, bytes: &[u8], replace: bool, hook: impl FnOnce())
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::test_support::{TestDir, code};
 
     thread_local! {
+        /// How often this thread tried to accept on either listener.
+        pub(crate) static ACCEPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
         static FAULT: std::cell::Cell<Option<(&'static str, i32)>> = const { std::cell::Cell::new(None) };
         pub(super) static BEFORE_OPEN: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
         pub(super) static BEFORE_LOCK: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
@@ -981,7 +970,13 @@ mod tests {
         Ok(())
     }
 
-    fn replace_peer(dir: &Path, fatal: bool, contender: bool) -> io::Result<()> {
+    /// Counts an accept, and swaps the connection it took for a planted error.
+    pub(crate) fn accepted<T>(accepted: io::Result<T>) -> io::Result<T> {
+        ACCEPTS.set(ACCEPTS.get() + 1);
+        accepted.and_then(|peer| inject("accept").map(|()| peer))
+    }
+
+    fn replace_peer(dir: &Path, contender: bool) -> io::Result<()> {
         use libc::{ECONNRESET, ENOTCONN, EPIPE, EPROTOTYPE};
         let bound = Duration::from_secs(5);
         let record = dir.join("s.record");
@@ -1030,9 +1025,6 @@ mod tests {
             Err(e) if e.raw_os_error().is_some_and(|n| closed.contains(&n)) => {}
             other => panic!("expected first peer loss, got {other:?}"),
         }
-        if fatal {
-            return Ok(());
-        }
         if let Some(mut holder) = holder {
             holder.write_all(&protocol::encode_client_message(&ClientMessage::Status).unwrap())?;
             expect(&mut holder, ServerMessage::Status(identity.clone()));
@@ -1060,30 +1052,25 @@ mod tests {
         args.extend(["--management-v11", "terminal-2", "run-2", "component-2"].map(OsString::from));
         args.extend(["--", "sh", "-c", child, "sh"].map(OsString::from));
         args.extend(["ready", "release"].map(|name| dir.join(name).into_os_string()));
-        let fatal = error == libc::EMFILE;
         std::thread::scope(|scope| {
-            let client = scope.spawn(|| replace_peer(&dir, fatal, site == "busy"));
+            let client = scope.spawn(|| replace_peer(&dir, site == "busy"));
             FAULT.set(Some((site, error)));
             let result = crate::host::run(Path::new(env!("ORBIT_BUILT_WORKER")), &args);
             assert_eq!(FAULT.take(), None, "{result:?}");
-            assert!(fatal || result.is_ok(), "{result:?}");
+            assert!(result.is_ok(), "{result:?}");
             client.join().unwrap().unwrap();
-            if fatal {
-                assert_eq!(code(result), Some(libc::EMFILE));
-            } else {
-                assert_eq!(result.unwrap(), 37);
-            }
+            assert_eq!(result.unwrap(), 37);
         });
     }
 
     #[test]
-    fn aborted_accept_preserves_terminal() {
-        peer_fault("accept", libc::ECONNABORTED);
-    }
-
-    #[test]
-    fn listener_exhaustion_ends_host() {
-        peer_fault("accept", libc::EMFILE);
+    fn failed_accept_preserves_terminal() {
+        use libc::{ECONNABORTED, EMFILE, ENFILE, ENOBUFS, ENOMEM};
+        // The first management client must lose its connection, which it would
+        // keep if the window listener took the planted error.
+        for error in [ECONNABORTED, EMFILE, ENFILE, ENOBUFS, ENOMEM] {
+            peer_fault("accept", error);
+        }
     }
 
     #[test]

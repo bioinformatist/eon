@@ -68,6 +68,9 @@ const CHILD_POLL: Duration = Duration::from_millis(100);
 const MAX_EXIT_PTY_READS: usize = 4;
 /// How often a half-closed client is checked for a full close.
 const CLIENT_PROBE_MS: u32 = 100;
+/// How many refused peers may still be writing. A mechanism bound for the
+/// host's own descriptors and memory: Bend has already let these peers go.
+const MAX_CLOSING: usize = 4;
 const SLOW_STARTUP_STAGE: Duration = Duration::from_secs(1);
 
 fn protocol() -> io::Error {
@@ -335,12 +338,9 @@ fn poll_fds(
         })
         .map(AsFd::as_fd);
     let timeout = deadline.map_or(-1, |deadline| {
-        i32::try_from(
-            deadline
-                .saturating_duration_since(Instant::now())
-                .as_millis(),
-        )
-        .unwrap_or(i32::MAX)
+        let left = deadline.saturating_duration_since(Instant::now());
+        // The last part of a millisecond still waits instead of spinning.
+        i32::try_from(left.as_nanos().div_ceil(1_000_000)).unwrap_or(i32::MAX)
     });
     let ready = platform::poll(
         fds.iter().copied().chain([
@@ -867,9 +867,11 @@ impl Host {
             if management.incoming.is_none() {
                 sources.push((
                     Source::ManagementListener,
-                    Some(management.listener.listener.as_fd()),
+                    management.listener.waiting(),
                     platform::POLLIN,
                 ));
+                let retry = management.listener.retry.deadline();
+                timers.push((Source::ManagementListener, retry));
             }
         }
         match &self.client {
@@ -927,11 +929,8 @@ impl Host {
         // While a peer negotiates, a later connection is still accepted, for
         // Bend to turn away (ORB-C3).
         if self.crowded.is_none() {
-            sources.push((
-                Source::Listener,
-                Some(self.listener.listener.as_fd()),
-                platform::POLLIN,
-            ));
+            sources.push((Source::Listener, self.listener.waiting(), platform::POLLIN));
+            timers.push((Source::Listener, self.listener.retry.deadline()));
         }
         let fds: Vec<_> = sources
             .iter()
@@ -1056,8 +1055,8 @@ impl Host {
     /// Takes the next connection as the negotiating peer, or, while one
     /// negotiates, reports it for Bend's answer.
     fn accept(&mut self) -> io::Result<Option<Fact>> {
-        match self.listener.listener.accept() {
-            Ok((stream, _)) => {
+        match self.listener.accept()? {
+            Some(stream) => {
                 stream.set_nonblocking(true)?;
                 if self.peer.is_some() {
                     self.crowded = Some(stream);
@@ -1069,15 +1068,7 @@ impl Host {
                 self.peer_deadline = Some(deadline);
                 Ok(None)
             }
-            Err(error)
-                if matches!(
-                    error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-                ) =>
-            {
-                Ok(None)
-            }
-            Err(error) => Err(error),
+            None => Ok(None),
         }
     }
 
@@ -1365,9 +1356,12 @@ impl Host {
     }
 
     /// Keeps writing a refused peer's queued output for at most the finish
-    /// bound before its socket closes.
+    /// bound before its socket closes. With [`MAX_CLOSING`] held, the oldest goes.
     fn close_after_flush(&mut self, mut peer: Peer) {
         if !peer.drain() {
+            if self.closing.len() == MAX_CLOSING {
+                self.closing.remove(0);
+            }
             let mut deadline = Timer::default();
             deadline.set(Some(self.bounds.finish_ms));
             self.closing.push((peer, deadline));
@@ -3190,16 +3184,143 @@ mod tests {
         assert!(std::fs::read(sink).unwrap() == expected);
     }
 
+    /// Gives a host from `open_test_host` an open PTY again; returns the
+    /// child's end.
+    fn reopen_pty(host: &mut Host) -> UnixStream {
+        // The fixture already waited for the child. Keep the PTY source open.
+        host.child_exited = true;
+        let (master, child) = UnixStream::pair().unwrap();
+        master.set_nonblocking(true).unwrap();
+        host.orbit.master = File::from(std::os::fd::OwnedFd::from(master));
+        child
+    }
+
+    #[test]
+    fn refused_peers_share_a_small_closing_limit() {
+        let _guard = FORK_AND_SOCKET_TEST.lock().unwrap();
+        let directory = TestDir::new();
+        let mut host = open_test_host(&directory, 1 << 24);
+        host.bounds.finish_ms = 60_000;
+        let mut child = reopen_pty(&mut host);
+        // Refuses a peer that reads nothing yet, from the interactive slot if
+        // `client`, else as observer. Its socket is already full if `blocked`.
+        let refuse = |host: &mut Host, blocked: bool, client: bool| {
+            let (mut stream, reader) = UnixStream::pair().unwrap();
+            stream.set_nonblocking(true).unwrap();
+            reader.set_nonblocking(true).unwrap();
+            platform::set_send_buffer(&stream, 4096).unwrap();
+            if blocked {
+                // macOS still takes a small write after it refuses a large one.
+                for size in [4096, 1] {
+                    while stream.write(&[0; 4096][..size]).is_ok() {}
+                }
+            }
+            let mut peer = Peer::new(stream);
+            peer.output_bound = 4096;
+            peer.refused = Some(Refusal::Protocol("refused".into()));
+            if client {
+                peer.refuse_observer().unwrap();
+                host.client = Some(peer);
+                host.carry_out(Fact::Crowded, &[Decision::Dismiss]).unwrap();
+            } else {
+                host.observer = Some(peer);
+                host.refuse_observer().unwrap();
+            }
+            reader
+        };
+        // Whether a refused peer's stream has ended, and what it can read now.
+        let read = |mut reader: &UnixStream| {
+            let mut bytes = Vec::new();
+            (reader.read_to_end(&mut bytes).is_ok(), bytes)
+        };
+        let reason = session::encode_server_message(&ServerMessage::Failure(Failure {
+            code: FailureCode::Protocol,
+            detail: "refused".into(),
+        }))
+        .unwrap();
+        let told = (true, reason);
+
+        let mut readers: Vec<_> = (0..4).map(|_| refuse(&mut host, true, false)).collect();
+        // A refusal that is written at once pushes nobody out.
+        assert!(read(&refuse(&mut host, false, false)) == told);
+        assert_eq!(host.closing.len(), 4);
+
+        readers.push(refuse(&mut host, true, true));
+        child.write_all(b"x").unwrap();
+        assert!(matches!(host.wake().unwrap(), Some(Fact::Output { .. })));
+        let ended: Vec<_> = readers.iter().map(|reader| read(reader).0).collect();
+        assert_eq!(ended, [true, false, false, false, false]);
+        // Those that stayed read their reason once they have room.
+        host.wake().unwrap();
+        assert!(readers[1..].iter().all(|reader| read(reader) == told));
+    }
+
+    #[test]
+    fn a_listener_without_descriptors_waits_and_serves_the_terminal() {
+        use crate::management::tests::ACCEPTS;
+        use rustix::process::{Resource, getrlimit, setrlimit};
+        let _guard = FORK_AND_SOCKET_TEST.lock().unwrap();
+        // The descriptor limit needs a process of its own.
+        if std::env::var_os("EON_TEST_DESCRIPTORS").is_none() {
+            let name = "host::tests::a_listener_without_descriptors_waits_and_serves_the_terminal";
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("EON_TEST_DESCRIPTORS", "1")
+                .output()
+                .unwrap();
+            let ran = String::from_utf8_lossy(&out.stdout).contains("1 passed");
+            assert!(ran && out.status.success(), "{out:?}");
+            return;
+        }
+        let directory = TestDir::new();
+        let mut host = open_test_host(&directory, 1 << 24);
+        let mut child = reopen_pty(&mut host);
+        let hello = session::encode_client_message(&ClientMessage::Hello).unwrap();
+        let connect = || {
+            let mut client = UnixStream::connect(directory.0.join("s")).unwrap();
+            client.write_all(&hello).unwrap();
+            client
+        };
+        // macOS drops a waiting client at each EMFILE (rdar 8554930), so
+        // every try below has one of its own.
+        let _waiting = [(); 4].map(|()| connect());
+        let mut limit = getrlimit(Resource::Nofile);
+        limit.current = Some(limit.current.map_or(256, |current| current.min(256)));
+        setrlimit(Resource::Nofile, limit).unwrap();
+        let fillers: Vec<_> = std::iter::from_fn(|| File::open("/dev/null").ok()).collect();
+        let error = File::open("/dev/null").unwrap_err().raw_os_error();
+        assert_eq!(error, Some(libc::EMFILE));
+
+        let start = Instant::now();
+        while ACCEPTS.get() == 0 {
+            assert!(host.wake().unwrap().is_none());
+            assert!(start.elapsed().as_secs() < 10, "the listener was not tried");
+        }
+        assert!(host.listener.waiting().is_none(), "the listener is polled");
+        host.turn = 0; // The PTY goes first, even if the rest is over by now.
+        child.write_all(b"x").unwrap();
+        assert!(matches!(host.wake().unwrap(), Some(Fact::Output { .. })));
+        assert_eq!(ACCEPTS.get(), 1);
+        while ACCEPTS.get() < 4 {
+            assert!(host.wake().unwrap().is_none());
+            assert!(start.elapsed().as_secs() < 10, "the listener stays at rest");
+        }
+        // The three later tries were paced, though a client waited all along.
+        assert!(start.elapsed() >= Duration::from_millis(200));
+
+        drop(fillers);
+        let _fresh = connect();
+        while !matches!(host.wake().unwrap(), Some(Fact::Peer(FirstMessage::Hello))) {
+            assert!(start.elapsed().as_secs() < 10, "no client was accepted");
+        }
+    }
+
     #[test]
     fn a_writable_pty_frees_reply_space_before_reading_the_next_query() {
         let _guard = FORK_AND_SOCKET_TEST.lock().unwrap();
         let directory = TestDir::new();
         let mut host = open_test_host(&directory, 1 << 24);
-        // The fixture already waited for the child. Keep the PTY source open.
-        host.child_exited = true;
-        let (master, mut child) = UnixStream::pair().unwrap();
-        master.set_nonblocking(true).unwrap();
-        host.orbit.master = File::from(std::os::fd::OwnedFd::from(master));
+        let mut child = reopen_pty(&mut host);
         blocked_paste(&host);
         let query = b"\x1b]10;?\x07";
         // Only 12 bytes remain. The next 24-byte reply needs the writable wake.

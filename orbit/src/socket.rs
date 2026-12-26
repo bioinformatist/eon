@@ -24,6 +24,7 @@ use std::{
     ffi::OsStr,
     fs::{self, File},
     io::{self, Read, Write},
+    os::fd::{AsFd, BorrowedFd},
     os::unix::{
         ffi::OsStrExt,
         fs::{FileTypeExt, MetadataExt, PermissionsExt},
@@ -31,6 +32,9 @@ use std::{
     },
     path::{Path, PathBuf},
 };
+
+/// The wait after an accept without a free descriptor, a mechanism bound.
+const ACCEPT_RETRY_MS: u32 = 100;
 
 /// A connection that arrived while another peer negotiates, answered Busy
 /// without waiting and with Orbit's write side shut. Orbit holds it until the
@@ -108,6 +112,7 @@ impl Drop for SocketGuard {
 pub(crate) struct Listener {
     pub(crate) listener: UnixListener,
     guard: SocketGuard,
+    pub(crate) retry: Timer,
 }
 
 fn staging_names() -> impl Iterator<Item = String> {
@@ -123,6 +128,32 @@ fn staging_names() -> impl Iterator<Item = String> {
 impl Listener {
     pub(crate) fn open(path: &Path) -> io::Result<Self> {
         Self::open_with(path, |_| {}, Self::rename)
+    }
+
+    /// Takes the next connection, if any. Without a free descriptor or memory
+    /// `retry` is armed: a connection that stays queued would wake every poll.
+    pub(crate) fn accept(&mut self) -> io::Result<Option<UnixStream>> {
+        self.retry.set(None);
+        let accepted = self.listener.accept();
+        #[cfg(test)]
+        let accepted = crate::management::tests::accepted(accepted);
+        match accepted {
+            Ok((stream, _)) => Ok(Some(stream)),
+            Err(error) => match error.raw_os_error() {
+                Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM) => {
+                    self.retry.set(Some(ACCEPT_RETRY_MS));
+                    Ok(None)
+                }
+                Some(libc::EAGAIN | libc::EINTR | libc::ECONNABORTED) => Ok(None),
+                _ => Err(error),
+            },
+        }
+    }
+
+    /// The descriptor to poll for a connection, or none while the listener rests.
+    pub(crate) fn waiting(&self) -> Option<BorrowedFd<'_>> {
+        let polled = self.retry.deadline().is_none();
+        polled.then(|| self.listener.as_fd())
     }
 
     fn open_with(
@@ -197,7 +228,11 @@ impl Listener {
                 )
             })?;
             guard.path = path.to_owned();
-            return Ok(Self { listener, guard });
+            return Ok(Self {
+                listener,
+                guard,
+                retry: Timer::default(),
+            });
         }
         Err(io::Error::new(
             io::ErrorKind::AddrInUse,
@@ -221,7 +256,11 @@ impl Listener {
         let guard = SocketGuard::capture(path.to_owned())?;
         fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
         listener.set_nonblocking(true)?;
-        Ok(Self { listener, guard })
+        Ok(Self {
+            listener,
+            guard,
+            retry: Timer::default(),
+        })
     }
 
     fn claim(path: &Path) -> io::Result<(File, u32)> {
