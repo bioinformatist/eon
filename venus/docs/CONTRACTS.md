@@ -604,6 +604,8 @@ automated proof. Later proof records retain their own exact scope.
   evidence, and the remaining native Linux pointer observations are pending.
   Apple Silicon drag selection, Command+C copy, and wheel history are
   observed natively under `VEN-C16`.
+  Amended on 2026-12-26 (approved by eon-desk) by `eon-aauwo`: scroll outcomes
+  that match no waiting request.
 - **Consumer:** One presented Venus terminal surface.
 - **Trigger:** Native wheel or touchpad movement, one left-pointer sequence
   including a held drag in or above the top visible row or in or below the
@@ -686,8 +688,14 @@ automated proof. Later proof records retain their own exact scope.
   selection ticks; invalid synthetic ticks keep the native release without a
   routine error notice. Terminal and protocol failures remain visible.
   A change to screen, geometry, default cell colors, or palette retires the
-  bounded preview before presentation. An unsolicited or mismatched scroll
-  outcome is a protocol-order failure.
+  bounded preview before presentation. Venus passes every scroll outcome
+  through the normal attachment, frame and preview checks, also when it matches
+  no waiting request, and ends the attachment if a check fails. An unmatched
+  outcome leaves a waiting request in place and credits no applied rows to
+  local motion, while terminal-owned routing still cancels synthetic scrolling.
+  When a selection release still waits for its completion and no tick waits, an
+  unmatched outcome cannot show that the release ended, so Venus attaches again,
+  which ends the gesture without copying its text.
 - **Owner:** Venus owns native fractional presentation, bounded kinetic state,
   gesture cancellation, and clipboard effects; Orbit alone owns history,
   viewport movement, routing, cells, revisions, selection, and copied text.

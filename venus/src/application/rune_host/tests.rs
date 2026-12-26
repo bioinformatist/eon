@@ -2,7 +2,7 @@ use super::*;
 use crate::application::tests::script;
 use crate::application::tests::{
     OrbitPeer, PEER_TIMEOUT, assert_reattach_hides_scene, busy_window_snapshot, noop_renderer,
-    show_test_popup, text_frame,
+    refusal, show_test_popup, terminal_test_key, text_frame,
 };
 use crate::rune_candidate::fixture_messages;
 use crate::rune_candidate::offscreen_frame;
@@ -3491,8 +3491,8 @@ fn an_undrawn_inbox_captures_pointer_without_activating_a_filter() {
 fn preview_rows(cols: u16, rows: Vec<orbit_protocol::Row>) -> session::PreviewOutcome {
     session::PreviewOutcome::Viewport {
         cols,
+        edge_reached: rows.is_empty(),
         rows,
-        edge_reached: false,
     }
 }
 
@@ -4038,6 +4038,312 @@ fn a_one_pixel_boundary_keeps_orbit_and_selection_on_the_applied_grid() {
             ..
         })]
     ));
+}
+
+/// A frame of the `NATIVE` grid, one row back from live output before it moves by `rows`.
+fn moved_frame(host: &Host, revision: u64, rows: i16) -> Box<orbit_protocol::Frame> {
+    let Some(ServerMessage::Frame(mut frame)) = grid_fixture(0, grid_at(host, NATIVE)).pop() else {
+        unreachable!()
+    };
+    frame.revision = revision;
+    frame.scroll_position.history_rows = 10;
+    frame.scroll_position.rows_from_live = u64::from((1 - rows).unsigned_abs());
+    frame
+}
+
+fn moved(host: &Host, revision: u64, rows: i16) -> ServerMessage {
+    let frame = moved_frame(host, revision, rows);
+    ServerMessage::ScrollOutcome(ScrollOutcome::Viewport {
+        requested_rows: rows,
+        applied_rows: rows,
+        next: preview_rows(frame.dimensions.cols, frame.rows[..1].to_vec()),
+        frame,
+    })
+}
+
+/// `moved` with a preview of another width than its frame.
+fn misfit(host: &Host, revision: u64, rows: i16) -> ServerMessage {
+    let mut outcome = moved(host, revision, rows);
+    if let ServerMessage::ScrollOutcome(ScrollOutcome::Viewport { next, .. }) = &mut outcome {
+        *next = preview_rows(1, Vec::new());
+    }
+    outcome
+}
+
+/// Delivers `messages` in one drain. A dropped connection gets nothing.
+fn deliver(host: &mut Host, messages: impl IntoIterator<Item = ServerMessage>) {
+    if let Some(transport) = &host.app.terminal.transport {
+        for message in messages {
+            transport.receive(TransportEvent::Server(message));
+        }
+        host.user_event(UserEvent::Transport, &mut Tx::default());
+    }
+}
+
+/// Attaches the pane and presents its first frame.
+fn attach(host: &mut Host) {
+    let first = ServerMessage::Frame(moved_frame(host, 1, 0));
+    deliver(host, [ServerMessage::Attached, first]);
+    let shown = prepare(host);
+    present(host, shown);
+}
+
+/// A focused host with the pointer on its presented terminal, and what it sends from there on.
+fn captured_host() -> (Host, mpsc::Receiver<ClientMessage>) {
+    let mut host = host(&["orbit.sock"], "stdin-ready-focus-v2", || {});
+    host.apply_geometry(NATIVE);
+    on_focus(&mut host, true, &mut Tx::default());
+    // A full queue keeps copied text off the desktop clipboard and shows a notice instead.
+    let window = host.rune_window().unwrap();
+    window.clipboard_writes.set(MAX_CLIPBOARD_WRITES);
+    let sent = Transport::capture_next();
+    host.app.start_orbit("unused-orbit.sock".into());
+    attach(&mut host);
+    move_to_terminal(&mut host);
+    sent.try_iter().for_each(drop);
+    (host, sent)
+}
+
+/// A captured host whose scroll by three rows waits for Orbit.
+fn waiting_scroll() -> (Host, mpsc::Receiver<ClientMessage>) {
+    let (mut host, sent) = captured_host();
+    wheel(&mut host);
+    let frame = moved_frame(&host, 1, 0);
+    let rows = preview_rows(frame.dimensions.cols, frame.rows[..3].to_vec());
+    deliver(&mut host, [upward_preview(1, rows)]);
+    let (frame_revision, rows) = (1, -3);
+    let scroll = ClientMessage::ScrollVertical {
+        frame_revision,
+        rows,
+    };
+    assert_eq!(sent.try_iter().last(), Some(scroll));
+    (host, sent)
+}
+
+/// The revision an attached pane shows, or why the pane was lost.
+fn pane(host: &Host) -> String {
+    let model = &host.app.terminal.model;
+    match model.connection() {
+        ConnectionState::Lost { detail } => detail.clone(),
+        state => format!("{state:?} {}", model.scene().unwrap().revision),
+    }
+}
+
+/// VEN-C7: a refusal names no request, so it can end the wait of a scroll Orbit still answers.
+#[test]
+fn an_unmatched_scroll_outcome_is_a_checked_frame() {
+    use FailureCode::{InvalidInput, Terminal};
+    let copy = ClientMessage::Selection(SelectionAction::Copy);
+    let key = terminal_test_key(session::PhysicalKey::A, session::KeyAction::Press, None);
+    let paste = ClientMessage::Paste(b"x".to_vec());
+    let no_copy = refusal(InvalidInput, "no finished selection to copy");
+    let closed = refusal(Terminal, "PTY is closed");
+    let no_room = refusal(Terminal, "client output queue cannot admit scroll outcome");
+    let copied = ServerMessage::CopiedText {
+        location: ClipboardLocation::Standard,
+        text: "old".into(),
+    };
+
+    // A refusal before a loss shows at once and stops the retry.
+    let (mut host, _sent) = waiting_scroll();
+    deliver(&mut host, [refusal(Terminal, "PTY input queue is full")]);
+    let loss = TransportEvent::RetryableLoss("closed".into());
+    let refused = host.app.status();
+    assert_eq!(refused, "Orbit terminal failure: PTY input queue is full");
+    host.app.handle_transport(loss);
+    assert_eq!(host.app.status(), refused);
+    assert_eq!(host.app.terminal.orbit_retry.deadline, None);
+
+    let [late, old] = [2, 1].map(|revision| moved(&host, revision, -3));
+    let [other, own] = [moved(&host, 2, -1), moved(&host, 3, -3)];
+    let (wide, accepted) = (misfit(&host, 2, -3), ServerMessage::Accepted);
+    let old_revision = "Orbit frame rejected: presentation revision 1 is not newer than 1";
+    let wrong_preview = "Orbit sent a local-session message out of order";
+    let next = "Attached 2";
+    let both_answered = vec![&no_room, &copied, &late, &accepted];
+    let (mut seen, mut expected) = (Vec::new(), Vec::new());
+    // What is sent, what Orbit answers, the pane then, and whether the scroll still waits.
+    for (inputs, answers, end, waits) in [
+        (vec![&copy], vec![&no_copy, &late], next, false),
+        (vec![&key], vec![&closed, &late], next, false),
+        (vec![&paste], vec![&closed, &late], next, false),
+        (vec![&copy, &key], both_answered, next, false),
+        (vec![], vec![&other], next, true),
+        (vec![], vec![&other, &own], "Attached 3", false),
+        (vec![&copy], vec![&no_copy, &old], old_revision, false),
+        (vec![&copy], vec![&no_copy, &wide], wrong_preview, false),
+    ] {
+        let (mut host, sent) = waiting_scroll();
+        // A second input goes out after the first answer.
+        let mut unsent = inputs.iter();
+        for answers in [&answers[..1], &answers[1..]] {
+            if let Some(&input) = unsent.next() {
+                assert!(host.app.send(input.clone()));
+            }
+            deliver(&mut host, answers.iter().copied().cloned());
+        }
+        // Rows credited without a request would ask for a preview here.
+        let sent = sent.try_iter().collect::<Vec<_>>();
+        assert_eq!(sent.iter().collect::<Vec<_>>(), inputs);
+        seen.push((pane(&host), host.app.terminal.pending_viewport.is_some()));
+        expected.push((end.to_owned(), waits));
+    }
+    assert_eq!(seen, expected);
+}
+
+#[test]
+fn late_terminal_ownership_hides_the_pill_and_routes_the_wheel() {
+    let (mut host, sent) = waiting_scroll();
+    assert!(host.app.terminal.model.scrollback_label().is_some());
+    let no_copy = refusal(FailureCode::InvalidInput, "no finished selection to copy");
+    let owned = ScrollOutcome::TerminalOwned { requested_rows: -3 };
+    deliver(&mut host, [no_copy, ServerMessage::ScrollOutcome(owned)]);
+    assert_eq!(pane(&host), "Attached 1");
+    assert_eq!(host.app.terminal.model.scrollback_label(), None);
+    wheel(&mut host);
+    let routed = sent.try_iter().next();
+    assert!(matches!(routed, Some(ClientMessage::Mouse(_))));
+}
+
+/// A host whose selection release waits together with a tick at the top edge.
+/// The pointer stays in the first row, not in the padding, so the next press begins a selection.
+fn release_during_tick() -> (Host, mpsc::Receiver<ClientMessage>) {
+    use ClientMessage::Selection;
+    use SelectionAction::{Autoscroll, Begin, Finish, Update};
+    let (mut host, sent) = captured_host();
+    let first_row = f64::from(grid_at(&host, NATIVE).padding_top + 1);
+    left(&mut host, ElementState::Pressed);
+    host.window_event(WindowEvent::CursorMoved {
+        device_id: DeviceId::dummy(),
+        position: PhysicalPosition::new(120.0, first_row),
+    });
+    let due = Instant::now() + Duration::from_secs(1);
+    host.app.advance_deadlines(due);
+    left(&mut host, ElementState::Released);
+    let gesture = sent.try_iter().collect::<Vec<_>>();
+    let [begin, update, tick, finish] = &gesture[..] else {
+        panic!("{gesture:?}")
+    };
+    assert!(matches!(begin, Selection(Begin { .. })));
+    assert!(matches!(update, Selection(Update { .. })));
+    assert!(matches!(tick, Selection(Autoscroll { .. })));
+    assert!(matches!(finish, Selection(Finish { .. })));
+    (host, sent)
+}
+
+/// Orbit's refusal of a selection release.
+fn no_selection_room() -> ServerMessage {
+    let detail = "client output queue cannot admit selection frame";
+    refusal(FailureCode::Terminal, detail)
+}
+
+/// Queues a whole second gesture behind the release, then delivers `answers` in one drain.
+fn answered_release(
+    answers: impl IntoIterator<Item = ServerMessage>,
+) -> (Host, mpsc::Receiver<ClientMessage>) {
+    let (mut host, sent) = release_during_tick();
+    host.app.initial_scale_pending = false;
+    left(&mut host, ElementState::Pressed);
+    move_to_terminal(&mut host);
+    left(&mut host, ElementState::Released);
+    assert_eq!(host.app.terminal.deferred_selection.len(), 3);
+    deliver(&mut host, answers);
+    assert_eq!(sent.try_iter().next(), None);
+    (host, sent)
+}
+
+/// VEN-C7: nothing can show that this release ended, so its phases must not meet a new gesture.
+#[test]
+fn an_unmatched_outcome_during_a_release_attaches_again() {
+    let (host, _sent) = captured_host();
+    let outcome = moved(&host, 2, -1);
+    let finished = ServerMessage::SelectionFinished { frame_revision: 2 };
+    let copied = ServerMessage::CopiedText {
+        location: ClipboardLocation::Selection,
+        text: "new".into(),
+    };
+    let refused = "Orbit terminal failure: client output queue cannot admit selection frame";
+    let unconfirmed = "Orbit connection lost: the selection release was not confirmed \
+                       and its text was not copied";
+    let no_update = "selection update has no active selection";
+    let no_update = refusal(FailureCode::InvalidInput, no_update);
+    for (answers, text) in [
+        (vec![no_selection_room(), outcome.clone()], refused),
+        (vec![no_update, outcome, finished, copied], unconfirmed),
+    ] {
+        let (mut host, old) = answered_release(answers);
+        assert_eq!(host.app.status(), text);
+        let due = host.app.terminal.orbit_retry.deadline.unwrap();
+        host.app.retry_orbit(due - Duration::from_millis(1));
+        assert_eq!(host.app.status(), text, "until the retry starts");
+        let new = Transport::capture_next();
+        host.app.retry_orbit(due);
+        attach(&mut host);
+        assert_eq!(pane(&host), "Attached 1");
+        assert_ne!(host.app.status(), text);
+        assert_eq!(old.try_iter().next(), None);
+        let gesture = |message| matches!(message, ClientMessage::Selection(_));
+        assert!(!new.try_iter().any(gesture));
+    }
+}
+
+/// VEN-C7: a failed check or an exit is shown as itself, and no new attachment hides it.
+#[test]
+fn a_loss_during_a_release_is_shown_and_not_retried() {
+    let (host, _sent) = captured_host();
+    let exited = ServerMessage::Exited { code: 3 };
+    let seen = [
+        vec![moved(&host, 1, -1)],
+        vec![misfit(&host, 2, -1)],
+        vec![moved(&host, 2, -1), exited],
+    ]
+    .map(|answers| {
+        let (host, _old) = answered_release([no_selection_room()].into_iter().chain(answers));
+        let retry = host.app.terminal.orbit_retry.deadline;
+        (host.app.status(), retry.is_some())
+    });
+    let expected = [
+        "Orbit connection lost: Orbit frame rejected: presentation revision 1 is not newer than 1",
+        "Orbit connection lost: Orbit sent a local-session message out of order",
+        "The authoritative Orbit process exited with status 3.",
+    ];
+    assert_eq!(seen, expected.map(|text| (text.to_owned(), false)));
+}
+
+#[test]
+fn a_refused_tick_or_release_keeps_the_attachment() {
+    let no_tick = "selection autoscroll requires an active primary-screen host gesture";
+    let (mut host, sent) = release_during_tick();
+    deliver(&mut host, [refusal(FailureCode::InvalidInput, no_tick)]);
+    left(&mut host, ElementState::Pressed);
+    let frame = ServerMessage::Frame(moved_frame(&host, 2, 0));
+    let finished = ServerMessage::SelectionFinished { frame_revision: 2 };
+    deliver(&mut host, [frame, finished]);
+    assert_eq!(sent.try_iter().next(), None, "before the presentation");
+    assert_eq!(host.app.terminal.model.notice(), None);
+    let shown = prepare(&mut host);
+    present(&mut host, shown);
+    let begun = sent.try_iter().next();
+    let Some(ClientMessage::Selection(SelectionAction::Begin { frame_revision, .. })) = begun
+    else {
+        panic!("{begun:?}")
+    };
+    assert_eq!(frame_revision, 2);
+
+    // While the tick waits, an outcome of another distance is only a frame.
+    let (mut host, _sent) = release_during_tick();
+    let other = moved(&host, 2, -3);
+    deliver(&mut host, [other]);
+    assert_eq!(pane(&host), "Attached 2");
+    assert!(host.app.terminal.pending_viewport.is_some());
+
+    let (mut host, sent) = release_during_tick();
+    deliver(&mut host, [no_selection_room(), no_selection_room()]);
+    let cancel = ClientMessage::Selection(SelectionAction::Cancel);
+    assert_eq!(sent.try_iter().collect::<Vec<_>>(), [cancel]);
+    assert_eq!(pane(&host), "Attached 1");
+    let gate = &host.app.terminal.selection_gate;
+    assert!(matches!(gate, SelectionGate::Ready));
 }
 
 #[test]

@@ -1191,6 +1191,12 @@ impl Transport {
         receiver
     }
 
+    /// Queues `event` for the next drain, as the reader thread does.
+    #[cfg(test)]
+    pub(crate) fn receive(&self, event: TransportEvent) {
+        self.events.push(event);
+    }
+
     /// Connect on a worker thread, queue decoded server messages, and wake the event loop.
     #[cfg(test)]
     #[must_use]

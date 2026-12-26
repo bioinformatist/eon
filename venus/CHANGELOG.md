@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- VEN-C7: a scroll outcome that matches no waiting request no longer ends the
+  attachment. Its frame is applied after the normal checks. A terminal-owned
+  outcome carries no frame and still ends synthetic scrolling. While a selection
+  release still waits for its completion and no selection scroll waits, Venus
+  attaches again after the checks (`eon-aauwo`, approved by eon-desk
+  2026-12-26).
 - VEN-C8: the final-close warning accounts for earlier closes
   before their results appear in the workspace snapshot. A refusal or lost
   answer dismisses the warning if the close is no longer final

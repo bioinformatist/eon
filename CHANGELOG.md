@@ -10,6 +10,11 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- A late answer to a scroll no longer disconnects the pane after a copy, key or
+  selection was refused while a program held its output. In a rare case at the
+  end of a selection the pane reconnects by itself instead. That selection is
+  not copied, and other input on its way, such as a paste or keys typed before
+  the pane is back, can be lost (`eon-aauwo`, VEN-C7).
 - Stop commands in notifications, retry messages and `eon quit` now target
   only the listed lifetime, even when you run them after an update
   (`eon-azsnc`).

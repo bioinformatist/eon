@@ -670,6 +670,29 @@ fn orbit_focus_follows_column_and_popup_switches() {
         std::mem::swap(&mut current, &mut other);
     }
 
+    // A refused scroll with a key still unanswered owes no new attachment, which would end the
+    // finished selection and its frozen copy.
+    let key = super::terminal_test_key(session::PhysicalKey::A, session::KeyAction::Press, None);
+    let copy = ClientMessage::Selection(SelectionAction::Copy);
+    let (rows, cancelled) = (-3, false);
+    app.terminal.pending_viewport = Some(PendingViewportRequest::Scroll { rows, cancelled });
+    let no_room = "client output queue cannot admit scroll outcome";
+    app.handle_transport(TransportEvent::Server(super::refusal(
+        FailureCode::Terminal,
+        no_room,
+    )));
+    assert!(app.send(key.clone()));
+    for pane in ["p2", "p1"] {
+        columns.tabs[0].selected_pane = Some(pane.into());
+        show(&mut app, &columns);
+        app.handle_view_transport(Some(0), TransportEvent::Server(ServerMessage::Accepted));
+    }
+    assert!(app.send(copy.clone()));
+    let mut sent = current.try_iter().collect::<Vec<_>>();
+    sent.retain(|message| !matches!(message, ClientMessage::Resize(_)));
+    let [lost_focus, gained_focus] = [Lost, Gained].map(ClientMessage::Focus);
+    assert_eq!(sent, [key, lost_focus, gained_focus, copy]);
+
     // No column view is kept under a popup, so showing, hiding and reshowing it each attach anew.
     super::show_test_popup(&mut snapshot);
     for popup in [Some("u1"), None, Some("u1")] {

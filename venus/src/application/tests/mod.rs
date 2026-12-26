@@ -390,6 +390,11 @@ pub(super) fn terminal_input_through_marker(
         .collect()
 }
 
+pub(super) fn refusal(code: FailureCode, detail: &str) -> ServerMessage {
+    let detail = detail.into();
+    ServerMessage::Failure(session::Failure { code, detail })
+}
+
 pub(super) fn terminal_test_key(
     key: session::PhysicalKey,
     action: session::KeyAction,

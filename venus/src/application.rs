@@ -5,13 +5,13 @@ use crate::{
     ClipboardEffect, Color, ConnectionState, CpuReadings, CpuTimes, CpuUse, DialogKind,
     DialogScene, DialogText, DiskUse, EonBar, FontSettings, FontSetup, FrameTimings, GpuUse,
     HeaderText, HeadingAction, Hyperlink, ImageKey, ImageResync, InputState, LocalClock,
-    LocalNoticeSource, MAX_LINK_BYTES, ModelEffect, ModelError, Outgoing, PaddingColor,
-    PaneHeaderAction, PresentOutcome, RamUse, ReleaseStage, Renderer, Scene, SceneRect, SendError,
-    SessionModel, ShortcutHintsScene, SidebarView, Transport, TransportEvent, WindowMenuAction,
-    WorkspaceEvent, WorkspaceFocus, WorkspaceHeaderControl, WorkspaceHit, WorkspaceModel,
-    WorkspaceScene, WorkspaceTransport, active_popup, attention_only_change, bench_trace,
-    bench_tracing, focused_terminal, labels_only_change, read_eon_icon, shown_workspace,
-    transport::PeerIdentity, validate_copy_uri, validate_open_uri,
+    LocalNoticeSource, MAX_LINK_BYTES, ModelEffect, Outgoing, PaddingColor, PaneHeaderAction,
+    PresentOutcome, RamUse, ReleaseStage, Renderer, Scene, SceneRect, SendError, SessionModel,
+    ShortcutHintsScene, SidebarView, Transport, TransportEvent, WindowMenuAction, WorkspaceEvent,
+    WorkspaceFocus, WorkspaceHeaderControl, WorkspaceHit, WorkspaceModel, WorkspaceScene,
+    WorkspaceTransport, active_popup, attention_only_change, bench_trace, bench_tracing,
+    focused_terminal, labels_only_change, read_eon_icon, shown_workspace, transport::PeerIdentity,
+    validate_copy_uri, validate_open_uri,
 };
 use crate::{Result, launch::LaunchArguments};
 use crate::{WindowCommand, external_command};
@@ -541,6 +541,8 @@ enum SelectionGate {
     #[default]
     Ready,
     AwaitingFinish,
+    /// Nothing shows whether the release ended, so the drain ends the attachment.
+    Unconfirmed,
     AwaitingPresentation(u64),
 }
 
@@ -4256,8 +4258,31 @@ impl Application {
             self.apply_native_requests(&mut native);
         }
         if self.attachments == attachment {
-            for event in events {
+            let mut events = events.into_iter();
+            while let Some(event) = events.next() {
                 self.handle_transport(event);
+                if matches!(self.terminal.selection_gate, SelectionGate::Unconfirmed) {
+                    // The queue closes after a final event, so only the last one can be final.
+                    let end = events.next_back().filter(|event| {
+                        matches!(
+                            event,
+                            TransportEvent::Server(ServerMessage::Exited { .. })
+                                | TransportEvent::Incompatible { .. }
+                                | TransportEvent::Lost(_)
+                                | TransportEvent::Replaced(_)
+                        )
+                    });
+                    self.terminal.retry_suppressed = false;
+                    self.handle_transport(end.unwrap_or_else(|| {
+                        let detail =
+                            "the selection release was not confirmed and its text was not copied";
+                        TransportEvent::RetryableLoss(detail.into())
+                    }));
+                }
+                // The rest belongs to the attachment that just ended.
+                if self.terminal.transport.is_none() {
+                    break;
+                }
             }
         }
         for index in 0..self.column_views.len() {
@@ -5727,17 +5752,6 @@ impl Application {
                     ServerMessage::VerticalPreview(preview) => Some(preview.direction),
                     _ => None,
                 };
-                let batch_response = match &message {
-                    ServerMessage::ScrollOutcome(ScrollOutcome::Viewport {
-                        requested_rows,
-                        applied_rows,
-                        ..
-                    }) => Some((*requested_rows, *applied_rows)),
-                    ServerMessage::ScrollOutcome(ScrollOutcome::TerminalOwned {
-                        requested_rows,
-                    }) => Some((*requested_rows, 0)),
-                    _ => None,
-                };
                 let terminal_owned_batch = matches!(
                     &message,
                     ServerMessage::ScrollOutcome(ScrollOutcome::TerminalOwned { .. })
@@ -5771,35 +5785,44 @@ impl Application {
                     .window
                     .as_ref()
                     .map_or(0.0, |state| f64::from(state.renderer.metrics().height));
-                let batch_accepted = if selection_tick_pending {
-                    match &message {
-                        ServerMessage::ScrollOutcome(ScrollOutcome::Viewport {
-                            requested_rows,
-                            applied_rows,
-                            frame,
-                            ..
-                        }) => self.terminal.selection_scroll.accept(
-                            &mut self.terminal.pending_viewport,
-                            *requested_rows,
-                            *applied_rows,
-                            frame.revision,
-                        ),
-                        ServerMessage::ScrollOutcome(ScrollOutcome::TerminalOwned { .. }) => false,
-                        _ => true,
-                    }
-                } else {
-                    batch_response.is_none_or(|(requested, applied)| {
-                        self.terminal.terminal_scroll.accept_batch(
-                            &mut self.terminal.pending_viewport,
-                            requested,
-                            applied,
-                            cell_height,
-                        )
-                    })
+                // A match only credits motion: a Failure names no request, so it may have
+                // ended the wait for an outcome that Orbit still sends (VEN-C7).
+                let matched = match &message {
+                    ServerMessage::ScrollOutcome(ScrollOutcome::Viewport {
+                        requested_rows,
+                        applied_rows,
+                        frame,
+                        ..
+                    }) if selection_tick_pending => self.terminal.selection_scroll.accept(
+                        &mut self.terminal.pending_viewport,
+                        *requested_rows,
+                        *applied_rows,
+                        frame.revision,
+                    ),
+                    ServerMessage::ScrollOutcome(ScrollOutcome::Viewport {
+                        requested_rows,
+                        applied_rows,
+                        ..
+                    }) => self.terminal.terminal_scroll.accept_batch(
+                        &mut self.terminal.pending_viewport,
+                        *requested_rows,
+                        *applied_rows,
+                        cell_height,
+                    ),
+                    ServerMessage::ScrollOutcome(ScrollOutcome::TerminalOwned {
+                        requested_rows,
+                    }) => self.terminal.terminal_scroll.accept_batch(
+                        &mut self.terminal.pending_viewport,
+                        *requested_rows,
+                        0,
+                        cell_height,
+                    ),
+                    _ => true,
                 };
-                let result = if !batch_accepted {
-                    Err(ModelError::UnexpectedMessage)
-                } else if expected_selection_rejection {
+                if !matched {
+                    bench_trace("scroll_outcome", "unmatched");
+                }
+                let result = if expected_selection_rejection {
                     // Orbit rejects terminal-routed synthetic ticks as invalid input.
                     self.terminal.model.clear_viewport_preview();
                     Ok(None)
@@ -5839,6 +5862,12 @@ impl Application {
                         self.cancel_terminal_scroll();
                     } else if frame {
                         self.terminal.terminal_scroll.frame_arrived(Instant::now());
+                    }
+                    if !matched
+                        && !selection_tick_pending
+                        && matches!(self.terminal.selection_gate, SelectionGate::AwaitingFinish)
+                    {
+                        self.terminal.selection_gate = SelectionGate::Unconfirmed;
                     }
                 }
                 if server_failure
