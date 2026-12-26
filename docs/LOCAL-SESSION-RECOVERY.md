@@ -54,6 +54,7 @@ persistence. Use the existing secure runtime-directory ownership rules,
 regular no-follow files owned by the user with mode 0600, and bounded reads.
 Unknown versions, duplicate IDs/references, unsafe type/owner/mode, wrong
 namespace/generation or malformed structure never become partial topology.
+The runtime checkpoint covers one window for this boot and login, while a saved session in the state folder uses the same EONR core for one session and requires a separate `saved` section (EON-C45).
 
 Format version 1 uses bounded little-endian binary, matching the existing
 Orbit management records and the approved private `identity` record rather

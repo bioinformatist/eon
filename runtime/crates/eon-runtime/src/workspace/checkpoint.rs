@@ -28,7 +28,97 @@ use std::{
     path::{Path, PathBuf},
 };
 
+fn confirmed(run: &dyn Fn(&str) -> Option<String>) -> impl Fn(&Session) -> Result<Run> {
+    move |terminal| {
+        Ok(Run {
+            kind: RunKind::Confirmed,
+            terminal_id: terminal.id.clone(),
+            run_id: run(&terminal.id).ok_or(Error::Unsettled("a terminal has no live run"))?,
+        })
+    }
+}
+
+fn pane_tab(tab: &Tab, slot: &dyn Fn(&Session) -> Result<Run>) -> Result<checkpoint::Tab> {
+    let columns = tab
+        .columns
+        .iter()
+        .map(|column| {
+            Ok(checkpoint::Column {
+                panes: column
+                    .panes
+                    .iter()
+                    .map(|pane| {
+                        Ok(checkpoint::Pane {
+                            id: pane.id.clone(),
+                            pinned_name: pane.pinned_name.clone(),
+                            tag: pane.tag.clone(),
+                            run: slot(&pane.session)?,
+                        })
+                    })
+                    .collect::<Result<_>>()?,
+                expanded: column.panes[column.expanded].id.clone(),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    Ok(checkpoint::Tab {
+        id: tab.id.clone(),
+        directory: tab.directory.as_os_str().as_bytes().to_vec(),
+        selected_pane: tab.selected_column.map(|index| {
+            let column = &tab.columns[index];
+            column.panes[column.expanded].id.clone()
+        }),
+        columns,
+        popups: Vec::new(),
+        selected_popup: None,
+    })
+}
+
 impl WorkspaceSet {
+    pub(crate) fn saved_core(
+        &self,
+        index: usize,
+        run: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Option<Core>> {
+        let workspace = &self.workspaces[index];
+        if workspace.persistent_id.is_none() {
+            return Ok(None);
+        }
+        let slot = confirmed(run);
+        let tabs = workspace
+            .tabs
+            .iter()
+            .filter(|tab| !tab.pending && !tab.columns.is_empty())
+            .map(|tab| pane_tab(tab, &slot))
+            .collect::<Result<Vec<_>>>()?;
+        let Some(first) = tabs.first() else {
+            return Ok(None);
+        };
+        let active = workspace
+            .tabs
+            .get(workspace.active)
+            .and_then(|tab| tabs.iter().find(|t| t.id == tab.id))
+            .unwrap_or(first);
+        let high_water = tabs
+            .iter()
+            .flat_map(|tab| &tab.columns)
+            .flat_map(|c| &c.panes)
+            .filter_map(|p| session_number(&p.run.terminal_id))
+            .max()
+            .unwrap_or_default();
+        Ok(Some(Core {
+            revision: 0,
+            shown_session: None,
+            terminal_id_high_water: high_water as u64,
+            sessions: vec![checkpoint::Session {
+                id: workspace.id.clone(),
+                persistent_id: workspace.persistent_id.clone(),
+                active_tab: Some(active.id.clone()),
+                tabs,
+            }],
+        }))
+    }
+
     /// The core, stamped `revision`, and the topology's part of the Update
     /// section; `terminal_extras` and `attention` stay empty for
     /// `checkpoint::update::model::capture` to fill, and `supervisor` for the
@@ -42,13 +132,7 @@ impl WorkspaceSet {
         if self.in_flight.is_some() {
             return Err(Error::Unsettled("a session request is in flight"));
         }
-        let slot = |terminal: &Session| -> Result<Run> {
-            Ok(Run {
-                kind: RunKind::Confirmed,
-                terminal_id: terminal.id.clone(),
-                run_id: run(&terminal.id).ok_or(Error::Unsettled("a terminal has no live run"))?,
-            })
-        };
+        let slot = confirmed(run);
         let mut sessions = Vec::with_capacity(self.workspaces.len());
         let mut session_extras = Vec::with_capacity(self.workspaces.len());
         let mut tab_extras = Vec::new();
@@ -70,27 +154,7 @@ impl WorkspaceSet {
                         "the pending tab has no Files pair; choose its directory",
                     ));
                 }
-                let columns = tab
-                    .columns
-                    .iter()
-                    .map(|column| {
-                        Ok(checkpoint::Column {
-                            panes: column
-                                .panes
-                                .iter()
-                                .map(|pane| {
-                                    Ok(checkpoint::Pane {
-                                        id: pane.id.clone(),
-                                        pinned_name: pane.pinned_name.clone(),
-                                        tag: pane.tag.clone(),
-                                        run: slot(&pane.session)?,
-                                    })
-                                })
-                                .collect::<Result<_>>()?,
-                            expanded: column.panes[column.expanded].id.clone(),
-                        })
-                    })
-                    .collect::<Result<Vec<_>>>()?;
+                let mut record = pane_tab(tab, &slot)?;
                 let mut popups = Vec::new();
                 let mut extra_popups = Vec::new();
                 for popup in &tab.popups {
@@ -127,17 +191,9 @@ impl WorkspaceSet {
                         .clone()
                         .filter(|covered| tab.popups.iter().any(|popup| &popup.id == covered)),
                 });
-                tabs.push(checkpoint::Tab {
-                    id: tab.id.clone(),
-                    directory: tab.directory.as_os_str().as_bytes().to_vec(),
-                    selected_pane: tab.selected_column.map(|index| {
-                        let column = &tab.columns[index];
-                        column.panes[column.expanded].id.clone()
-                    }),
-                    columns,
-                    popups,
-                    selected_popup,
-                });
+                record.popups = popups;
+                record.selected_popup = selected_popup;
+                tabs.push(record);
             }
             sessions.push(checkpoint::Session {
                 id: workspace.id.clone(),

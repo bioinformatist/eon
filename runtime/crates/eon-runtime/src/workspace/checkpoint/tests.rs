@@ -96,6 +96,79 @@ impl Source {
 /// export and import them.
 pub(crate) const GENERATION: &str = "g1-00000000000000000000000000000001";
 
+#[test]
+fn saved_projection_skips_pending_and_popup_only_tabs_and_private_terminal_data() {
+    use std::time::Instant;
+
+    let mut source = source_a();
+    assert!(source.set.saved_core(0, &Source::run).unwrap().is_none());
+    assert!(source.set.saved_core(2, &Source::run).unwrap().is_none());
+    source.set.shown = 1;
+    let command = "private-command-token";
+    let caller = source.set.snapshot().tabs[0].columns[0].panes[0]
+        .session
+        .clone();
+    let action = Action::CreatePane {
+        tab: None,
+        argv: vec![command.as_bytes().to_vec()],
+        focus: true,
+    };
+    source
+        .set
+        .dispatch("command", Some(&caller), action, prepared, |_| Ok(()))
+        .unwrap();
+    let mut snapshot = source.set.snapshot();
+    let terminal = snapshot.tabs[0].columns[0].panes[0].session.clone();
+    let now = Instant::now();
+    let run = Source::run(&terminal).unwrap();
+    let mut attention = crate::attention::checkpoint::tests::seeded(now, &[(&terminal, &run)]);
+    attention.present(&mut snapshot, &source.set.snapshots(), false, now);
+    let shown = snapshot.tabs[0].columns[0].panes[0]
+        .attention
+        .as_ref()
+        .unwrap();
+    assert_eq!(shown.record.as_ref().unwrap().name, "title 0");
+
+    let second = source.set.workspaces[0].tabs[0].clone();
+    let active = second.id.clone();
+    let pending = source.set.workspaces[2].tabs[0].clone();
+    let workspace = &mut source.set.workspaces[1];
+    let mut popup = workspace.tabs[0].clone();
+    assert!(!popup.popups.is_empty());
+    popup.id = "t999".into();
+    popup.columns.clear();
+    popup.selected_column = None;
+    workspace.tabs[0].directory = OsString::from_vec(b"/src/\xff".to_vec()).into();
+    workspace.tabs.extend([second, popup, pending]);
+    workspace.active = 3;
+    let core = source.set.saved_core(1, &Source::run).unwrap().unwrap();
+    let session = &core.sessions[0];
+    assert_eq!(session.tabs.len(), 2);
+    let tab = &session.tabs[0];
+    assert_eq!(session.active_tab.as_ref(), Some(&tab.id));
+    assert_eq!(tab.directory, b"/src/\xff");
+    assert!(tab.popups.is_empty() && tab.selected_popup.is_none());
+    assert_eq!(tab.columns.len(), 2);
+    assert!(
+        tab.columns[0]
+            .panes
+            .iter()
+            .any(|p| p.pinned_name.as_deref() == Some("build") && p.tag.as_deref() == Some("ci"))
+    );
+    let id = session.persistent_id.clone().unwrap();
+    source.set.workspaces[1].active = 1;
+    let (mut checkpoint, saved) = crate::layouts::tests::sample();
+    checkpoint.core = source.set.saved_core(1, &Source::run).unwrap().unwrap();
+    assert_eq!(checkpoint.core.sessions[0].active_tab, Some(active));
+    let bytes = checkpoint.encode_saved(&id, &saved).unwrap();
+    for secret in [command, "title 0"] {
+        assert!(!bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
+    }
+    source.set.workspaces[1].tabs.drain(..2);
+    assert!(source.set.saved_core(1, &Source::run).unwrap().is_none());
+    fs::remove_dir_all(source.root).unwrap();
+}
+
 fn empty_root() -> (PathBuf, PathBuf, Registry) {
     let root = temporary_directory();
     let runtime = crate::generation::generation_directory(&root, GENERATION);

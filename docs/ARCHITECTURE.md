@@ -314,7 +314,7 @@ Paths below are relative to the repository root.
   serialization, supervisor composition, presentation policy, and child
   lifecycle coordination
 - **Does not own:** CLI parsing, generation discovery policy, EONW transport, Orbit terminal
-  mechanisms, PTYs, terminal state, native rendering, persistent topology, or managed-tool
+  mechanisms, PTYs, terminal state, native rendering, or managed-tool
   behavior
 
 ### EONW transport

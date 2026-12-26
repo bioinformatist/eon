@@ -161,7 +161,7 @@ pub(super) fn revalidate_directory(
     Ok(())
 }
 
-fn validate(file: &File, path: &Path, uid: u32) -> Result<SocketIdentity, String> {
+pub(super) fn validate(file: &File, path: &Path, uid: u32) -> Result<SocketIdentity, String> {
     let metadata = file
         .metadata()
         .map_err(|error| format!("{}: {error}", path.display()))?;
@@ -243,6 +243,16 @@ pub(super) fn publish_sync(
     unique: bool,
     sync_directory: impl FnOnce(&File) -> std::io::Result<()>,
 ) -> Result<Result<(), String>, String> {
+    publish_checked(path, bytes, unique, None, sync_directory)
+}
+
+pub(super) fn publish_checked(
+    path: &Path,
+    bytes: &[u8],
+    unique: bool,
+    observed: Option<(SocketIdentity, Option<SocketIdentity>)>,
+    sync_directory: impl FnOnce(&File) -> std::io::Result<()>,
+) -> Result<Result<(), String>, String> {
     let directory = path.parent().ok_or("private file has no parent")?;
     validate_private_directory(directory)?;
     let parent = object(directory)?;
@@ -251,7 +261,11 @@ pub(super) fn publish_sync(
         .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(directory)
         .map_err(|error| format!("cannot open {}: {error}", directory.display()))?;
-    let expected = if unique {
+    let expected = if let Some((folder, entry)) = observed {
+        revalidate_directory(directory, Some(folder))?;
+        revalidate(path, entry)?;
+        Some(entry)
+    } else if unique {
         None
     } else {
         Some(open(path)?.map(|(_, identity)| identity))

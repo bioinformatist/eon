@@ -209,9 +209,10 @@ fn wants_json_error(product: &str, arguments: &[OsString]) -> bool {
     if first == Some("--window") && arguments.get(2).is_some_and(|word| word == "events") {
         return wants_json("events", &arguments[3..]);
     }
-    // Control dispatch strips selectors before the command parser, except events and registry.
+    // Host-only session commands see selectors as invalid arguments.
     let control = arguments.first().is_some_and(|word| control_command(word))
-        && !matches!(arguments, [session, registry, ..] if session == "session" && registry == "registry");
+        && !matches!(arguments, [session, op, ..] if session == "session"
+            && matches!(op.to_str(), Some("registry" | "saved" | "discard")));
     let mut words = if control {
         extract_window_selectors(arguments).0
     } else {
@@ -1073,9 +1074,21 @@ fn execute(inputs: &Inputs, arguments: Vec<OsString>) -> Result<i32, Error> {
     }
     if let [command, operation, rest @ ..] = arguments.as_slice()
         && command == "session"
-        && operation == "registry"
     {
-        return registry_command(rest);
+        if operation == "registry" {
+            return registry_command(rest);
+        }
+        if operation == "saved" || operation == "discard" {
+            let (command, json) = layout_arguments(&arguments[1..])?;
+            let result = super::session_registry::Registry::new()
+                .map_err(|e| e.bounded(MAX_DETAIL_BYTES, !json))
+                .and_then(|registry| layout_output(&registry, command, json));
+            match result {
+                Ok(output) => write_stdout(output)?,
+                Err(error) => return Ok(report_failure(&error, json)?),
+            }
+            return Ok(0);
+        }
     }
     if arguments.first().is_some_and(|word| word == "events")
         || (arguments.first().is_some_and(|word| word == "--window")
@@ -1288,6 +1301,143 @@ pub(super) fn versions(inputs: &Inputs) -> Result<String, String> {
             .as_deref()
             .map_err(Clone::clone)?
     ))
+}
+
+#[derive(Debug, PartialEq)]
+enum LayoutCommand<'a> {
+    Saved,
+    Discard(Option<&'a str>),
+}
+
+fn layout_arguments(arguments: &[OsString]) -> Result<(LayoutCommand<'_>, bool), Error> {
+    let words: Vec<_> = arguments
+        .iter()
+        .filter(|w| *w != "--json")
+        .map(|w| w.to_str())
+        .collect();
+    if arguments.iter().any(|w| w == "--window") {
+        return Err(Error::usage("saved and discard do not take --window"));
+    }
+    let json = arguments.len() - words.len();
+    if json > 1 {
+        return Err(Error::usage(EON_USAGE));
+    }
+    let command = match words.as_slice() {
+        [Some("saved")] => LayoutCommand::Saved,
+        [Some("discard"), Some("--all")] => LayoutCommand::Discard(None),
+        [Some("discard"), Some(id)] => {
+            let id = eon_workspace_protocol::ids::persistent_session(id)
+                .ok_or_else(|| Error::usage("session discard expects ps-ID or --all"))?;
+            LayoutCommand::Discard(Some(id))
+        }
+        _ => return Err(Error::usage(EON_USAGE)),
+    };
+    Ok((command, json == 1))
+}
+
+#[derive(Serialize)]
+struct SavedRow {
+    persistent_id: String,
+    name: Option<String>,
+    saved_at: Option<u64>,
+    origin: Option<&'static str>,
+    tabs: Option<usize>,
+    panes: Option<usize>,
+    state: &'static str,
+}
+
+fn layout_output(
+    registry: &super::session_registry::Registry,
+    command: LayoutCommand<'_>,
+    json: bool,
+) -> Result<String, Failure> {
+    use super::layouts::{self, Issue};
+    let path = registry.root().with_file_name("layouts");
+    let failed = |e: std::io::Error| failure("command-failed", format!("saved sessions: {e}"));
+    if let LayoutCommand::Discard(target) = command {
+        let ids = layouts::discard(&path, target, Instant::now() + Duration::from_secs(2))
+            .map_err(failed)?;
+        if let Some(id) = target
+            && ids.is_empty()
+        {
+            return Err(failure(
+                "unknown-session",
+                format!("no saved session ps-{id}"),
+            ));
+        }
+        let discarded: Vec<_> = ids.iter().map(|id| format!("ps-{id}")).collect();
+        return Ok(if json {
+            json_line(&serde_json::json!({"schema_version": 1, "discarded": discarded}))
+        } else {
+            discarded
+                .iter()
+                .map(|id| format!("Discarded {id}\n"))
+                .collect()
+        });
+    }
+    let mut names: std::collections::HashMap<_, _> = registry
+        .list()
+        .map_err(|e| e.bounded(MAX_DETAIL_BYTES, !json))?
+        .into_iter()
+        .map(|r| (r.id, r.name))
+        .collect();
+    let boot = super::platform::boot_id().map_err(failed)?;
+    let mut rows = layouts::list(&path, |id, record| {
+        let registration = names.remove(&id);
+        let state = match &record {
+            Err(Issue::Damaged) => "damaged",
+            Err(Issue::Newer) => "newer",
+            Ok(_) if registration.is_none() => "unregistered",
+            Ok((_, saved)) if saved.boot == boot => "current-boot",
+            Ok(_) => "ready",
+        };
+        let data = record.as_ref().ok();
+        let tabs = data.map(|(c, _)| &c.core.sessions[0].tabs);
+        SavedRow {
+            persistent_id: format!("ps-{id}"),
+            name: registration.flatten(),
+            saved_at: data.map(|(_, s)| s.time),
+            origin: data.map(|(_, s)| {
+                if s.independent {
+                    "independent"
+                } else {
+                    "default"
+                }
+            }),
+            tabs: tabs.map(Vec::len),
+            panes: tabs.map(|tabs| {
+                tabs.iter()
+                    .flat_map(|t| &t.columns)
+                    .map(|c| c.panes.len())
+                    .sum()
+            }),
+            state,
+        }
+    })
+    .map_err(failed)?;
+    rows.sort_by_key(|row| std::cmp::Reverse(row.saved_at));
+    if json {
+        return Ok(json_line(
+            &serde_json::json!({"schema_version": 1, "saved": rows}),
+        ));
+    }
+    let mut output = String::new();
+    for row in rows {
+        let _ = write!(output, "{} {}", row.persistent_id, row.state);
+        if let Some(name) = row.name {
+            let _ = write!(output, " {name:?}");
+        }
+        if let (Some(time), Some(origin), Some(tabs), Some(panes)) =
+            (row.saved_at, row.origin, row.tabs, row.panes)
+        {
+            let _ = write!(
+                output,
+                " saved_at={time} {origin} tabs={tabs} panes={panes}"
+            );
+        }
+        output.push('\n');
+    }
+    Ok(output)
 }
 
 fn registry_command(arguments: &[OsString]) -> Result<i32, Error> {
@@ -1526,6 +1676,8 @@ window stop previous|all [--json]",
     ("Sessions", &[
         ("session", "Inspect the session", "[ps-ID] [--json]"),
         ("session ls", "List this window's sessions", "[--json]"),
+        ("session saved", "List saved sessions", "[--json]"),
+        ("session discard", "Remove saved session files", "(ps-ID | --all) [--json]"),
         ("session registry", "Read this user's registrations", "[ps-ID] [--json]"),
         ("session registry set-aside", "Move an invalid registry aside", "[--json]"),
         ("session new", "Add a session and show it", "[--name NAME] [--no-focus] [--json]"),
@@ -1652,6 +1804,8 @@ full-Eon window and reports refusals for unidentified peers."),
 after STREAM:SEQ or takes a fresh snapshot."),
     (&["session", "session switch", "session rename", "session close"],
         "SESSION accepts sN, a full ps- ID, or name:NAME."),
+    (&["session saved"], "Lists saved files newest first without a window."),
+    (&["session discard"], "Removes saved files without closing terminals or changing registrations."),
     (&["session registry"], "The host registry is readable without a window and says nothing about liveness."),
     (&["session registry set-aside"], "An invalid registry moves aside unchanged. A valid or absent one is left alone."),
     (&["session new"], "--no-focus keeps the shown session. The reply gives the local ID in created
@@ -3830,6 +3984,9 @@ fn parse_workspace_arguments(arguments: &[OsString]) -> Result<Option<(Action, b
             (operation.to_str().unwrap(), rest)
         }
         [operation, ..] if operation == "ls" => return Ok(None),
+        [op, ..] if op == "saved" || op == "discard" => {
+            return Err(Error::usage("saved and discard do not take --window"));
+        }
         _ => ("inspect", arguments),
     };
     let (mut json, mut focus, mut name, mut literal) = (false, true, None, false);
@@ -4489,6 +4646,127 @@ mod parity;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layout_syntax_rejects_windows_and_bad_targets_before_io() {
+        let args = |text: &str| {
+            text.split_whitespace()
+                .map(OsString::from)
+                .collect::<Vec<_>>()
+        };
+        for text in [
+            "saved ps-wrong",
+            "discard",
+            "discard --all --all",
+            "discard --json --all --json",
+            "saved --window w-default",
+            "discard --window w-default --all",
+        ] {
+            assert_eq!(layout_arguments(&args(text)).unwrap_err().status, 2);
+        }
+        for op in ["saved", "discard --all"] {
+            for text in [
+                format!("--window w-default session {op} --json"),
+                format!("session {op} --window w-default --json"),
+                format!("session --window w-default {op} --json"),
+            ] {
+                let words = args(&text);
+                assert!(wants_json_error("eon", &words));
+                let error = execute(&crate::fixtures::inputs(), words).unwrap_err();
+                assert_eq!(error.status, 2);
+                assert!(error.message.contains("--window"));
+            }
+        }
+        let bad = execute(&crate::fixtures::inputs(), args("session discard s1")).unwrap_err();
+        assert_eq!(bad.status, 2);
+        assert!(bad.message.contains("session discard"));
+        assert_eq!(
+            layout_arguments(&args("saved --json")).unwrap(),
+            (LayoutCommand::Saved, true)
+        );
+        assert_eq!(
+            layout_arguments(&args("discard --all")).unwrap(),
+            (LayoutCommand::Discard(None), false)
+        );
+    }
+
+    #[test]
+    fn saved_and_discard_use_only_the_state_folder_and_registry() {
+        use crate::{
+            layouts::{
+                self,
+                tests::{deadline, fixture, sample},
+            },
+            private_file,
+            session_registry::Registry,
+            test_support::TempDir,
+        };
+        use LayoutCommand::{Discard, Saved};
+        let root = TempDir::private();
+        let registry = Registry::in_test_directory(root.join("sessions"));
+        let path = root.join("layouts");
+        let output = |command, json| layout_output(&registry, command, json).unwrap();
+        let parse = |text: String| serde_json::from_str::<serde_json::Value>(&text).unwrap();
+        assert_eq!(
+            parse(output(Saved, true)),
+            serde_json::json!({"schema_version":1,"saved":[]})
+        );
+        assert_eq!(
+            parse(output(Discard(None), true))["discarded"],
+            serde_json::json!([])
+        );
+        assert!(!path.exists());
+        let id = registry.create(Some("work")).unwrap().id;
+        let other = registry.create(None).unwrap().id;
+        let missing = layout_output(&registry, Discard(Some(&id)), true).unwrap_err();
+        assert_eq!(missing.code, "unknown-session");
+        assert_eq!(failure_status(&missing.code), 3);
+        let target = format!("ps-{id}");
+        let args = ["discard", &target, "--json"].map(OsString::from);
+        assert_eq!(layout_arguments(&args).unwrap(), (Discard(Some(&id)), true));
+        let boot = super::super::platform::boot_id().unwrap();
+        for (key, time) in [(&id, 2), (&other, 3), (&"a".repeat(48), 1)] {
+            let (mut checkpoint, mut saved) = sample();
+            checkpoint.core.sessions[0].persistent_id = Some(key.clone());
+            saved.time = time;
+            if time == 3 {
+                saved.boot = boot.clone();
+                saved.independent = true;
+            }
+            layouts::save(&path, key, checkpoint, saved, deadline())
+                .unwrap()
+                .unwrap();
+        }
+        let text = output(Saved, true);
+        let human = output(Saved, false);
+        assert!(!text.contains("/src") && !human.contains("/src"));
+        assert!(human.contains(&target) && human.contains("ready") && human.contains("work"));
+        let json = parse(text);
+        let rows = &json["saved"];
+        assert_eq!(rows[0]["state"], "current-boot");
+        assert_eq!(rows[0]["origin"], "independent");
+        assert_eq!(
+            rows[1],
+            serde_json::json!({"persistent_id":target,"name":"work","saved_at":2,
+            "tabs":1,"panes":1,"origin":"default","state":"ready"})
+        );
+        assert_eq!(rows[2]["state"], "unregistered");
+        for (file, state) in [("newer", "newer"), ("corrupt", "damaged")] {
+            private_file::publish(&path.join(format!("{id}.v1.eonr")), &fixture(file)).unwrap();
+            let last = &parse(output(Saved, true))["saved"][2];
+            assert_eq!(last["name"], "work");
+            assert_eq!(last["state"], state);
+            assert!(last["saved_at"].is_null() && last["panes"].is_null());
+        }
+        std::fs::write(registry.root().join("unexpected"), b"bad").unwrap();
+        assert!(layout_output(&registry, Saved, true).is_err());
+        assert_eq!(
+            parse(output(Discard(Some(&id)), true)),
+            serde_json::json!({"schema_version":1, "discarded":[target]})
+        );
+        assert!(output(Discard(None), false).contains(&other));
+        assert!(registry.root().join("unexpected").exists());
+    }
 
     #[test]
     fn set_aside_json_keeps_cli_path_escaping_beside_serde_detail_escaping() {

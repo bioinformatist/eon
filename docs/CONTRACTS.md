@@ -2126,6 +2126,8 @@ names its socket. CLI JSON names a session `session` and a terminal
   Amended on 2026-12-24 (approved by eon-desk) by `eon-dol0n.2`: Agent popup
   conversation. The built-in Agent popup reopens the tab's own Claude
   conversation.
+  Amended on 2026-12-25 (approved by eon-desk) by `eon-reboot-restore-im8y.2`:
+  Saved and Discard operate on EON-C45 files without a window.
 - **Consumer:** One local CLI or approved composition controlling a live Eon
   supervisor.
 - **Trigger:** The client submits one versioned session or supervisor-lifecycle
@@ -2731,6 +2733,17 @@ names its socket. CLI JSON names a session `session` and a terminal
       window inside Eon, and otherwise the window `eon session` targets
       (`attention` and `recency` since `eon-workspace-switching-shn4.8`, on
       EONW v22).
+    - **Saved.** `eon session saved [--json]` works without a window and changes nothing.
+      JSON is `{"schema_version":1,"saved":[…]}`, newest first. Each entry has
+      `persistent_id`, `name`, `saved_at`, `origin` (`default` or `independent`), `tabs`,
+      `panes` and `state`. `state` is `ready`, `current-boot`, `unregistered`, `newer` or
+      `damaged`. Values that a file cannot supply are null. No entry holds a path.
+    - **Discard.** `eon session discard (ps-ID | --all) [--json]` works without a window.
+      JSON is `{"schema_version":1,"discarded":[…]}` with the persistent IDs. It also
+      removes `newer` and `damaged` files.
+    - **Exits for saved and discard.** 2 for wrong syntax, before anything is read, which
+      includes `--window` with `saved` or `discard`. 3 for an ID without a saved session. 1
+      for any other failure. With `--json` a failure uses the existing failure object.
     - **New.** `eon session new [--name NAME] [--no-focus]` and Commands >
       New session add a session after the shown one. It opens with one
       pending tab and a fresh directory picker, as a new window does (EON-C23),
@@ -3613,6 +3626,7 @@ names its socket. CLI JSON names a session `session` and a terminal
 - **Open proof:** Re-proof of EON-C10 on the beta candidate is pending under
   eon-igae.7.5, after the remote-chain amendments. Installed Scrollback
   re-adoption after a failed Venus spawn remains open.
+  Saved and Discard without a window, including JSON and exit status (EON-C45).
   Typed IDs (`eon-tlam2`): run `session_operands_round_trip_by_kind`,
   `typed_request_targets_reject_wrong_kinds_on_both_sides`, and Runtime's
   `orbit_owned_request_guards_refuse_before_dispatch`.
@@ -4855,6 +4869,8 @@ popup or automatic tutorial launch.
   Amended on 2026-11-09 (approved by Lucca on 2026-11-09, relayed by eon-overseer) by `eon-fv1j0`: a launch's `--dir` is t1's launch directory.
   Amended on 2026-11-10 (approved by eon-overseer under Lucca's standing rule) by `eon-el45.1`: the worktree tab pointer (EON-C42).
   Amended on 2026-12-01 (approved by eon-desk, item 1) by `eon-grp8v`: current EONW for raw directory bytes.
+  Amended on 2026-12-25 (approved by eon-desk) by `eon-reboot-restore-im8y.2`:
+  the launch directory in an EON-C45 saved session.
 - **Consumer:** One local Eon session user creating tabs and panes.
 - **Trigger:** Eon creates or recovers a session, creates a tab or pane, or an
   approved same-user client explicitly retargets one live tab.
@@ -4897,7 +4913,8 @@ popup or automatic tutorial launch.
   and Venus `VEN-C8`.
 - **Boundary:** No manual names, path canonicalization, retained directory
   handles, filesystem watching, shell-`cd` tracking, pane-CWD inference,
-  retargeting of existing processes, persistence, picker UI, or compatibility
+  retargeting of existing processes, persistence other than a tab's launch
+  directory in EON-C45's saved session, picker UI, or compatibility
   service accepting EONW v1 and v2.
 - **Proof:** `795d735a8f61ef439c56d68e1cc4d3929af0dfcf`, `eon-monorepo-2oko.6`.
   - **Qualification:** The evidence at
@@ -4920,6 +4937,7 @@ popup or automatic tutorial launch.
   unproved; prior focused path-context checks are not a screen-reader workflow.
   Re-proof of EON-C17 on the beta candidate is pending under eon-igae.7.1,
   including the amended directory-pair behavior.
+  The tab's exact launch directory bytes in an EON-C45 saved session.
 
 ## EON-C18 — Picker-first tab directories
 
@@ -10708,3 +10726,30 @@ reference to existing pane creation, not by the unapproved targeting beads.
     components/runtime, argument/help handling and stdout failures/closed pipes.
     Defaults/documentation equality and existing resolver/ownership tests remain
     green. No installed-runtime or Darwin proof is claimed.
+
+## EON-C45 — Saved sessions
+
+- **Status:** Planned (`eon-reboot-restore-im8y`).
+- **Consumer:** A person or agent that lists or discards saved sessions.
+- **Trigger:** `eon session saved` and `eon session discard` (EON-C10).
+- **Result:**
+  - **Content.** One file per registered session holds its persistent ID, its tabs that have
+    panes, with their folders, columns, panes, pinned names, tags and selection, its
+    position in the window, whether it was shown, and the boot, time, window group and
+    window kind of the save. It holds no command, environment, terminal text, terminal
+    title, popup, shell working folder, sidebar state or agent data. A session without a tab
+    that has panes has no file.
+  - **File.** Files are private to the user, mode 0600 in a folder of mode 0700 below Eon's
+    state folder. A reader sees the earlier file or the new one, never part of one.
+  - **Versions.** Unknown optional sections are kept. A file with a newer version or an
+    unknown required section, and a file that fails validation, is reported and never
+    overwritten, also not by a save of the same session.
+  - **Removal.** `eon session discard` removes a file at any time.
+- **Important failures:** An unreadable folder names its cause. An unreadable
+  file is listed as newer or damaged. A failed save keeps the earlier file.
+- **Owner:** Eon Runtime.
+- **Boundary:** No automatic saving or restore, command rerun, agent resume, terminal text,
+  popup restore, shell folder tracking or automatic deletion by age.
+- **Proof:** None yet.
+- **Open proof:** File validation, publication, compatibility, listing and
+  removal under `eon-reboot-restore-im8y.2`.

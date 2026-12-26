@@ -11,6 +11,11 @@ mod editor;
 mod events;
 mod generation;
 mod launch_environment;
+#[cfg_attr(
+    not(test),
+    allow(dead_code, reason = "saved state writer precedes automatic capture")
+)]
+mod layouts;
 mod managed_environment;
 mod notification;
 mod pair;

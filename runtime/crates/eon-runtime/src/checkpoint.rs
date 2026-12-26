@@ -45,6 +45,17 @@ pub(super) struct Checkpoint {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Saved {
+    pub group: String,
+    pub independent: bool,
+    pub boot: String,
+    pub time: u64,
+    pub position: u8,
+    pub shown: bool,
+    pub returned: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Section {
     pub name: String,
     pub required: bool,
@@ -208,6 +219,86 @@ impl Checkpoint {
     }
 
     pub(super) fn decode(bytes: &[u8], expected: &Header, understood: &[&str]) -> Result<Self> {
+        Self::decode_inner(bytes, Some(expected), understood)
+    }
+
+    pub(super) fn decode_saved(bytes: &[u8], id: &str) -> Result<(Self, Saved)> {
+        let mut checkpoint = Self::decode_inner(bytes, None, &["saved"])?;
+        let index = checkpoint
+            .sections
+            .iter()
+            .position(|s| s.required && s.name == "saved")
+            .ok_or(Error::Invalid("missing saved section"))?;
+        let section = checkpoint.sections.remove(index);
+        let mut input = Decoder::new(&section.payload);
+        let saved = Saved {
+            group: input.text("group", MAX_ID_BYTES)?,
+            independent: input.boolean()?,
+            boot: input.text("boot", MAX_ID_BYTES)?,
+            time: input.u64()?,
+            position: input.u8()?,
+            shown: input.boolean()?,
+            returned: input.boolean()?,
+        };
+        input.finish()?;
+        checkpoint.validate_saved(id, &saved)?;
+        Ok((checkpoint, saved))
+    }
+
+    pub(super) fn encode_saved(mut self, id: &str, saved: &Saved) -> Result<Vec<u8>> {
+        self.validate_saved(id, saved)?;
+        let mut out = Encoder(Vec::new());
+        out.text(&saved.group)?;
+        out.u8(u8::from(saved.independent))?;
+        out.text(&saved.boot)?;
+        out.u64(saved.time)?;
+        out.u8(saved.position)?;
+        out.u8(u8::from(saved.shown))?;
+        out.u8(u8::from(saved.returned))?;
+        self.sections.push(Section {
+            name: "saved".into(),
+            required: true,
+            payload: out.0,
+        });
+        self.encode()
+    }
+
+    fn validate_saved(&self, id: &str, saved: &Saved) -> Result<()> {
+        let [session] = self.core.sessions.as_slice() else {
+            return Err(Error::Invalid("saved session count"));
+        };
+        if session.persistent_id.as_deref() != Some(id)
+            || usize::from(saved.position) >= MAX_WORKSPACES
+        {
+            return Err(Error::Invalid("saved session identity or position"));
+        }
+        if self.core.shown_session.is_some()
+            || session.active_tab.is_none()
+            || session.tabs.is_empty()
+        {
+            return Err(Error::Invalid("saved session selection"));
+        }
+        for value in [&saved.group, &saved.boot] {
+            text("saved identity", value, MAX_ID_BYTES)?;
+            if value.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(Error::Invalid("saved identity"));
+            }
+        }
+        let mut runs = HashSet::new();
+        for tab in &session.tabs {
+            if tab.columns.is_empty() || tab.selected_pane.is_none() || !tab.popups.is_empty() {
+                return Err(Error::Invalid("saved tab"));
+            }
+            for pane in tab.columns.iter().flat_map(|c| &c.panes) {
+                if pane.run.kind != RunKind::Confirmed || !runs.insert(&pane.run.run_id) {
+                    return Err(Error::Invalid("saved run"));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn decode_inner(bytes: &[u8], expected: Option<&Header>, understood: &[&str]) -> Result<Self> {
         if bytes.len() > MAX_BYTES {
             return Err(Error::Invalid("size"));
         }
@@ -226,7 +317,9 @@ impl Checkpoint {
             active_build: input.fixed_identity()?,
         };
         header.validate()?;
-        header.require_scope(expected)?;
+        if let Some(expected) = expected {
+            header.require_scope(expected)?;
+        }
         let core_bytes = input.blob()?;
         let sections = input.list("sections", MAX_SECTIONS, |input| {
             Ok(Section {

@@ -684,6 +684,25 @@ such as `s2`, a full `ps-` ID, or an exact name such as `'name:ship room'`.
 Use `name:s2` to select a session named `s2`. An ID only matches the
 corresponding kind of ID in the addressed window.
 
+`eon session saved [--json]` lists saved sessions newest first, without a
+window. Eon does not yet save sessions automatically, so the list can be empty.
+Each private file holds a session's tabs and their folders, columns, panes,
+pinned names, tags, selection and save details. It contains no commands,
+terminal titles, screen text or popup contents. The files do not expire and
+your home folder backups can include them.
+
+The list shows the persistent ID and the current registered name when known.
+`ready` means a registered session from a different boot. Other entries can
+belong to this boot (`current-boot`), lack a registration (`unregistered`),
+require a newer reader (`newer`) or be unreadable (`damaged`). JSON includes
+`saved_at` in Unix milliseconds, `origin` (`default` or `independent`), and
+tab and pane counts. Unknown values are null. The list omits folder paths.
+
+Use `eon session discard ps-ID` with the ID from the list to delete one file,
+or `eon session discard --all` to delete all saved files, including damaged
+and newer ones. Add `--json` for the IDs removed. Open sessions, terminals
+and registrations stay as they are. Neither command accepts `--window`.
+
 `eon session registry [ps-ID] [--json]` reads this user's host registrations
 without resolving a caller or window or starting a supervisor. JSON is
 `{"schema_version": 1, "registrations": [...]}` sorted by ID, or one object for
@@ -1497,6 +1516,8 @@ line points agents to `eon --skill`.
 | `eon quit --all [--json]` | Attempt Stop in every identified full-Eon window and report refusals for unidentified peers, as `eon window stop all` does, asking for each eligible window as `eon quit` does |
 | `eon session ls [--json]` | List the window's sessions in order, with each one's local ID, persistent ID (JSON), name, whether it is shown, its tab count, its most urgent agent attention state, and its recency (0 for the shown one, then 1 for the one shown before it, and so on, the Sessions picker's order) |
 | `eon session [--json]` | Inspect the live tab, pane, popup, and terminal mapping, with each terminal's agent attention state, app and name; JSON includes each terminal's full agent attention record and the Codex, Claude and Google quota readings, and the calling terminal in `caller` (null without `EON_TERMINAL`; a `caller` line in human output only when present); JSON `running` holds this window and the other running Eon windows, each with its ID, generation, name, start time, live terminal count and `client` (always `shipping`); JSON `busy` lists the window's busy terminals, each with its session, tab, pane or popup, terminal and name, and `omitted` counts those past 32, with one `busy` line per terminal in human output |
+| `eon session saved [--json]` | List saved sessions newest first without a window |
+| `eon session discard (ps-ID \| --all) [--json]` | Delete one or all saved session files without a window |
 | `eon session registry [ps-ID] [--json]` | Read host registrations without a window; registration alone says nothing about running terminals |
 | `eon session registry set-aside [--json]` | Move an invalid registry aside, unchanged, so the next session starts a fresh one; a valid or absent registry is left alone |
 | `eon session ps-ID [--json]` | Inspect that exact member without changing the shown session |

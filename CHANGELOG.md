@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon session saved` lists saved session files and `eon session discard`
+  removes one or all of them. Both work without a window and accept `--json`
+  (`eon-reboot-restore-im8y.2`, EON-C10, EON-C45).
 - A Boat run no longer hangs, with its VM still up, when a process left behind by
   the local `boat` command keeps the run's output open (`eon-n149m`, EON-C43).
 - An option error after `--json` is printed as JSON again where words in a help
