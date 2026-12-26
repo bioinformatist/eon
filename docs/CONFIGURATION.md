@@ -1711,6 +1711,8 @@ the built-ins. On Linux without a source and on macOS, `auto` runs the first
 command with an executable on the terminal PATH in the order `claude`,
 `codex resume --no-daemon`, `agy --continue`, `opencode --continue`, `grok`,
 `pi`. Each provider handles first-run and resume behavior.
+After 0.2.1, the Agent popup can reopen Claude conversations and accepts
+`conversation = "new"`.
 When this built-in route runs `claude`, the popup reopens the tab's own
 conversation: the one that Claude last reported to Eon from this tab and launch
 directory. A tab without one starts a new conversation, and `/resume` in Claude
@@ -2056,7 +2058,8 @@ and `clp` aliases. User autoload files run afterward and can override them.
 If no desktop clipboard is available, Nushell reports the error.
 
 The profile also exposes `eon-yazi`, `eon-ya`, `eon-lazygit`, and `eon-lg`.
-Inside terminals their unprefixed names resolve to the pinned tools.
+Inside Eon terminals, `yazi`, `ya` and `lazygit` run the pinned tools.
+Use `eon-lg` for the short name.
 Eon does not rewrite the parent PATH, aliases, shell startup files, or native
 tool data paths.
 
@@ -2083,7 +2086,7 @@ Helix config:
 | `editor.cursor-shape.insert` | `"bar"` | `"block"` |
 | `editor.indent-guides.render` | `true` | `false` |
 | `editor.auto-reload.focus-gained` | `true` | `false` |
-| `keys.normal.A-r` | `":reveal-in-files"` | `"no_op"` |
+| `keys.normal.A-r` | `":reveal-in-files"` (after 0.2.1) | `"no_op"` |
 
 For example, `theme = "default"` restores the upstream theme, and
 `editor.soft-wrap.enable = false` turns wrapping off. Omitted settings keep the
@@ -2113,8 +2116,8 @@ directory.
 
 #### Reveal the current file in Files
 
-In Eon's Helix, press Alt+R in normal mode to open Files with the current file
-highlighted. No configuration is needed. Unsaved changes stay in the buffer.
+After 0.2.1, press Alt+R in normal mode in Eon's Helix to show the current
+file in Files. No setup is needed. Unsaved changes stay in the buffer.
 For a buffer without a filename, Helix shows `No file to reveal`. If the file
 does not exist on disk, it shows `No file on disk to reveal`.
 Outside Eon, it shows `Reveal works only inside Eon`. If a filter is active in

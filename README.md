@@ -11,6 +11,8 @@ their status.
 
 [eonterm.com](https://eonterm.com)
 
+The guides on `edge` cover work in progress. Read the [guides for the latest release on `main`](https://github.com/eonterm/eon/blob/main/README.md).
+
 ## Why Eon
 
 - **It's the multiplexer too.** Tabs, stacked panes and up to four columns side
@@ -109,9 +111,10 @@ Eon runs locally without a server, an Eon account or built-in chat.
 
 ### Finding the agent that needs you
 
-The [Agents sidebar](docs/USAGE.md#agent-sidebar) lists every reporting agent in
-tab order with its state (needs input, error, finished, working, waiting on
-background work, or idle) and how long ago it changed. Press `Alt+Q` to open
+The [Agents sidebar](docs/USAGE.md#agent-sidebar) lists each terminal that
+reports on its own row in tab order. For each, it shows the most urgent
+agent's state (needs input, error, finished, working, waiting on background
+work, or idle) and how long ago it changed. Press `Alt+Q` to open
 the [attention inbox](docs/USAGE.md#attention-inbox) and filter by status, or
 press `Alt+G` to jump straight to the next waiting agent across any tab or
 session.
@@ -122,8 +125,9 @@ On Linux, full Eon sends a
 [desktop notification](docs/CONFIGURATION.md#agent-attention-notifications)
 when an agent fails, needs input or finishes outside the pane or popup you are
 viewing. Unseen errors and finishes keep their badge in the sidebar and `Alt+G`
-queue until your window has focus on that terminal, while a `needs input`
-badge stays until answered. Meanwhile, agents inspecting or driving sibling
+queue until you focus that terminal. A finish also clears when work resumes
+in that terminal. A `needs input` badge stays until you answer.
+Meanwhile, agents inspecting or driving sibling
 panes through [`eon pane read`](docs/USAGE.md#reading-a-terminal) and
 [`eon pane send`](docs/USAGE.md#sending-to-a-terminal) leave your active tab
 and keyboard focus alone. By default, Orbit refuses unforced CLI paste or Enter
@@ -153,7 +157,8 @@ without changing your files or sessions. The text also works outside Eon,
 including over SSH. See [Tutor](docs/USAGE.md#tutor).
 
 On macOS, the Nix package also includes `Eon.app`. In Finder, use **Go > Go
-to Folder** and enter `~/.nix-profile/Applications`, then open `Eon.app`.
+to Folder** and enter `~/.nix-profile/Applications` or
+`~/.local/state/nix/profile/Applications`, then open `Eon.app`.
 Drag the app to the Dock to keep it there. A plain `nix profile` install keeps
 the app in your profile. See [distribution](docs/DISTRIBUTION.md#nix-channel)
 for Home Manager and nix-darwin integration. No-terminal LaunchServices launch
@@ -180,17 +185,18 @@ describes the harness.
 | Alt+Shift+M | Commands popup: search and run Eon commands |
 | Alt+Shift+S | Sessions: switch, create or close a session in this window |
 | Alt+Shift+D | Detach: hide the window, keep terminals running |
-| Alt+Shift+Q | Quit this window. Closing it or pressing Command+Q on macOS does the same |
+| Alt+Shift+Q | Quit this window and end its terminals. Closing it or pressing Command+Q on macOS does the same |
 
 Detach whenever you like. To return, use the window ID in the notice.
-If the notice is missing or cut short, find the ID with `eon window ls`.
+If the ID is missing or cut short, find it with `eon window ls`.
 Without an ID, `eon window attach` can open another window.
 
 ```sh
 eon window attach ID     # return to your terminals
 eon window ls            # list running windows
-eon window stop ID       # end one window's terminals
 ```
+
+To end one window's terminals, follow the [steps for one window](docs/USAGE.md#stop-terminals).
 
 `eon --help` lists common commands. Run `eon -h all` for the full index.
 `eon versions` lists the components shipped with this build and their revisions.
@@ -209,7 +215,7 @@ The **Planned** column below records intent only, with no dates or promises.
 
 | Works today | Being wired up | Planned |
 |---|---|---|
-| Native x86_64 Linux Wayland workspace (`wgpu` on Vulkan): multiple sessions per window (`Alt+Shift+S`), project tabs, up to four columns per tab, persistent Orbit terminals, `Alt+Shift+D` detach and `eon window attach`. [Venus](venus/README.md) uses Rune as its sole native host ([Architecture](docs/ARCHITECTURE.md#product-boundary)). | **Apple Silicon macOS 14+ preview (Nix-only):** [EON-C7](docs/CONTRACTS.md#eon-c7--native-linux-wayland-and-apple-silicon-macos) records the native receipts and open proof. Known gaps are listed below. | **SSH remote workspaces:** a local Eon window driving terminals, editor and agents on a headless Linux server. First milestone after beta ([Remote access](docs/ARCHITECTURE.md#remote-access)). |
+| Native x86_64 Linux Wayland workspace (`wgpu` on Vulkan): multiple sessions per window (`Alt+Shift+S`), project tabs, up to four columns per tab, persistent Orbit terminals, `Alt+Shift+D` to detach and `eon window attach ID` to return. [Venus](venus/README.md) uses Rune as its sole native host ([Architecture](docs/ARCHITECTURE.md#product-boundary)). | **Apple Silicon macOS 14+ preview (Nix-only):** [EON-C7](docs/CONTRACTS.md#eon-c7--native-linux-wayland-and-apple-silicon-macos) records the native receipts and open proof. Known gaps are listed below. | **SSH remote workspaces:** a local Eon window driving terminals, editor and agents on a headless Linux server. First milestone after beta ([Remote access](docs/ARCHITECTURE.md#remote-access)). |
 | Agents sidebar, attention inbox (`Alt+Q`), `Alt+G` attention walk across sessions, background-work tracking and Linux desktop attention notices (`[attention] notify`). | **Nix-free Linux installer and signed archive:** published with v0.2.0, Eon's first beta. Earlier development archives were checked on Fedora 44 and Ubuntu 26.04 VMs under Sway. The published v0.2.0 archive passed an install and launch check in a Fedora 44 VM. Full release-asset qualification is pending ([installer limits](docs/INSTALLER.md#limits-of-the-published-install)). | **In-place updates and full proof of the 0.x upgrade guarantee ([EON-C37](docs/CONTRACTS.md#eon-c37--upgrades-within-0x)):** the guarantee applies from v0.2.0. Its migration and rollback proof is open. Existing windows stay on their older build after an update. |
 | Pinned Helix, Yazi, LazyGit, Nushell, Starship, Zoxide and Anima, with per-tab Files, Git, Editor, Agent, Commands and Scrollback popups plus `eon tutor` lessons. | **Managed agent admission (`eon agent`, Linux preview):** Linux-only CLI for admitting interactive and headless agent runs against live quota and project caps ([Agent commands](docs/USAGE.md#agent-commands), [EON-C40](docs/CONTRACTS.md#eon-c40--managed-agent-admission-and-execution)). Preview: commands, flags and `agent.toml` keys may change in any release. | **Worktree tabs ([EON-C42](docs/CONTRACTS.md#eon-c42--worktree-tabs)):** creating, listing and removing Git worktree tabs directly through `eon tab create --worktree` and `eon worktree`. |
 | Eon Bar with Codex and Claude [quota](docs/CONFIGURATION.md#agent-quota) chips (Google opt-in via `agy`), system chips, clock, bottom shortcut hints and `Alt+/` Shortcuts viewer. | **Desk-style agent orchestration workflows (experimental):** multi-agent coordination on top of `eon agent`, slot scheduling and `eon events` for supervising worker fleets from one host. Experimental: workflows and surfaces may change without a deprecation period. CHANGELOG still names each change. | **Full macOS support and notification sounds:** closing Apple Silicon preview gaps (physical Retina, physical Finder and Dock clicks, second display, VoiceOver, macOS notices) and Linux sound playback where compositors mute theme hints. |

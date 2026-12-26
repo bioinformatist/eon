@@ -85,9 +85,6 @@ network access, and the installer does not run it. To inspect before
 installing, read the source in `installer/src/`; run the downloaded
 installer's `--help` only after both checks pass.
 
-The commands later in this guide write `eon-install` for that downloaded
-file.
-
 Dry-run downloads and verifies the signed checksum and archive bytes without
 changing the installation prefix. Actual installation additionally validates
 extraction and runs the packaged `eon versions` before selecting the version.
@@ -268,9 +265,21 @@ Installing another exact archive performs an upgrade. Payloads live under
 default. The install output names the selected digest. Keep an earlier digest
 for rollback; installed version directories also list the retained digests.
 
+In the folder with the verified installer, run the command you need.
+If that folder is gone, [download and check the installer](#install-a-release)
+again in a new, empty folder. Stop after the `chmod` command. Omit its
+final `&&` and both `install` lines. Continue only if every check passes.
+
+To roll back to an installed version, use its digest.
+
 ```sh
-eon-install rollback SHA256
-eon-install remove
+./eon-install-x86_64-linux rollback SHA256
+```
+
+Use this command to remove the links the installer created.
+
+```sh
+./eon-install-x86_64-linux remove
 ```
 
 Supply the same `--prefix` on each command when using a custom prefix. Both

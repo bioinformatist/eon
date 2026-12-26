@@ -102,7 +102,11 @@ that name a replacement apply to keys renamed or removed from v0.2.0 on.
 Starting at v0.2.0 (the beta announcement), every documented interface has one
 tier ([EON-C37](CONTRACTS.md#eon-c37--upgrades-within-0x)). A stable interface
 changes only by addition: optional flags, JSON fields and settings whose
-defaults keep earlier behavior. Removing or changing one takes a `Deprecated:`
+defaults keep earlier behavior, with one exception. After 0.2.1, when the
+Agent popup's built-in `auto` route selects Claude directly, it reopens
+the tab's conversation by default.
+To start a new one each time, set `conversation = "new"` under `[popups.agent]`.
+Removing or changing a stable interface takes a `Deprecated:`
 release, at least 60 days and a later minor release marked `Action needed:`;
 patch releases never break stable interfaces. Reclassifying a stable interface
 to a lower tier keeps its existing guarantees in force until that later
@@ -239,8 +243,9 @@ the Venus presenter in `Contents/MacOS`. The dispatcher starts the
 selected package's `eon` with the original arguments and watches for an
 early exit for up to 250 ms before handing off the running process.
 With a plain Nix profile install, open
-`~/.nix-profile/Applications` through Finder's **Go > Go to Folder**, then
-open `Eon.app` or drag it to the Dock. Keep the Dock target through the
+`~/.nix-profile/Applications` or `~/.local/state/nix/profile/Applications`
+through Finder's **Go > Go to Folder**, then open `Eon.app` or drag it to
+the Dock. Keep the Dock target through the
 profile path so upgrades follow the profile. Nix does not copy profile apps
 into the user's Applications folder automatically.
 

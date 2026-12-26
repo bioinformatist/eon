@@ -308,18 +308,17 @@ running instead, press Alt+Shift+D: it detaches the desktop without asking. Each
 notification naming the window and how many terminals still run, with a Quit
 button where the desktop supports notification actions. Quit asks first and
 then stops them. After a clean detach, the default window's notice says
-“Open Eon to return. After an update, run `eon window attach ID`.”
-Use the short ID after `attach`. Opening Eon after an update can bring up
+“Open Eon to return.” After 0.2.1, it adds “After an update, run
+`eon window attach ID`.” Opening Eon after an update can bring up
 the new build's default window instead. An independent window's notice says
-“Run `eon window attach ID` to return.” Without a Quit button the notice
-ends “Run `COMMAND` to stop it.” For a default window, the command is
-`eon window stop ID` with its full lifetime ID. For an independent window,
-it is `eon window stop ID --generation GEN`. Copy the whole command to
-stop only that lifetime.
+“Run `eon window attach ID` to return.” Without a Quit button, the notice
+gives a stop command. After 0.2.1, it includes `--generation GEN` for
+independent windows. If it is missing, follow the steps to
+[stop just one window](#stop-terminals).
 
-The same notification comes when the window crashed or was
-killed, or when a failed Reload left no window, but not yet for a window
-carried through an in-place update. It then gives the
+After 0.2.1, the same notice appears if the window crashes, is killed
+or fails to reopen after Reload. This does not yet apply to a window
+carried through an in-place update. The notice gives the
 `eon window attach ID` command that brings the window back. Run `eon report`
 in that window to find its log. If the short ID in either notice matches
 several windows, retry with the full `id` from `eon window ls --json`.
@@ -330,8 +329,8 @@ can still end them, depending on your system. Save your work before you log
 out. On KDE Plasma 6, logging out asks Eon to close, so an idle window quits
 and a busy one normally asks first.
 
-To reconnect, use the window ID in the notice. If the notice is missing or
-cut short, find the ID with `eon window ls`. Without an ID, `eon window attach`
+To reconnect, use the window ID in the notice. If the ID is missing or cut
+short, find it with `eon window ls`. Without an ID, `eon window attach`
 can open another window.
 
 ```sh
@@ -610,56 +609,62 @@ and stays reachable while tabs overflow; only a tiny width hides it. Hover the
 session label for the Sessions shortcut. The bottom version label names the
 supervising build.
 
-To inspect or stop work explicitly:
+**Save your work first.** Stop and Quit end every terminal in the window.
+Eon cannot restore them. To keep them running, detach with Alt+Shift+D.
+Quit can act without asking. It cannot see background jobs in an idle
+shell and treats Files, Git and an idle Agent popup as idle.
+With `--json`, `eon window stop` and `eon quit` never ask.
+
+To stop exactly one window, run `eon window ls --json`. Copy `id` and
+`generation` from the same row and use them for `ID` and `GEN` below.
+This works for both default and independent windows. Without
+`--generation GEN`, Stop ends every running window with that independent ID.
 
 ```sh
-eon window ls
-eon window stop ID [--generation GEN]
-eon window stop previous
-eon window stop all
+eon window stop ID --generation GEN
 ```
 
-`eon window stop` shows each window's live terminal identities and asks for
-confirmation, naming the window by the ID `eon window ls` shows. Pass
-`--generation GEN` with a full typed window ID from `eon window ls --json` to
-stop only that exact lifetime without stopping siblings started in the same
-namespace. `previous`
-stops every window that another Eon build started, as after an upgrade, and
-`all` stops every window, the default one included. Detaching a window keeps
-its terminals; stopping it ends them. To end the window you are in, run
+`eon window stop previous` stops windows whose active build differs from
+the `eon` you run. `eon window stop all` stops every window, including
+the default. Without `--json`, Stop asks first and lists live terminal IDs
+when it knows them.
+
+To end the window you are in, run
 `eon quit` in any of its terminals, press Alt+Shift+Q or close the window, or
 open Commands (Alt+Shift+M) and choose Quit this window, which runs it. It
-stops only that window. It asks first only
-while another of its terminals runs something other than its idle shell, and
-names those terminals, as in `Quit this window? It stops 3 terminals; 1 still
-running: p2  cargo build. [y/N]`; while nothing runs it quits without asking.
+stops only that window. Without `--json`, `eon quit` asks if another
+terminal is busy or Eon cannot check. It names busy terminals when known.
 Alt+Shift+Q and closing the window (and, on macOS, Command+Q) follow the
 same rule with a prompt in the window that names the busy terminals: Enter
 quits, Esc cancels, and Alt+Shift+D detaches instead; closing again leaves the prompt open. If a quit
 does not finish, the window says `Quit did not finish; press Alt+Shift+Q to
-retry.` The first failed Stop reports what went wrong. When the window
-refuses a later request because cleanup is incomplete, it gives the same
-retry command as the failure notification. Use `eon window stop ID` with
-the full lifetime ID for a default window or
-`eon window stop ID --generation GEN` for an independent window.
+retry.` The first failed Stop reports what went wrong. If cleanup is
+incomplete, use the [steps for one window](#stop-terminals) to retry.
+After 0.2.1, the retry command includes `--generation GEN` for an
+independent window.
 A terminal started for an explicit command, such as `pane create -- COMMAND`,
 counts as running. Files and Git count as idle. An Agent popup counts as
 idle when a fresh Orbit report says its agent is idle, or when a fresh
 report has no attention record and confirms its default shell is at the
 prompt. A running agent without attention records counts as busy. Eon does
 not see a shell builtin or a background job of an idle shell. Outside Eon,
-`eon quit` quits the only running full-Eon window, asking the same
-way with `Quit window NAME?`; when several run, it lists each by its ID
-and name with the exact Stop command above, or
-`cannot stop: REASON` when this `eon` cannot stop it, and stops nothing. The
-listing includes each window's state and live terminal count; an
-uninspectable count is `unknown`. The label can say `w-default`, but the
-command gives the full ID so it still selects that window after an update.
-If Quit cannot establish a peer's product,
-as for a window of another EONW without its identity record, it refuses and shows the named Stop command or why Stop is unavailable. The
-`w-default` Stop alias also refuses an unidentified target. `eon quit --all`,
-`eon window stop previous` and `eon window stop all` report those refusals and
-continue with identified windows. `eon quit --all` asks for each as `eon quit` does.
+`eon quit` quits the only running full Eon window. Without `--json`, Eon
+asks if a terminal is busy or it cannot check. The prompt uses the window's
+name or ID.
+When several windows run, it stops nothing. It lists each by ID and name
+with a stop command or
+`cannot stop: REASON`. The list shows each window's state and live terminal
+count, or `unknown` if Eon cannot count the terminals.
+After 0.2.1, the command gives the full ID. If Eon cannot tell whether
+a window belongs to Eon or eonbase, Quit refuses and shows a stop command
+or says why it cannot stop the window. If a command gives a short ID,
+uses `w-default` or omits the generation for an independent window,
+follow the [steps for one window](#stop-terminals).
+`eon window stop w-default` also refuses a window Eon cannot identify.
+`eon quit --all`, `eon window stop previous` and `eon window stop all`
+report those refusals and continue with identified windows.
+Without `--json`, `eon quit --all` asks
+about each window as `eon quit` does.
 At a terminal, any answer but `y`, `Y`, `yes` or `YES` cancels
 and exits 0. Without a terminal, a piped yes still confirms; any other answer,
 including end of input, exits 1 with `not-confirmed` and sends no Stop.
@@ -704,8 +709,9 @@ such as `s2`, a full `ps-` ID, or an exact name such as `'name:ship room'`.
 Use `name:s2` to select a session named `s2`. An ID only matches the
 corresponding kind of ID in the addressed window.
 
-`eon session saved [--json]` lists saved sessions newest first, without a
-window. Eon does not yet save sessions automatically, so the list can be empty.
+After 0.2.1, `eon session saved [--json]` lists saved sessions newest first, even
+without a window. `eon session discard ps-ID` deletes one without asking.
+Eon does not yet save sessions automatically, so the list can be empty.
 Each private file holds a session's tabs and their folders, columns, panes,
 pinned names, tags, selection and save details. It contains no commands,
 terminal titles, screen text or popup contents. The files do not expire and
@@ -720,8 +726,9 @@ tab and pane counts. Unknown values are null. The list omits folder paths.
 
 Use `eon session discard ps-ID` with the ID from the list to delete one file,
 or `eon session discard --all` to delete all saved files, including damaged
-and newer ones. Add `--json` for the IDs removed. Open sessions, terminals
-and registrations stay as they are. Neither command accepts `--window`.
+and newer ones. Neither asks first. Add `--json` for the IDs removed.
+Open sessions, terminals and registrations stay as they are. Neither command
+accepts `--window`.
 
 `eon session registry [ps-ID] [--json]` reads this user's host registrations
 without resolving a caller or window or starting a supervisor. JSON is
@@ -1285,6 +1292,8 @@ tab, with its conversation and old directory intact, and the next Alt+Shift+L
 starts an agent in the new directory. Git restarts in the new directory
 the next time you open it.
 
+After 0.2.1, the Agent popup can reopen Claude conversations and accepts
+`conversation = "new"`.
 When the Agent popup starts Claude itself, without an agent configuration, it
 reopens the conversation that this tab last had in its directory. A new tab or
 directory starts a new conversation. If the conversation is still open in
@@ -1343,8 +1352,9 @@ and the pane opt-out open a pane per selected file. Neovim also works in the
 package without Helix. Other files keep Yazi's default openers. A new tab must have its directory first: until then, Enter on
 a text file refuses with `choose-directory-first`.
 
-In Eon's Helix, Alt+R in normal mode
-[shows the current file in Files](CONFIGURATION.md#reveal-the-current-file-in-files) by default.
+After 0.2.1, Alt+R in normal mode
+[shows the current file in Files](CONFIGURATION.md#reveal-the-current-file-in-files)
+by default in Eon's Helix.
 
 A new tab has no terminal until you choose its directory: it starts on quick
 search. Using a folder starts the tab's first terminal there and hides the
@@ -1362,9 +1372,9 @@ closes the popup first, as Alt+M does, and the pane joins the tab's selected
 column. Other actions close the popup when they succeed, except a close from
 the session list, which lists again; listings, stopping old-version windows,
 update results and failures stay until you press Enter. Esc closes it
-without running anything. Stop old-version windows stops every window that
-another build started, so in a window of an older build it also stops the
-windows of newer ones.
+without running anything. Stop old-version windows stops every window
+whose active build differs from this window's `eon`. That includes windows
+running a newer build.
 
 Search `update` for **Check for updates** (`eon update --check`) and
 **Install update** (`eon update --install`). Install displays the target and
@@ -1529,15 +1539,15 @@ line points agents to `eon --skill`.
 | `eon window new [--dir DIR] [--no-anima]` | Open an independent Eon window and print its window ID; `--dir` and `--no-anima` as for `eon` |
 | `eon window ls [--json]` | List every running window, the default window first: its ID (shortest unique prefix in text), name, Eon version, start time, live terminals (`-` when `state` is not `live`) and whether this `eon` controls it directly. Each window this `eon` cannot stop gets a line saying why. JSON adds `id`, `default`, `current`, `generation`, `state`, `busy`, `attach`, `stop` and `executable`, with `terminals` and `terminal_inventory` `null` when `state` is not `live` |
 | `eon window attach [ID]` | Present a window after detach (no ID: `w-default`), through its active controlling Eon build when needed |
-| `eon window stop ID [--generation GEN] [--json]` | Stop only the selected window's terminals, or only lifetime `GEN` when `--generation` is given. `--json` prints `{"schema_version": 1, "windows": [{"window": ID, "results": [...]}]}` |
-| `eon window stop previous [--json]` | Attempt Stop in every running window that another Eon build started, in either namespace, the caller's window last |
-| `eon window stop all [--json]` | Attempt Stop in every running window, the default one included, the caller's window last |
-| `eon quit [--json]` | Quit the window of the calling terminal, stopping its terminals; it asks first only while another terminal of the window runs something other than its idle shell, and names those terminals (Files and Git count as idle; an Agent popup follows the same busy rule as pane close); outside Eon, quit the sole full-Eon window, list multiple windows, or refuse when a peer's product is unknown |
-| `eon quit --all [--json]` | Attempt Stop in every identified full-Eon window and report refusals for unidentified peers, as `eon window stop all` does, asking for each eligible window as `eon quit` does |
+| `eon window stop ID [--generation GEN] [--json]` | [Stop one window](#stop-terminals). Without `--generation GEN`, stop all windows sharing an independent ID. Without `--json`, Stop asks first and lists live terminal IDs when known. `--json` never asks. It prints `{"schema_version": 1, "windows": [{"window": ID, "results": [...]}]}` |
+| `eon window stop previous [--json]` | Stop windows whose active build differs from the `eon` you run, the caller's window last. `--json` never asks. |
+| `eon window stop all [--json]` | Attempt Stop in every running window, the default one included, the caller's window last. `--json` never asks. |
+| `eon quit [--json]` | Quit the calling terminal's window. `--json` never asks. Otherwise Eon asks if another terminal is busy or it cannot check. Files and Git count as idle. An Agent popup follows the same busy rule as pane close. Outside Eon, quit the only full Eon window, list several or refuse if Eon cannot tell which windows belong to it. |
+| `eon quit --all [--json]` | Quit all identified Eon windows and report any refusals. `--json` never asks. Otherwise Eon asks for each window where a terminal other than the caller is busy or Eon cannot check. |
 | `eon session ls [--json]` | List the window's sessions in order, with each one's local ID, persistent ID (JSON), name, whether it is shown, its tab count, its most urgent agent attention state, and its recency (0 for the shown one, then 1 for the one shown before it, and so on, the Sessions picker's order) |
 | `eon session [--json]` | Inspect the live tab, pane, popup, and terminal mapping, with each terminal's agent attention state, app and name; JSON includes each terminal's full agent attention record and the Codex, Claude and Google quota readings, and the calling terminal in `caller` (null without `EON_TERMINAL`; a `caller` line in human output only when present); JSON `running` holds this window and the other running Eon windows, each with its ID, generation, name, start time, live terminal count and `client` (always `shipping`); JSON `busy` lists the window's busy terminals, each with its session, tab, pane or popup, terminal and name, and `omitted` counts those past 32, with one `busy` line per terminal in human output |
-| `eon session saved [--json]` | List saved sessions newest first without a window |
-| `eon session discard (ps-ID \| --all) [--json]` | Delete one or all saved session files without a window |
+| `eon session saved [--json]` | After 0.2.1, this lists saved sessions newest first without a window. |
+| `eon session discard (ps-ID \| --all) [--json]` | After 0.2.1, this deletes one or all saved session files without asking, even without a window. |
 | `eon session registry [ps-ID] [--json]` | Read host registrations without a window; registration alone says nothing about running terminals |
 | `eon session registry set-aside [--json]` | Move an invalid registry aside, unchanged, so the next session starts a fresh one; a valid or absent registry is left alone |
 | `eon session ps-ID [--json]` | Inspect that exact member without changing the shown session |
@@ -1605,9 +1615,10 @@ a `w-` ID followed by eight lowercase hex digits. Compare `(id, generation)`
 with `(window, generation)` in session, keymap, reload and event replies.
 
 A unique abbreviation uses the same kind prefix and at least four hex digits.
-The full spelling `w-default` is required for the default selector. An
-independent ID may cover several lifetimes. Control and attach can refuse
-ambiguity, while Stop covers the namespace. A damaged row can show a
+The full spelling `w-default` is required for the default selector. Several
+windows can share an independent ID. Control and attach can refuse an
+ambiguous ID. To [stop one window](#stop-terminals), include the generation.
+A damaged row can show a
 diagnostic name. The text listing shows the shortest unique typed prefix
 or `w-default`.
 
@@ -1623,9 +1634,17 @@ endpoint checks; a validated active launcher can run through ordinary Routing
 or Delegation. Displayed labels alone try bounded discovery: a familiar default
 or shortest-prefix label on success, otherwise the complete lifetime ID. Discovery
 never gates exact-path selection. Short prefixes, `w-default` and bulk selectors
-still need the bounded inventory. Use `eon window stop FULL_ID --json`, then
-`eon window ls`, to reduce and inspect an overfull inventory. Stop never guesses
-a host or kills a process by PID.
+still need the bounded inventory.
+
+If the error names an independent window's directory under `w/`, this
+recovery method does not work. A `w-g1-` ID always selects a default window.
+
+Continue only if the default `generations` directory is overfull and
+you know the window you want to stop is running. Find its `g1-` folder
+in the directory named by the error. If you cannot identify it, stop here.
+For `FULL_ID`, put `w-` before the complete folder name.
+Run `eon window stop FULL_ID`, then `eon window ls`.
+Stop never guesses a host or kills a process by PID.
 
 A window holds one or more sessions and shows one at a time; hidden
 sessions keep their terminals running. SESSION is a local handle (`s1`, `s2`, ...),
@@ -1774,8 +1793,8 @@ for source support, scheduling, process bounds and retention.
 
 Commands run inside an independent window target that window; commands outside
 one target the default session. `eon window stop previous` covers every
-running window that another Eon build started, including `w-default` when it
-selects an older build's window. `eon window stop all` and `eon quit --all`
+window whose active build differs from the `eon` you run, including the
+default window if its build differs. `eon window stop all` and `eon quit --all`
 stop every running window. Each visits the caller's window last;
 outside Eon, `w-default` is visited last. Inside Eon, when no window can be
 identified as the caller's, they stop nothing and exit 3 (`unknown-caller`). A
@@ -2512,15 +2531,13 @@ arguments. A consumer that closes stdout early leaves the checks' exit status in
 - **A session command reports a missing supervisor:** run `eon`, then retry.
 - <a name="shared-window-id"></a>**The window closed but commands remain:**
   For a full Eon window, run `eon window attach ID` with the ID in the Linux
-  detach notice. On macOS there is no notice. Use `eon window ls` there or
-  if the notice is missing or cut short. When two builds run in one independent
+  detach notice. On macOS there is no notice. If the ID is missing or cut
+  short, find it with `eon window ls`. When two builds run in one independent
   window, two rows of `eon window ls --json` share the same `id`. The `eon`
-  you run determines which lifetime opens. Choose the row you want and attach only if
+  you run determines which window opens. Choose the row you want and attach only if
   `attach.available` is `true`. In `eon window attach ID`, replace `eon`
   with that row's `executable` or, if it is `null`, use that build's own `eon`.
-  To end just that lifetime, get the full `id` and `generation`
-  from `eon window ls --json`. Run `eon window stop ID` for a default window
-  or `eon window stop ID --generation GEN` for an independent window.
+  To stop just that window, use the [steps for one window](#stop-terminals).
   For eonbase, use `eonbase generations`, then `eonbase attach GENERATION`
   or `eonbase stop GENERATION`.
 - **A window closed on its own:** each Eon or eonbase supervisor keeps a log
