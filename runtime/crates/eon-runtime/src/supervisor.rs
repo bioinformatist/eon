@@ -6321,6 +6321,11 @@ mod tests {
         l.current = Some(u64::min(l.current.unwrap_or(c), l.maximum.unwrap_or(c)).min(c));
         setrlimit(Resource::Nofile, l).unwrap();
         let fillers: Vec<_> = std::iter::from_fn(|| fs::File::open("/dev/null").ok()).collect();
+        // A worker can close a socket after the fill. Only allow the child's three stdio
+        // slots, which stay occupied, so accept still fails and poll can watch the listener.
+        let mut exhausted = l;
+        exhausted.current = Some(3);
+        setrlimit(Resource::Nofile, exhausted).unwrap();
         let err = fs::File::open("/dev/null").unwrap_err().raw_os_error();
         assert!(!fillers.is_empty() && matches!(err, Some(EMFILE | ENFILE)));
         let mac = cfg!(target_os = "macos");
@@ -6334,6 +6339,7 @@ mod tests {
         let clients: Vec<_> = raw.into_iter().take_while(|s| send(s)).collect();
         let turns: Vec<_> = (0..3).map_while(|_| rx.recv_timeout(t).ok()).collect();
         drop(fillers);
+        setrlimit(Resource::Nofile, l).unwrap();
         let ended = rx.try_recv() == Err(mpsc::TryRecvError::Disconnected) || sup.is_finished();
         if turns.len() < 3 || clients.len() < 3 || ended {
             panic!("turns={}, {:?}", turns.len(), ended.then(|| sup.join()));
