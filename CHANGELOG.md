@@ -10,6 +10,11 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Commands find your terminal's window sooner when it answers promptly and
+  another window hangs. If a window takes more than one second to answer,
+  `eon window ls` lists it as unreachable. `eon report` shows that state for
+  the selected window. `eon doctor` warns if it cannot verify the calling
+  window's active build (`eon-875se`, `eon-lnk77`).
 - Local and remote jobs respect the later quiet hold in the fleet and legacy
   folders. A local runner must honor any hold that starts after handoff.
   Quiet reports count only time held and status queries write

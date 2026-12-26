@@ -1672,7 +1672,8 @@ names the invoked build, not a lifetime.
 `terminal`, `run`, `origin_build`, `management_version`, `record_generation`,
 `orbs` and `orbf`. When `state` is not `live` (`incompatible`, `unreachable`,
 or `corrupt`), both `terminals` and `terminal_inventory` are `null` (unknown,
-not empty). Launch facts that are unknown after recovery are null; they
+not empty). An `unreachable` window did not answer within one second and may
+just be busy. Launch facts that are unknown after recovery are null; they
 are not replaced with the current assembly's values. Full in-place Update
 remains planned.
 Full-Eon windows keep those build facts and their optional active launcher
@@ -1809,9 +1810,10 @@ with `stop-unavailable` and never stopped. Run these commands outside the
 selected terminals when you need their final status; stopping their own terminal
 can end the CLI.
 
-If a window cannot be inspected, `eon window ls` still shows the healthy rows,
-reports the failed inspection on stderr and exits 1. An unambiguous healthy
-target can still be selected.
+If a window times out, `eon window ls` lists it as `unreachable` and exits 0
+if the rest of the listing succeeds. If Eon cannot inspect a namespace, it
+still lists the healthy windows, reports the error on stderr and exits 1.
+You can still select an unambiguous healthy target.
 
 Every Eon terminal names itself in `EON_TERMINAL`, an opaque value. Run inside
 an Eon terminal, `pane create`, `edit`, `pane move` and `tab move` act on

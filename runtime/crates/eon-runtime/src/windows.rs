@@ -1250,7 +1250,8 @@ pub(super) fn listed_window(
     generation: Option<&str>,
     caller: Option<&str>,
 ) -> Result<Option<super::report::ListedWindow>, String> {
-    let windows = window_listing(inputs, namespace.base, false, Default::default())?
+    let inspection = InventoryInspection::workspace(None);
+    let windows = window_listing(inputs, namespace.base, false, inspection)?
         .into_iter()
         .filter_map(|entry| match entry {
             Ok(window) if window.root == namespace.root => Some(Ok(window)),
@@ -1436,7 +1437,7 @@ pub(super) fn list_windows(inputs: &Inputs, json: bool) -> Result<i32, String> {
     let base = base_runtime_directory("eon");
     let mut windows = Vec::new();
     let mut status = 0;
-    for entry in window_listing(inputs, &base, true, Default::default())? {
+    for entry in window_listing(inputs, &base, true, InventoryInspection::workspace(None))? {
         match entry {
             Ok(window) => windows.push(window),
             Err(window) => {
@@ -1503,6 +1504,13 @@ pub(super) fn list_windows(inputs: &Inputs, json: bool) -> Result<i32, String> {
         .iter()
         .filter(|window| !window.record.stop.available)
     {
+        if window.record.state == "unreachable" {
+            output.push_str(&format!(
+                "{} did not answer within one second. Try again.\n",
+                window.short_id.escape_debug()
+            ));
+            continue;
+        }
         output.push_str(&format!(
             "{} cannot stop: {}\n",
             window.short_id.escape_debug(),
@@ -1517,6 +1525,255 @@ pub(super) fn list_windows(inputs: &Inputs, json: bool) -> Result<i32, String> {
 mod tests {
     use super::{Match, ambiguous_window, match_id, short_ids, window_id_argument};
     use std::ffi::OsStr;
+
+    const OWNER: &str = "g1-22222222222222222222222222222222";
+    const FIRST: &str = "g1-11111111111111111111111111111111";
+    const LAST: &str = "g1-33333333333333333333333333333333";
+
+    fn discovery_peer(root: &super::Path, id: &str, case: &'static str) -> impl FnOnce() + use<> {
+        use crate::generation::tests::{bind_private_socket, fixture_runtime_reply};
+        use eon_workspace_protocol::v52::*;
+        use std::io::{ErrorKind::*, Read, Write};
+        use std::sync::mpsc::RecvTimeoutError::Disconnected;
+        use std::{os::unix::net::UnixStream, sync::mpsc, time::Duration};
+
+        let dir = root.join("generations").join(id);
+        super::prepare_runtime(&dir).unwrap();
+        let socket = dir.join("eon.sock");
+        let listener = bind_private_socket(&socket);
+        let mut runtime = fixture_runtime_reply(id, ((id, id), Some("test"), true, true, false));
+        if case == "legacy" {
+            runtime[4..6].copy_from_slice(&51_u16.to_le_bytes());
+        }
+        let mut snapshot = crate::workspace::tests::one_terminal_set().snapshot();
+        snapshot.generation = id.into();
+        snapshot.created_build = id.into();
+        snapshot.active_build = id.into();
+        let snapshot = encode_response(&Response::Snapshot(snapshot)).unwrap();
+        let (done, finished) = mpsc::channel::<()>();
+        let (ready, started) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        let peer = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            let mut probes = 0;
+            ready.send(()).unwrap();
+            loop {
+                let mut stream = listener.accept().unwrap().0;
+                if finished.try_recv() == Err(mpsc::TryRecvError::Disconnected) {
+                    return;
+                }
+                stream.set_read_timeout(Some(timeout)).unwrap();
+                let mut frame = vec![0; HEADER_BYTES];
+                stream.read_exact(&mut frame).unwrap();
+                frame.resize(declared_message_len(&frame).unwrap(), 0);
+                stream.read_exact(&mut frame[HEADER_BYTES..]).unwrap();
+                let (reply, late) = match decode_request(&frame).unwrap().action {
+                    Action::Workspace(
+                        WorkspaceAction::InspectRuntime | WorkspaceAction::InspectPresentation,
+                    ) => {
+                        if case == "dead" {
+                            std::fs::remove_file(dir.join("eon.sock")).unwrap();
+                            let _ = finished.recv();
+                            return;
+                        }
+                        if matches!(case, "silent" | "stale") {
+                            held.push(stream);
+                            continue;
+                        }
+                        probes += 1;
+                        (
+                            &runtime,
+                            case.starts_with("slow") || (case == "independent" && probes == 2),
+                        )
+                    }
+                    Action::Workspace(WorkspaceAction::Inspect) => (&snapshot, false),
+                    Action::CreateColumn if case == "exact" => (&snapshot, true),
+                    other => panic!("unexpected request {other:?}"),
+                };
+                if late {
+                    let _ = finished.recv_timeout(Duration::from_millis(1300));
+                }
+                if let Err(e) = stream.write_all(reply) {
+                    assert!(matches!(e.kind(), BrokenPipe | ConnectionReset), "{e}");
+                }
+            }
+        });
+        started.recv_timeout(timeout).unwrap();
+        move || {
+            drop(done);
+            if let Err(e) = UnixStream::connect(socket) {
+                assert!(matches!(e.kind(), NotFound | ConnectionRefused), "{e}");
+            }
+            assert_eq!(started.recv_timeout(timeout), Err(Disconnected));
+            peer.join().unwrap();
+        }
+    }
+
+    fn discovery_command(case: &str) {
+        use super::{Namespace, WorkspaceTarget, base_runtime_directory, resolve_workspace};
+        use std::time::{Duration, Instant};
+        let inputs = crate::fixtures::inputs();
+        let base = base_runtime_directory("eon");
+        if matches!(case, "ls" | "human") {
+            assert_eq!(super::list_windows(&inputs, case == "ls").unwrap(), 0);
+            return;
+        }
+        if case == "report" {
+            let ns = Namespace::standalone(&base);
+            let row = super::listed_window(&inputs, ns, Some(OWNER), None)
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.generation, OWNER);
+            assert!(row.json.contains(r#""state":"live""#));
+            return;
+        }
+        let window = match case {
+            "exact" => Some(format!("w-{OWNER}")),
+            "independent" => Some("w-abcd1234".into()),
+            _ => None,
+        };
+        let caller = window.is_none().then_some("terminal-1.fixture-run");
+        let seconds = match case {
+            "legacy" | "stale" => 1,
+            "slow-second" | "slow-first" | "slow-origin" => 8,
+            "slow" => 4,
+            _ => 3,
+        };
+        let target = WorkspaceTarget {
+            window,
+            deadline: Some(Instant::now() + Duration::from_secs(seconds)),
+            ..Default::default()
+        };
+        let result = resolve_workspace(&inputs, target, caller);
+        if matches!(case, "dead" | "stale") {
+            let error = result.err().unwrap();
+            assert_eq!(error.code, "unknown-caller");
+            assert!(error.detail.contains("has ended"), "{error:?}");
+            return;
+        }
+        if matches!(
+            case,
+            "silent" | "legacy" | "conflict-first" | "conflict-last"
+        ) {
+            let error = result.err().unwrap();
+            assert_eq!(error.code, "supervisor-unavailable");
+            assert!(error.detail.contains(&format!("w-{OWNER}")), "{error:?}");
+            let expected = match case {
+                "legacy" => "uses EONW 51; restart that window",
+                "conflict-first" => FIRST,
+                "conflict-last" => LAST,
+                _ => "no action sent",
+            };
+            assert!(error.detail.contains(expected), "{error:?}");
+            return;
+        }
+        let selected = result.unwrap();
+        assert_eq!(selected.generation, OWNER);
+        if case == "exact" {
+            use eon_workspace_protocol::v52::Action;
+            crate::control::send_action(&selected.socket, Action::CreateColumn).unwrap();
+        }
+    }
+
+    #[test]
+    fn discovery_under_load() {
+        use std::{env, process::Command, sync::mpsc, thread, time::Duration};
+        const CASE: &str = "EON_TEST_DISCOVERY";
+        if let Ok(case) = env::var(CASE) {
+            let (done, finished) = mpsc::channel();
+            let guard = if case == "slow-second" { 10 } else { 5 };
+            thread::spawn(move || {
+                discovery_command(&case);
+                done.send(()).unwrap();
+            });
+            finished.recv_timeout(Duration::from_secs(guard)).unwrap();
+            return;
+        }
+        discovery_peer(&crate::test_support::TempDir::private(), OWNER, "dead")();
+        let mut failures = Vec::new();
+        for case in [
+            "before",
+            "after",
+            "report",
+            "ls",
+            "silent",
+            "exact",
+            "slow",
+            "independent",
+            "slow-first",
+            "slow-second",
+            "slow-origin",
+            "conflict-first",
+            "conflict-last",
+            "dead",
+            "stale",
+            "legacy",
+            "human",
+        ] {
+            let base = crate::test_support::TempDir::private();
+            let root = if case == "independent" {
+                base.join("w/abcd1234")
+            } else {
+                base.clone()
+            };
+            let origin = match case {
+                "conflict-first" | "stale" => Some(FIRST),
+                "conflict-last" => Some(LAST),
+                "slow-origin" | "dead" | "legacy" => Some(OWNER),
+                _ => None,
+            };
+            if let Some(id) = origin {
+                let logs = base.join("eon/logs/orbit");
+                std::fs::create_dir_all(&logs).unwrap();
+                std::fs::write(logs.join(format!("{id}-terminal-1-fixture-run.log")), []).unwrap();
+            }
+            let owner = discovery_peer(&root, OWNER, case);
+            let listing = matches!(case, "ls" | "report");
+            let first = (listing
+                || matches!(
+                    case,
+                    "before" | "conflict-first" | "slow-second" | "slow-origin"
+                ))
+            .then(|| discovery_peer(&base, FIRST, "silent"));
+            let last = (listing
+                || matches!(
+                    case,
+                    "after" | "conflict-last" | "slow-first" | "legacy" | "human"
+                ))
+            .then(|| discovery_peer(&base, LAST, "silent"));
+            let output = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "windows::tests::discovery_under_load",
+                    "--nocapture",
+                ])
+                .env("EON_RUNTIME_DIR", &base)
+                .env("XDG_STATE_HOME", &base)
+                .env_remove(super::WINDOW_RUNTIME)
+                .env_remove(super::ROUTE_MARKER)
+                .env(CASE, case)
+                .output()
+                .unwrap();
+            owner();
+            for stop in first.into_iter().chain(last) {
+                stop();
+            }
+            let out = String::from_utf8_lossy(&output.stdout);
+            if !output.status.success()
+                || (case == "human"
+                    && (!out.contains("did not answer within one second")
+                        || out.contains("cannot stop")))
+                || (case == "ls"
+                    && (!out.contains(FIRST)
+                        || !out.contains(LAST)
+                        || !out.contains(OWNER)
+                        || out.matches(r#""state":"unreachable""#).count() != 2))
+            {
+                failures.push(format!("{case}: {output:?}"));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
 
     #[test]
     fn default_independent_socket_budgets_cover_large_uids() {

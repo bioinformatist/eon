@@ -45,6 +45,7 @@ struct CallerScan {
     owners: Vec<String>,
     live: Vec<String>,
     failures: Vec<(String, EndpointFailure)>,
+    origin: Option<String>,
 }
 
 enum CallerOutcome {
@@ -59,26 +60,22 @@ enum CallerOutcome {
 }
 
 impl CallerScan {
-    fn classify_caller(&mut self, caller: &str) -> CallerOutcome {
-        let o = self
-            .owners
-            .is_empty()
-            .then(|| diagnostics::orbit_run_generation(caller));
-        self.classify(o.flatten())
+    fn set_origin(&mut self, origin: Option<String>) {
+        if let Some(id) = &origin {
+            self.failures.retain(|(failed, _)| failed == id);
+        }
+        self.origin = origin;
     }
 
-    fn classify(&mut self, origin: Option<String>) -> CallerOutcome {
-        // A validated complete identity is authoritative; another generation's failure is not its owner.
+    fn classify(&mut self) -> CallerOutcome {
         if self.owners.len() == 1 {
             return CallerOutcome::Owner(self.owners.swap_remove(0));
         }
         if self.owners.len() > 1 {
             return CallerOutcome::Ambiguous(std::mem::take(&mut self.owners));
         }
-        // The caller's Orbit log, when it remains, names the one generation that can own it.
-        self.failures
-            .retain(|(id, _)| origin.as_ref().is_none_or(|o| o == id));
         if self.failures.is_empty() {
+            let origin = self.origin.take();
             let live = origin.as_ref().is_some_and(|id| self.live.contains(id));
             return CallerOutcome::Stale(origin.map(|id| (id, live)));
         }
@@ -156,7 +153,27 @@ fn scan_namespace(
 ) -> Result<CallerScan, String> {
     use ResolutionPolicy::*;
     let mut scan = CallerScan::default();
-    for (id, path) in generation_inventory_until(namespace, deadline)?.bounded()? {
+    let inventory = generation_inventory_until(namespace, deadline)?;
+    let parent = inventory.parent.clone();
+    let inspection = InventoryInspection::workspace(deadline);
+    let inspect = |scan: &mut CallerScan, path: &Path, id: &str, limit| {
+        let result = match probe_verified_generation(path, id, limit) {
+            Err(e) if e.kind == Dead => return false,
+            Err(e) => Err(e),
+            Ok(_) => match caller {
+                Some(caller) => validates_caller(&path.join("eon.sock"), caller, limit.unwrap()),
+                None => Ok(false),
+            },
+        };
+        match result {
+            Ok(true) => scan.owners.push(id.to_owned()),
+            Ok(false) => {}
+            Err(e) if policy.is_none() && e.kind == Dead => return false,
+            Err(e) => scan.failures.push((id.to_owned(), e)),
+        }
+        true
+    };
+    for (id, path) in inventory.bounded()? {
         let Some(id) = id.to_str().filter(|id| valid_generation(id)) else {
             let detail = format!("invalid generation directory {}", path.display());
             match policy {
@@ -170,34 +187,62 @@ fn scan_namespace(
             }
             continue;
         };
-        let limit = if policy == Some(Reload) {
-            InventoryInspection::workspace(deadline).probe_deadline()
-        } else {
-            deadline
-        };
-        let verified = match probe_verified_generation(&path, id, limit) {
-            Ok(_) => true,
-            Err(e) if e.kind == Dead => continue,
-            Err(e) => {
-                scan.failures.push((id.to_owned(), e));
-                false
-            }
-        };
-        if verified && let Some(caller) = caller {
-            match validates_caller(&path.join("eon.sock"), caller, limit.unwrap()) {
-                Ok(true) => {
-                    scan.owners.push(id.to_owned());
-                    if matches!(policy, Some(Workspace | Subscription(_))) && scan.owners.len() > 1
-                    {
-                        break;
-                    }
-                }
-                Ok(false) => {}
-                Err(e) if policy.is_none() && e.kind == Dead => continue,
-                Err(e) => scan.failures.push((id.to_owned(), e)),
+        if inspect(&mut scan, &path, id, inspection.probe_deadline()) {
+            scan.live.push(id.to_owned());
+            if matches!(policy, Some(Workspace | Subscription(_))) && scan.owners.len() > 1 {
+                break;
             }
         }
-        scan.live.push(id.to_owned());
+    }
+    // A missed peer matters to a validated owner only if the run log places the caller there.
+    if let Some(caller) = caller
+        && (scan.owners.is_empty() || !scan.failures.is_empty())
+    {
+        scan.set_origin(diagnostics::orbit_run_generation(caller));
+        if let [owner] = scan.owners.as_slice()
+            && let Some(origin) = &scan.origin
+            && origin != owner
+            && scan.failures.iter().any(|(_, e)| e.kind == Unreachable)
+        {
+            let label = |id: &str| {
+                namespace.window_id().map_or_else(
+                    || format!("w-{id}"),
+                    |window| format!("{window} (generation {id})"),
+                )
+            };
+            return Err(format!(
+                "Eon window {} validates the caller, but its Orbit log names Eon window {}, which did not answer; no action sent",
+                label(owner),
+                label(origin)
+            ));
+        }
+    }
+    if caller.is_some()
+        && scan.owners.is_empty()
+        && let Some(end) = deadline
+    {
+        let failures = std::mem::take(&mut scan.failures);
+        let mut remaining = failures
+            .iter()
+            .filter(|(_, e)| e.kind == Unreachable)
+            .count() as u32;
+        for (id, error) in failures {
+            if !scan.owners.is_empty() {
+                break;
+            }
+            if error.kind == Unreachable {
+                let now = Instant::now();
+                let share = end.saturating_duration_since(now) / remaining;
+                remaining -= 1;
+                if !share.is_zero() {
+                    if !inspect(&mut scan, &parent.join(&id), &id, Some(now + share)) {
+                        scan.live.retain(|live| live != &id);
+                    }
+                    continue;
+                }
+            }
+            scan.failures.push((id, error));
+        }
     }
     Ok(scan)
 }
@@ -429,16 +474,19 @@ pub(crate) fn resolve_or_route_window_generation(
         if window_only {
             match preferred_window_generation(namespace, &current, &scan.live).map_err(unavail)? {
                 Some(id) => {
-                    if (!reload || !valid_generation(id))
-                        && let Some(i) = scan.failures.iter().position(|(f, _)| f == id)
-                    {
-                        let (id, error) = scan.failures.swap_remove(i);
-                        return Err(refused(&id, error));
-                    }
-                    if reload {
-                        let limit = Some(Instant::now() + CONTROL_TIMEOUT);
+                    let retry = match scan.failures.into_iter().find(|(f, _)| f == id) {
+                        Some((_, e))
+                            if !valid_generation(id) || (!reload && e.kind != Unreachable) =>
+                        {
+                            return Err(refused(id, e));
+                        }
+                        _ if reload => Some(Instant::now() + CONTROL_TIMEOUT),
+                        Some(_) => Some(deadline),
+                        None => None,
+                    };
+                    if let Some(limit) = retry {
                         let runtime = namespace.lifetime(id).map_err(|d| unavailable(id, d))?;
-                        probe_verified_generation(&runtime, id, limit)
+                        probe_verified_generation(&runtime, id, Some(limit))
                             .map_err(|e| refused(id, e))?;
                     }
                     id.to_owned()
@@ -461,7 +509,11 @@ pub(crate) fn resolve_or_route_window_generation(
                 }
             }
         } else {
-            if scan.owners.len() <= 1 && Instant::now() >= deadline {
+            if scan.owners.is_empty()
+                && scan.failures.is_empty()
+                && scan.origin.is_none()
+                && Instant::now() >= deadline
+            {
                 classify(Unreachable, false);
                 return Err(unavail(
                     "caller discovery exceeded the supervisor inspection deadline; no action sent"
@@ -469,7 +521,7 @@ pub(crate) fn resolve_or_route_window_generation(
                 ));
             }
             let caller = caller.unwrap_or_default();
-            return match scan.classify_caller(caller) {
+            return match scan.classify() {
                 Ambiguous(owners) => Err(unavailable(
                     &owners[1],
                     "more than one supervisor validates the caller".into(),
@@ -482,8 +534,17 @@ pub(crate) fn resolve_or_route_window_generation(
                     }
                     Ok(resolved)
                 }
-                Failed { id, error, sole } if sole => Err(refused(&id, error)),
-                Failed { id, error, .. } => Err(failed(&id, error)),
+                Failed { id, error, sole }
+                    if sole
+                        && (Instant::now() < deadline
+                            || live_legacy_protocol(error.protocol).is_some()) =>
+                {
+                    Err(refused(&id, error))
+                }
+                Failed { id, mut error, .. } => {
+                    error.detail.push_str("; no action sent");
+                    Err(failed(&id, error))
+                }
                 Stale(origin) => Err(failure(
                     "unknown-caller",
                     stale_caller(caller, origin.map(|(id, live)| (label(&id), live))),
@@ -522,7 +583,7 @@ pub(crate) fn caller_generation(
             .as_deref()
             .map_or_else(|| default_namespace_id(id, &preferred), str::to_owned)
     };
-    match scan.classify_caller(caller) {
+    match scan.classify() {
         Owner(owner) => Ok(owner),
         Failed { id, error, .. } => Err(format!("Eon window {}: {}", label(&id), error.detail)),
         Stale(origin) => Err(stale_caller(caller, origin.map(|(id, l)| (label(&id), l)))),
@@ -582,7 +643,8 @@ fn identity_and_caller_scan_rules() {
         let mut c = CallerScan::default();
         (c.owners, c.live) = (s(o), s(l));
         c.failures = f.iter().map(|x| ((*x).into(), corrupt("e"))).collect();
-        c.classify(orig.map(str::to_owned))
+        c.set_origin(orig.map(str::to_owned));
+        c.classify()
     };
     let id = Identity::initial("g1", "b1", None);
     let err = |r| verify_runtime_identity("g1", r, Some(&id)).unwrap_err();

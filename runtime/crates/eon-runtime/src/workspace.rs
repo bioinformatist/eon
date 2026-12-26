@@ -4975,7 +4975,7 @@ pub(crate) mod tests {
         json_line(&super::json(snapshot))
     }
 
-    fn one_terminal_set() -> WorkspaceSet {
+    pub(crate) fn one_terminal_set() -> WorkspaceSet {
         let session = Session {
             id: "terminal-1".into(),
             endpoint: "/runtime/orbit.sock".into(),
