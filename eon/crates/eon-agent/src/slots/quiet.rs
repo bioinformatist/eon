@@ -12,7 +12,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::time::Duration;
 
 const OPEN_GAP_S: u64 = 1_800;
@@ -389,6 +389,13 @@ fn read_json<T: DeserializeOwned>(p: &Path) -> Result<Option<T>, String> {
 }
 
 fn save_json<T: Serialize>(p: &Path, val: &T) -> Result<(), String> {
+    #[cfg(test)]
+    if p.ends_with("active.json")
+        && let Some(phase) = serde_json::to_value(val).unwrap()["phase"].as_str()
+        && p.with_file_name(format!("fail-{phase}")).exists()
+    {
+        return Err("injected mirror error".into());
+    }
     let b = serde_json::to_vec(val).map_err(|e| e.to_string())?;
     atomic_write(p, &b).map_err(|e| e.to_string())
 }
@@ -434,6 +441,7 @@ struct Ctx<'a> {
     now: u64,
     alive: Live<'a>,
     clock: Option<&'a dyn Fn() -> u64>,
+    wake_limit: Duration,
 }
 
 impl Ctx<'_> {
@@ -551,32 +559,66 @@ impl Ctx<'_> {
         Ok(f)
     }
 
-    fn recover_active(&self, st: &Path) -> Result<(), String> {
+    // False defers admission while an unreadable inbox might contain a live notice.
+    fn recover_active(&self, st: &Path) -> Result<bool, String> {
         let ap = st.join("active.json");
         let Some(act): Option<GrantRecord> = read_json(&ap)? else {
-            return Ok(());
+            return self.recover_waiting(st, true);
         };
         let p = st.join("grants").join(&act.id);
         let mut rec: GrantRecord = read_json(&p)?.unwrap_or_else(|| act.clone());
-        if rec.phase == "publishing" || act.phase == "publishing" {
-            let mut text = String::new();
-            let has = rec.phase == "issued" || {
-                let mut f = self.open_inbox(&rec.agent)?;
-                f.read_to_string(&mut text)
+        if rec.phase == "publishing" {
+            let check = self.open_inbox(&rec.agent).and_then(|mut f| {
+                let mut bytes = Vec::new();
+                f.read_to_end(&mut bytes)
                     .map_err(|e| format!("inbox-read: {e}"))?;
-                text.contains(&format!("[quiet-grant:{}]", rec.id))
-            };
-            if has {
-                rec.phase = "issued".into();
-                save_json(&p, &rec)?;
-                save_json(&ap, &rec)?;
-            } else {
-                self.finish_grant(&p, &mut rec, "expired")?;
+                let tag = format!("[quiet-grant:{}]", rec.id);
+                Ok(bytes.windows(tag.len()).any(|w| w == tag.as_bytes()))
+            });
+            match check {
+                Ok(true) => {
+                    rec.phase = "issued".into();
+                    save_json(&p, &rec)?;
+                }
+                Ok(false) => self.finish_grant(&p, &mut rec, "abandoned")?,
+                Err(_) if !self.expired(&rec) => return Ok(false),
+                Err(e) => {
+                    let notice = rec.notice.get_or_insert_default();
+                    notice.push_str(&format!("\n{e}"));
+                    self.finish_grant(&p, &mut rec, "expired")?;
+                }
             }
         } else if rec.phase == "waiting" && self.expired(&rec) {
             self.finish_grant(&p, &mut rec, "expired")?;
         }
-        Ok(())
+        if rec.phase != act.phase || rec.rebook_start != act.rebook_start {
+            if rec.phase == "ended" {
+                rec.end = rec.ended_at.unwrap_or(self.now).min(rec.end);
+            }
+            save_json(&ap, &rec)?;
+        }
+        let inactive = rec.rebook_start.is_none()
+            && (rec.end <= self.now || !matches!(rec.phase.as_str(), "issued" | "waiting"));
+        self.recover_waiting(st, inactive)
+    }
+
+    fn recover_waiting(&self, st: &Path, mut inactive: bool) -> Result<bool, String> {
+        // A crash can leave the first waiting journal ahead of the active pointer.
+        for entry in fs::read_dir(st.join("grants")).map_err(|e| e.to_string())? {
+            let path = entry.map_err(|e| e.to_string())?.path();
+            if let Ok(Some(mut g)) = read_json::<GrantRecord>(&path)
+                && g.phase == "waiting"
+                && path.file_name() == Some(g.id.as_ref())
+            {
+                if self.expired(&g) {
+                    self.finish_grant(&path, &mut g, "expired")?;
+                } else if inactive {
+                    save_json(&st.join("active.json"), &g)?;
+                    inactive = false;
+                }
+            }
+        }
+        Ok(true)
     }
 
     fn find_grant(&self, st: &Path, r: &SlotRow) -> Result<Option<(PathBuf, GrantRecord)>, String> {
@@ -589,6 +631,7 @@ impl Ctx<'_> {
         for e in fs::read_dir(&gdir).map_err(|e| e.to_string())?.flatten() {
             if e.file_type().is_ok_and(|t| t.is_file())
                 && let Ok(Some(g)) = read_json::<GrantRecord>(&e.path())
+                && e.path().file_name() == Some(g.id.as_ref())
                 && (g.start, g.end, g.agent.as_str()) == (r.start, end, r.agent.as_str())
             {
                 return Ok(Some((e.path(), g)));
@@ -597,12 +640,19 @@ impl Ctx<'_> {
         Ok(None)
     }
 
+    fn supersede(&self, path: &Path, rec: &mut GrantRecord) -> Result<&'static str, String> {
+        let expired = self.read_until()? < rec.end;
+        let phase = if expired { "expired" } else { "abandoned" };
+        self.finish_grant(path, rec, phase)?;
+        Ok(if expired { "expired" } else { "queued" })
+    }
+
     fn finish_grant(&self, path: &Path, rec: &mut GrantRecord, phase: &str) -> Result<(), String> {
         if let Some(h) = &rec.hold {
             self.restore_hold(h)?;
         }
         rec.phase = phase.into();
-        rec.hold_end.get_or_insert(self.now);
+        rec.hold_end.get_or_insert(self.now.min(rec.end));
         if phase == "ended" {
             rec.ended_at.get_or_insert(self.now);
         }
@@ -612,8 +662,11 @@ impl Ctx<'_> {
             let mut a = rec.clone();
             if phase == "ended" {
                 a.end = rec.ended_at.unwrap_or(self.now).min(rec.end);
+                // Recovery repairs this mirror. A committed end still needs its notice and wake.
+                let _ = save_json(&ap, &a);
+            } else {
+                save_json(&ap, &a)?;
             }
-            save_json(&ap, &a)?;
         }
         Ok(())
     }
@@ -633,6 +686,9 @@ impl Ctx<'_> {
             let Ok(Some(g)) = read_json::<GrantRecord>(&e.path()) else {
                 continue;
             };
+            if e.path().file_name() != Some(g.id.as_ref()) {
+                continue;
+            }
             let skip_w = g.phase == "waiting"
                 && active.as_ref().is_some_and(|a| a.id == g.id)
                 && skip.is_some();
@@ -686,17 +742,13 @@ impl Ctx<'_> {
         })
     }
 
-    fn wake(&self, pane: &str) {
+    fn wake(&self, pane: &str, limit: Duration) {
         if let Some([cmd, args @ ..]) = self.cfg.wake_command.as_deref()
             && pane != "none"
         {
             let a: Vec<_> = args.iter().map(|w| w.replace("{pane}", pane)).collect();
             let mut c = Command::new(cmd);
-            c.args(a)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null());
-            let _ = c.status();
+            let _ = crate::child::run(c.args(a), limit, true, crate::child::kill_group);
         }
     }
 
@@ -716,9 +768,11 @@ impl Ctx<'_> {
         let (ap, gpath) = (st.join("active.json"), |id: &str| {
             st.join("grants").join(id)
         });
-        let (key, path, end, fence) = {
+        let (key, path, end) = {
             let (_g, land, quarry) = (self.lock()?, self.landing_waiting(), self.quarry(0, 0)?.0);
-            self.recover_active(&st)?;
+            if !self.recover_active(&st)? {
+                return Ok((1, json!({"status": "busy", "reason": "publishing"})));
+            }
             let active: Option<GrantRecord> = read_json(&ap)?;
             if let Some(a) = &active {
                 let g = read_json::<GrantRecord>(&gpath(&a.id))?;
@@ -775,21 +829,12 @@ impl Ctx<'_> {
             {
                 let p = gpath(&a.id);
                 if let Some(mut ar) = read_json::<GrantRecord>(&p)? {
-                    self.finish_grant(&p, &mut ar, "expired")?;
+                    self.supersede(&p, &mut ar)?;
                 }
             }
-            if let Some(mut r) = cur.filter(|r| r.phase == "waiting") {
-                let qhit = quarry || self.quarry_hit(&r)?;
-                if land || qhit || self.expired(&r) {
-                    self.finish_grant(&path, &mut r, "expired")?;
-                    return Ok(if land {
-                        jres(4, "refused", &key, end, "landing-waiting")
-                    } else if qhit {
-                        jres(1, "busy", &key, end, "quarry-active")
-                    } else {
-                        jres(3, "expired", &key, end, "drain-expired")
-                    });
-                }
+            let retry = cur.is_some();
+            let mut r = if let Some(r) = cur {
+                r
             } else {
                 let hold = Some(self.extend_hold(end, &key)?);
                 let r = GrantRecord {
@@ -807,12 +852,21 @@ impl Ctx<'_> {
                 };
                 save_json(&path, &r)?;
                 save_json(&ap, &r)?;
-            }
-            let fence = self.read_until()?;
-            if fence < end {
+                r
+            };
+            if self.read_until()? < end {
+                self.finish_grant(&path, &mut r, "expired")?;
                 return Ok(jres(2, "unknown", &key, end, "quiet-fence-changed"));
             }
-            (key, path, end, fence)
+            if retry && (land || quarry || self.quarry_hit(&r)?) {
+                self.finish_grant(&path, &mut r, "abandoned")?;
+                return Ok(if land {
+                    jres(4, "refused", &key, end, "landing-waiting")
+                } else {
+                    jres(1, "busy", &key, end, "quarry-active")
+                });
+            }
+            (key, path, end)
         };
         match drain_fn() {
             Ok(None) => {}
@@ -825,7 +879,9 @@ impl Ctx<'_> {
                 ..*self
             };
             let (_g, land) = (pctx.lock()?, pctx.landing_waiting());
-            pctx.recover_active(&st)?;
+            if !pctx.recover_active(&st)? {
+                return Ok(jres(1, "busy", &key, end, "publishing"));
+            }
             let Some(mut rec): Option<GrantRecord> = read_json(&path)? else {
                 return Ok(jres(3, "expired", &key, end, "missing"));
             };
@@ -836,21 +892,26 @@ impl Ctx<'_> {
                 let c = if rec.phase == "refused" { 4 } else { 3 };
                 return Ok(jres(c, &rec.phase, &key, end, "terminal"));
             }
-            let quarry = pctx.quarry_hit(&rec)?;
             let (active, cur_f): (Option<GrantRecord>, u64) = (read_json(&ap)?, pctx.read_until()?);
+            if cur_f < end {
+                pctx.finish_grant(&path, &mut rec, "expired")?;
+                return Ok(jres(2, "unknown", &key, end, "quiet-fence-changed"));
+            }
+            let quarry = pctx.quarry_hit(&rec)?;
             let stale = active.as_ref().is_none_or(|a| a.id != key)
                 || pctx.expired(&rec)
                 || pctx.now >= cur_f.min(end);
             let fail = [
                 (land, 4, "refused", "landing-waiting"),
                 (quarry, 1, "busy", "quarry-active"),
-                (cur_f < fence, 2, "unknown", "quiet-fence-changed"),
                 (stale, 3, "expired", "drain-expired"),
             ]
             .into_iter()
             .find(|t| t.0);
             if let Some((_, c, s, r)) = fail {
-                pctx.finish_grant(&path, &mut rec, "expired")?;
+                let retry = land || quarry;
+                let phase = if retry { "abandoned" } else { "expired" };
+                pctx.finish_grant(&path, &mut rec, phase)?;
                 return Ok(jres(c, s, &key, end, r));
             }
             let (st_s, until, rd) = (utc(pctx.now), utc(end), pctx.root.display());
@@ -865,12 +926,12 @@ impl Ctx<'_> {
                     return Ok(jres(4, "refused", &key, end, &err));
                 }
             };
-            let mut text = String::new();
-            if let Err(e) = inbox.read_to_string(&mut text) {
+            let mut bytes = Vec::new();
+            if let Err(e) = inbox.read_to_end(&mut bytes) {
                 pctx.finish_grant(&path, &mut rec, "refused")?;
                 return Ok(jres(4, "refused", &key, end, &format!("inbox-read: {e}")));
             }
-            let already = text.contains(&tag);
+            let already = bytes.windows(tag.len()).any(|w| w == tag.as_bytes());
             rec.notice = Some(notice.clone());
             if !already {
                 rec.phase = "publishing".into();
@@ -883,12 +944,10 @@ impl Ctx<'_> {
             }
             rec.phase = "issued".into();
             save_json(&path, &rec)?;
-            save_json(&ap, &rec)?;
+            // The journal commits the wake. Recovery can repair the active mirror.
+            let _ = save_json(&ap, &rec);
             jiss(&key, end, !already)
         };
-        if out.0 == 0 && out.1["new"] == true {
-            self.wake(pane);
-        }
         Ok(out)
     }
 
@@ -905,7 +964,9 @@ impl Ctx<'_> {
     fn end_grant(&self, agent: &str, pane: Option<&str>) -> Result<bool, String> {
         let ended = {
             let (_g, st) = (self.lock()?, self.state_dir()?);
-            self.recover_active(&st)?;
+            if !self.recover_active(&st)? {
+                return Err("cannot read the quiet grant inbox, try again".into());
+            }
             let act = read_json::<GrantRecord>(&st.join("active.json"))?
                 .filter(|a| a.agent == agent)
                 .ok_or("quiet-grant-owner-mismatch")?;
@@ -926,7 +987,7 @@ impl Ctx<'_> {
             issued.then(|| pane.unwrap_or(&rec.pane).to_string())
         };
         if let Some(p) = &ended {
-            self.wake(p);
+            self.wake(p, self.wake_limit);
         }
         Ok(ended.is_some())
     }
@@ -1012,12 +1073,27 @@ impl Ctx<'_> {
         &self,
         drain_fn: impl FnOnce() -> Result<Option<String>, String>,
     ) -> Result<(), String> {
+        let mut wakes = Vec::new();
+        let result = self.tick_locked(drain_fn, &mut wakes);
+        for pane in wakes {
+            self.wake(&pane, self.wake_limit);
+        }
+        result
+    }
+
+    fn tick_locked(
+        &self,
+        drain_fn: impl FnOnce() -> Result<Option<String>, String>,
+        wakes: &mut Vec<String>,
+    ) -> Result<(), String> {
         let _bl = flock(&self.root.join("quiet-slots.lock"), Access::Create, true)?;
         let book = self.root.join("quiet-slots.txt");
         let mut rows = read_rows(&book)?;
-        let (dirty, wake) = {
+        let dirty = {
             let (_g, st) = (self.lock()?, self.state_dir()?);
-            self.recover_active(&st)?;
+            if !self.recover_active(&st)? {
+                return Ok(());
+            }
             let active: Option<GrantRecord> = read_json(&st.join("active.json"))?;
             let mut dirty = false;
             for r in rows.iter_mut().filter(|r| r.state == "pending") {
@@ -1026,30 +1102,37 @@ impl Ctx<'_> {
                         .as_ref()
                         .is_some_and(|a| a.id != rec.id && a.end > self.now);
                     match rec.phase.as_str() {
-                        "waiting" if self.expired(&rec) || sup => {
+                        "waiting" if self.expired(&rec) => {
                             self.finish_grant(&p, &mut rec, "expired")?;
                             Some("expired")
                         }
+                        "waiting" if sup => Some(self.supersede(&p, &mut rec)?),
                         "issued" | "ended" => Some("granted"),
                         "refused" => Some("refused"),
-                        "expired" | "abandoned" => Some("expired"),
+                        "expired" => Some("expired"),
+                        "abandoned" => Some("queued"),
                         _ => None,
                     }
                 } else {
-                    (self.now >= r.start + DRAIN_S).then_some("expired")
+                    if let Some(h) = read_json::<HoldRecord>(&st.join("hold.json"))?
+                        && h.owner == grant_key(r.start, r.minutes, &r.agent)
+                    {
+                        self.restore_hold(&h)?;
+                    }
+                    Some("queued")
                 };
                 if let Some(s) = next {
+                    if s == "queued" {
+                        r.start = r.start.max(self.now) + 1;
+                    }
                     (r.state, dirty) = (s.into(), true);
                 }
             }
-            let wake = self.rebook_busy((&st, &book), active.as_ref(), &mut rows)?;
-            (dirty, wake)
+            wakes.extend(self.rebook_busy((&st, &book), active.as_ref(), &mut rows)?);
+            dirty
         };
         if dirty {
             save_rows(&book, &rows)?;
-        }
-        if let Some(p) = wake {
-            self.wake(&p);
         }
         let (spans, active) = self.spans_and_active(None)?;
         let act_end = active
@@ -1070,16 +1153,22 @@ impl Ctx<'_> {
             let r = &rows[i];
             let (code, val) =
                 self.execute_grant(r.minutes, &r.agent, &r.pane, &r.kind, Some(start), drain_fn)?;
+            if val["new"] == true {
+                wakes.push(r.pane.clone());
+            }
             let next = match (code, val["reason"].as_str()) {
-                (_, Some("quarry-active")) => {
-                    rows[i].start = rows[i].start.max(self.now_at()) + 1;
-                    "queued"
-                }
+                (_, Some("quiet-fence-changed")) => "expired",
+                (_, Some("quarry-active" | "landing-waiting" | "active-grant")) => "queued",
+                (_, Some("open-gap" | "rolling-2h-cap" | "rebook-pending")) => "queued",
+                (3, _) if val["status"] == "abandoned" => "queued",
                 (0, _) => "granted",
                 (3, _) => "expired",
                 (4, _) => "refused",
                 _ => "",
             };
+            if next == "queued" {
+                rows[i].start = rows[i].start.max(self.now_at()) + 1;
+            }
             if !next.is_empty() {
                 rows[i].state = next.into();
                 save_rows(&book, &rows)?;
@@ -1161,6 +1250,7 @@ pub(crate) fn run(slots: Option<&Slots<'_>>, args: &[String]) -> Result<u8, Fail
         root,
         cfg: &sc.quiet,
         now: ts,
+        wake_limit: Duration::from_secs(30),
         alive: &live_pid,
         clock: now_s.is_none().then_some(&now as &dyn Fn() -> u64),
     };
@@ -1197,6 +1287,9 @@ pub(crate) fn run(slots: Option<&Slots<'_>>, args: &[String]) -> Result<u8, Fail
             let (c, v) = ctx
                 .execute_grant(num(m)?, a, p, k, booked, || slots.observe_drain())
                 .map_err(err)?;
+            if v["new"] == true {
+                ctx.wake(p, ctx.wake_limit);
+            }
             println!("{v}");
             Ok(c)
         }
@@ -1271,6 +1364,7 @@ mod tests {
             now,
             alive: &live_pid,
             clock: None,
+            wake_limit: Duration::from_secs(2),
         }
     }
 
@@ -1646,7 +1740,7 @@ mod tests {
         c2(t0 + 60).tk();
         assert_eq!(
             (c2(t0 + 60).ru(), read_act(&r2).phase.as_str()),
-            (0, "expired")
+            (0, "abandoned")
         );
         let (td3, r3) = setup();
         let mode = fs::Permissions::from_mode(0o400);
@@ -1715,7 +1809,7 @@ mod tests {
         let rs = rows_of(&r2);
         assert_eq!(
             (c2(t0 + 60).ru(), rs[1].state.as_str(), rs[2].state.as_str()),
-            (0, "expired", "granted")
+            (0, "queued", "granted")
         );
         let (spans, _) = c2(t0 + 60).spans_and_active(None).unwrap();
         assert!(
@@ -1942,6 +2036,393 @@ mod tests {
         c2(t0 + 731).tk();
         let (a2, r2u) = (read_act(&r2), c2(t0 + 731).ru());
         assert!(a2.phase == "ended" && r2u == 0 && rows_of(&r2).len() == 2);
+    }
+
+    #[test]
+    fn interrupted_booking_transitions() {
+        let (cfg, t) = (QuietConfig::default(), 1_796_460_000);
+        let mut failed: Vec<&str> = Vec::new();
+        let mut check = |name, ok: bool| failed.extend((!ok).then_some(name));
+        let (_td, root) = setup();
+        let c = cx(&root, &cfg, t);
+        put(&root, &[row(t, 1, "agent-a")]);
+        c.tick(|| Ok(Some("busy".into()))).unwrap();
+        let st = c.state_dir().unwrap();
+        let dir = st.join("grants");
+        fs::rename(dir.join(read_act(&root).id), dir.join(".temp")).unwrap();
+        fs::remove_file(st.join("active.json")).unwrap();
+        check("F6 span", c.spans_and_active(None).unwrap().0.is_empty());
+        let pending = &rows_of(&root)[0];
+        check("F6 find", c.find_grant(&st, pending).unwrap().is_none());
+        fs::remove_file(dir.join(".temp")).unwrap();
+        cx(&root, &cfg, t + 70).tk();
+        check("F2", c.ru() == 0 && rows_of(&root)[0].state == "queued");
+        cx(&root, &cfg, t + 120).tk();
+        check("F2 length", c.ru() == t + 180);
+
+        for case in ["F3 tick", "F3 drain", "F5 tick", "F5 drain", "covered"] {
+            let (_td, root) = setup();
+            let c = cx(&root, &cfg, t);
+            put(&root, &[row(t, 20, "agent-a"), row(t, 10, "agent-b")]);
+            if case == "covered" {
+                c.extend_hold(t + 3000, "other").unwrap();
+            }
+            let interrupt = || {
+                if case.starts_with("F3") {
+                    assert_eq!(c.ok(10, "agent-b", t).0, 0);
+                } else {
+                    let until = if case == "covered" {
+                        t + 2000
+                    } else {
+                        add_land(&root, "race", t);
+                        qspan(&root, "race", t, t + 1);
+                        0
+                    };
+                    fs::write(root.join("quiet-until"), until.to_string()).unwrap();
+                }
+                Ok(None)
+            };
+            if case.ends_with("tick") {
+                c.tick(|| Ok(Some("busy".into()))).unwrap();
+                interrupt().unwrap();
+                c.tk();
+            } else {
+                c.tick(interrupt).unwrap();
+            }
+            let state = &rows_of(&root)[0].state;
+            if case.starts_with("F5") {
+                check(case, state == "expired" && c.ru() == 0);
+                fs::remove_file(root.join("landing-timing.tsv")).unwrap();
+                cx(&root, &cfg, t + 60).tk();
+                check("next", rows_of(&root)[1].state == "granted");
+            } else {
+                let expected = if case == "covered" {
+                    "granted"
+                } else {
+                    "queued"
+                };
+                check(case, state == expected);
+            }
+        }
+        for case in ["direct", "reconcile"] {
+            let (_td, root) = setup();
+            let c = cx(&root, &cfg, t);
+            put(&root, &[row(t, 20, "agent-a")]);
+            c.tick(|| Ok(Some("busy".into()))).unwrap();
+            fs::write(root.join("quiet-until"), "0").unwrap();
+            if case == "direct" {
+                assert_eq!(c.ok(10, "agent-b", t).0, 0);
+            } else {
+                let st = c.state_dir().unwrap();
+                let b = mk_grant("other", "issued", "agent-b", t, t + 600);
+                save_json(&st.join("grants/other"), &b).unwrap();
+                save_json(&st.join("active.json"), &b).unwrap();
+            }
+            c.tk();
+            check(case, rows_of(&root)[0].state == "expired");
+        }
+        let (td, root) = setup();
+        let st = cx(&root, &cfg, t).state_dir().unwrap();
+        let marker = root.join("wakes");
+        let path = marker.display().to_string();
+        let mut sc = SlotConfig::default();
+        sc.quiet.fleet_state_dir = Some(root.clone());
+        let mut wake = ws("sh -c");
+        wake.extend(["echo x >> \"$0\"".into(), path]);
+        sc.quiet.wake_command = Some(wake);
+        let slots = super::super::tests::test_slots(&sc, &root.join("boat-state/slots/queue"));
+        let args = ws("grant 10 agent-a p1 --kind tier2-gate --now 1796470000");
+        let fail = st.join("fail-issued");
+        fs::write(&fail, "").unwrap();
+        let issued = run(Some(&slots), &args);
+        fs::remove_file(fail).unwrap();
+        check("F7 mirror", issued == Ok(0));
+        run(Some(&slots), &args).unwrap();
+        check("F7 wake", fs::read(&marker).unwrap_or_default() == b"x\n");
+        let a = read_act(&root);
+        set_phase(&root, &a.id, "publishing");
+        let inbox = td.path().join("agent-a-work/INBOX.md");
+        fs::rename(&inbox, &marker).unwrap();
+        let c = cx(&root, &cfg, a.start);
+        let end = ws("end agent-a --now 1796470000");
+        check("F1", matches!(run(Some(&slots), &end), Err((2, _))));
+        let (code, j) = c.ok(10, "agent-a", a.start);
+        check("F4", code == 1 && j["reason"] == "publishing");
+        let mut pending = row(a.start, 10, "agent-a");
+        pending.state = "pending".into();
+        put(&root, std::slice::from_ref(&pending));
+        set_phase(&root, &a.id, "waiting");
+        // A direct retry starts publishing between the tick's two admission locks.
+        qev(&root, "start", "old", (1, None, t));
+        let publish = |_, _| {
+            let lock = File::open(root.join("boat-state/slots/queue/.lock")).unwrap();
+            if lock.try_lock().is_ok() {
+                set_phase(&root, &a.id, "publishing");
+            }
+            false
+        };
+        let mut race = c;
+        race.alive = &publish;
+        race.tk();
+        fs::remove_file(root.join("quarry-quiet-pass.jsonl")).unwrap();
+        check("pending", rows_of(&root) == [pending]);
+        fs::rename(&marker, &inbox).unwrap();
+        c.tk();
+        check("granted", rows_of(&root)[0].state == "granted");
+        check("F4 once", c.ok(10, "agent-a", a.start).1["new"] == false);
+        check("notice", inb(&td).matches("[quiet-grant:").count() == 1);
+        fs::write(st.join("fail-ended"), "").unwrap();
+        check("F1 end", run(Some(&slots), &end) == Ok(0) && c.ru() == 0);
+        check("end wake", marker.exists());
+        check("end notice", inb(&td).contains("[quiet-ended:"));
+        assert!(failed.is_empty(), "{failed:?}");
+    }
+
+    #[test]
+    fn hanging_wake_allows_a_booking_and_stops_with_its_child() {
+        let (_td, root) = setup();
+        let (ready, gate) = (root.join("ready"), root.join("gate"));
+        let mut fifo = Command::new("mkfifo");
+        assert!(fifo.args([&ready, &gate]).status().unwrap().success());
+        let mut rw = OpenOptions::new();
+        let release = rw.read(true).write(true).open(&gate).unwrap();
+        let cfg = QuietConfig {
+            wake_command: Some(vec![
+                "sh".into(),
+                "-c".into(),
+                r#"exec 4<"$2"; (printf x; cat <&4) >"$1" & wait"#.into(),
+                "wake".into(),
+                ready.display().to_string(),
+                gate.display().to_string(),
+            ]),
+            ..Default::default()
+        };
+        let t = 1_796_460_000;
+        put(&root, &[row(t, 20, "agent-a")]);
+        std::thread::scope(|s| {
+            use std::time::Instant;
+            rw.write(false).custom_flags(libc::O_NONBLOCK);
+            let f = rw.open(ready).unwrap();
+            let signal = |expected, seconds| {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_secs(seconds) {
+                    match (&f).read(&mut [0]) {
+                        Ok(n) if n == expected => return true,
+                        Ok(0) => (),
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                        _ => return false,
+                    }
+                    std::thread::park_timeout(Duration::from_millis(10));
+                }
+                false
+            };
+            // The child clock is private. Allow more than the full readiness guard.
+            s.spawn(|| {
+                let mut c = cx(&root, &cfg, t);
+                c.wake_limit = Duration::from_secs(15);
+                c.tk();
+            });
+            let started = signal(1, 10);
+            let lock = File::open(root.join("quiet-slots.lock")).unwrap();
+            if !started || lock.try_lock().is_err() {
+                drop(release);
+                panic!("no wake signal or booking lock held");
+            }
+            let read = (&f).read(&mut [0]);
+            let live = read.is_err_and(|e| e.kind() == io::ErrorKind::WouldBlock);
+            let mut rows = rows_of(&root);
+            rows.push(row(t, 10, "agent-b"));
+            put(&root, &rows);
+            drop(lock);
+            let eof = signal(0, 25);
+            drop(release);
+            assert!(live && eof);
+        });
+        let rows = rows_of(&root);
+        assert_eq!((rows.len(), rows[0].state.as_str()), (2, "granted"));
+        assert_eq!(rows[1].agent, "agent-b");
+    }
+
+    #[test]
+    fn landing_during_drain_requeues_for_a_full_window() {
+        let (cfg, t) = (QuietConfig::default(), 1_796_460_000);
+        for prior in [false, true] {
+            let (td, root) = setup();
+            let c = |now| cx(&root, &cfg, now);
+            let mut first = row(t, 30, "agent-a");
+            first.priority = "P0".into();
+            let second = row(t, 10, "agent-b");
+            put(&root, &[first.clone(), second.clone()]);
+            if prior {
+                c(t).tick(|| Ok(Some("busy".into()))).unwrap();
+                add_land(&root, "later", t + 60);
+                c(t + 60).tk();
+            } else {
+                c(t).tick(|| {
+                    add_land(&root, "during", t);
+                    Ok(None)
+                })
+                .unwrap();
+            }
+            first.start += if prior { 61 } else { 1 };
+            assert_eq!(rows_of(&root), [first, second]);
+            assert_eq!(c(t).ru(), 0);
+            assert_eq!(read_act(&root).phase, "abandoned");
+            let mut pending = rows_of(&root);
+            pending[0].start = t;
+            pending[0].state = "pending".into();
+            put(&root, &pending);
+            c(t + 1200).tk();
+            assert_eq!(rows_of(&root)[0].state, "queued");
+            fs::remove_file(root.join("landing-timing.tsv")).unwrap();
+            let start = t + if prior { 1860 } else { 1260 };
+            c(start).tk();
+            assert_eq!(rows_of(&root)[0].state, "granted");
+            assert_eq!(c(t).ru(), start + 1800);
+            assert_eq!(inb(&td).matches("[quiet-grant:").count(), 1);
+        }
+    }
+
+    #[test]
+    fn waiting_journal_precedes_active_write() {
+        let (_td, root) = setup();
+        let (cfg, t) = (QuietConfig::default(), 1_796_460_000);
+        let c = cx(&root, &cfg, t);
+        put(&root, &[row(t, 30, "agent-a")]);
+        c.tick(|| Ok(Some("busy".into()))).unwrap();
+        let st = c.state_dir().unwrap();
+        let old = mk_grant("old", "issued", "agent-b", t - 3600, t - 3000);
+        save_json(&st.join("grants/old"), &old).unwrap();
+        save_json(&st.join("active.json"), &old).unwrap();
+        c.tk();
+        assert_eq!(rows_of(&root)[0].state, "granted");
+        assert_eq!(read_act(&root).agent, "agent-a");
+        assert_eq!(c.ru(), t + 1800);
+    }
+
+    #[test]
+    fn overdue_orphans_do_not_charge_the_downtime() {
+        let (_td, root) = setup();
+        let (cfg, t) = (QuietConfig::default(), 1_796_460_000);
+        let c = cx(&root, &cfg, t + 28800);
+        let dir = c.state_dir().unwrap().join("grants");
+        for id in ["one", "two"] {
+            let mut g = mk_grant(id, "waiting", "agent-a", t, t + 1200);
+            g.hold_start = Some(t);
+            save_json(&dir.join(id), &g).unwrap();
+        }
+        c.tk();
+        for id in ["one", "two"] {
+            let g: GrantRecord = read_json(&dir.join(id)).unwrap().unwrap();
+            assert_eq!((g.phase.as_str(), g.hold_end), ("expired", Some(g.end)));
+        }
+        assert_eq!(c.duty_state().unwrap()["open_gap_until"], t + 3000);
+    }
+
+    #[test]
+    fn terminal_journal_wins_over_stale_active() {
+        let (cfg, t) = (QuietConfig::default(), 1_796_460_000);
+        for phase in ["issued", "publishing"] {
+            let (td, root) = setup();
+            let c = |now| cx(&root, &cfg, now);
+            assert_eq!(c(t).ok(30, "agent-a", t).0, 0);
+            let mut stale = read_act(&root);
+            stale.phase = phase.into();
+            assert!(c(t + 60).end_grant("agent-a", None).unwrap());
+            let st = c(t).state_dir().unwrap();
+            save_json(&st.join("active.json"), &stale).unwrap();
+            c(t + 90).tk();
+            let a = read_act(&root);
+            assert_eq!((a.phase.as_str(), a.end), ("ended", t + 60));
+            assert!(!c(t + 90).end_grant("agent-a", None).unwrap());
+            assert_eq!(inb(&td).matches("[quiet-ended:").count(), 1);
+        }
+    }
+
+    #[test]
+    fn missing_inbox_ends_only_unconfirmed_publication() {
+        let (cfg, t) = (QuietConfig::default(), 1_796_460_000);
+        for mode in ["missing", "symlink", "issued", "waiting"] {
+            let (td, root) = setup();
+            let c = |now| cx(&root, &cfg, now);
+            assert_eq!(c(t).ok(30, "agent-a", t).0, 0);
+            let mut a = read_act(&root);
+            let st = c(t).state_dir().unwrap();
+            let path = td.path().join("agent-a-work/INBOX.md");
+            fs::remove_file(&path).unwrap();
+            let stale = if mode == "waiting" {
+                mode
+            } else {
+                "publishing"
+            };
+            a.phase = stale.into();
+            save_json(&st.join("active.json"), &a).unwrap();
+            if matches!(mode, "issued" | "waiting") {
+                assert_ne!(c(t).ok(10, "agent-b", t).0, 0);
+                assert_eq!(read_act(&root).phase, "issued");
+                continue;
+            }
+            set_phase(&root, &a.id, "publishing");
+            if mode == "symlink" {
+                std::os::unix::fs::symlink(&path, &path).unwrap();
+            }
+            c(t + 1).tk();
+            assert_eq!(c(t).ru(), a.end);
+            assert_eq!(read_act(&root).phase, "publishing");
+            c(t + DRAIN_S).tk();
+            let g: GrantRecord = read_json(&st.join("grants").join(a.id)).unwrap().unwrap();
+            assert_eq!((g.phase.as_str(), c(t).ru()), ("expired", 0));
+            assert!(g.notice.unwrap().contains("inbox-open"));
+        }
+    }
+
+    #[test]
+    fn rebook_wake_survives_later_error() {
+        let (_td, root) = setup();
+        let t = 1_796_460_000;
+        let marker = root.join("woken");
+        let mut cfg = QuietConfig::default();
+        cx(&root, &cfg, t).ok(20, "agent-a", t);
+        cfg.wake_command = Some(vec!["touch".into(), marker.display().to_string()]);
+        let c = cx(&root, &cfg, t + 60);
+        let mut a = read_act(&root);
+        a.rebook_start = Some(t + 60);
+        save_json(&c.state_dir().unwrap().join("grants").join(&a.id), &a).unwrap();
+        fs::create_dir(root.join("quarry-quiet-pass.jsonl")).unwrap();
+        assert!(c.tick(|| Ok(None)).is_err());
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn grant_preserves_non_utf8_inbox_and_appends_once() {
+        let (td, root) = setup();
+        let (cfg, t) = (QuietConfig::default(), 1_796_460_000);
+        let c = cx(&root, &cfg, t);
+        let path = td.path().join("agent-a-work/INBOX.md");
+        fs::write(&path, b"\xff\n").unwrap();
+        assert_eq!(c.ok(30, "agent-a", t).1["new"], true);
+        let expected = format!("{}\n", read_act(&root).notice.unwrap());
+        assert_eq!(c.ok(30, "agent-a", t).1["new"], false);
+        let bytes = [b"\xff\n", expected.as_bytes()].concat();
+        assert_eq!(fs::read(path).unwrap(), bytes);
+    }
+
+    #[test]
+    fn publishing_recovers_marker_after_non_utf8_byte() {
+        let (td, root) = setup();
+        let (cfg, t) = (QuietConfig::default(), 1_796_460_000);
+        let c = cx(&root, &cfg, t);
+        c.busy(30, "agent-a", t);
+        let id = read_act(&root).id;
+        let path = td.path().join("agent-a-work/INBOX.md");
+        let tag = format!("[quiet-grant:{id}]\n");
+        let bytes = [b"\xff\n", tag.as_bytes()].concat();
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(c.ok(30, "agent-a", t).1["new"], false);
+        set_phase(&root, &id, "publishing");
+        c.tk();
+        assert_eq!(c.ok(30, "agent-a", t).1["new"], false);
+        assert_eq!(fs::read(path).unwrap(), bytes);
     }
 
     #[test]

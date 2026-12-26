@@ -1397,7 +1397,7 @@ pub(crate) fn run_with_config_file(
 mod tests {
     use super::*;
 
-    fn test_slots<'a>(config: &'a SlotConfig, dir: &Path) -> Slots<'a> {
+    pub(super) fn test_slots<'a>(config: &'a SlotConfig, dir: &Path) -> Slots<'a> {
         Slots {
             config,
             config_file: None,

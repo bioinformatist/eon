@@ -10,6 +10,17 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- A booked quiet window goes back into the queue at full length when a landing,
+  a protected job or another grant gets in the way, or when a crash interrupts it.
+  It still ends if the grant cannot be made within 15 minutes after its hold
+  starts, or before the window's own end if that is sooner. Time in which the
+  scheduler is down counts. It also ends if the agent's inbox cannot be read
+  when the window starts, or if someone shortens the hold below the window's
+  end (`eon-w7hv8`). Wake commands run outside the booking lock with a
+  30-second limit. Their process group stops even on success, including
+  background helpers.
+- A quiet window is now also granted when the agent's inbox holds bytes that
+  are not UTF-8 (`eon-w6u44`).
 - When you start this version by its path from a terminal of another Eon version,
   the new window no longer inherits that version's private tool folders. Your own
   Atuin is found first there too, and so is your own Helix with the `no-helix`
