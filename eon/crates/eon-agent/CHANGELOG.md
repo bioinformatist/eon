@@ -5,6 +5,19 @@ see.
 
 ## Unreleased
 
+- `retire` no longer refuses because an unrelated process has mapped an io_uring
+  or has a name that is not valid UTF-8, or, as root, because of kernel threads
+  if `/proc/PID/status` has the `Kthread:` line. When it cannot inspect a process
+  of the same user, it looks up to five times, 20 ms apart, before it refuses, so
+  a process that ends in that time is no obstacle. It now also refuses when a
+  process's main thread has ended but other threads still run, instead of
+  skipping that process (`eon-bvir6`).
+- `retire` takes every name that `launch --name` takes, also one with a dot, and
+  `--project` takes a project name that starts with one hyphen. A name that starts
+  with two is refused there, because it can be an option. It keeps the
+  `CACHEDIR.TAG` that a new build writes when `retire` found the target empty, or
+  when the build rewrote the tag before the removal. Thousands of store links in
+  one folder no longer use up the open files (`eon-w93gm`).
 - When `--wait` runs out during an admission, `launch` and `run` now hold with
   exit 75, also with `--dry-run`. After the deadline the admission reads no
   further backend and starts no quota `refresh`, folder-trust write or `prepare`

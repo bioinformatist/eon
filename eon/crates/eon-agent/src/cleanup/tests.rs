@@ -84,10 +84,11 @@ impl Fixture {
         disk::write(path.join("maps"), b"").unwrap();
     }
     fn run(&self) -> (io::Result<u8>, Report) {
-        let project = &self.config.projects["alpha"];
+        let name = self.options.project.as_deref().unwrap_or("alpha");
+        let project = &self.config.projects[name];
         let mut report = Report {
             name: self.options.name.clone(),
-            project: "alpha".into(),
+            project: name.into(),
             bead: self.options.bead.clone(),
             dry_run: self.options.dry_run,
             target_only: self.options.target_only,
@@ -378,6 +379,76 @@ fn empty_target_completion_cannot_remove_a_late_file() {
     assert_eq!(f.run().0.unwrap(), 3);
 }
 
+/// A build puts its own tag into the target at the event. The tag must survive `retire`.
+fn new_tag_is_kept(f: &Fixture, event: &'static str, new: &[u8], seconds: i64) -> io::Error {
+    let tag = f.root().join("a-target").join(TAG);
+    let (path, bytes) = (tag.clone(), new.to_vec());
+    hook(move |at| {
+        if at == event {
+            disk::write(&path, &bytes)?;
+            age(&path, seconds);
+        }
+        Ok(())
+    });
+    let result = f.run().0;
+    clear_hook();
+    assert_eq!(disk::read(tag).ok().as_deref(), Some(new));
+    result.unwrap_err()
+}
+
+#[test]
+fn a_tag_written_into_an_empty_target_is_kept() {
+    let f = Fixture::new();
+    disk::create_dir(f.root().join("a-target")).unwrap();
+    let error = new_tag_is_kept(&f, "after_last_scan", SIGNATURE, 60);
+    assert_eq!(error.kind(), io::ErrorKind::DirectoryNotEmpty);
+}
+
+#[test]
+fn a_tag_rewritten_by_a_new_build_is_kept() {
+    // The same file: only its time or only its length shows the change.
+    let longer = [SIGNATURE, b"\n# new build"].concat();
+    for (new, seconds) in [(SIGNATURE, 120), (longer.as_slice(), 60)] {
+        let f = Fixture::new();
+        age(&f.target("a-target").join(TAG), 60);
+        new_tag_is_kept(&f, "before_tag_unlink", new, seconds);
+        // Blocks that a file system settles later are no change.
+        let target = Dir::absolute(&f.root().join("a-target")).unwrap();
+        let stat = target.stat(TAG.as_ref()).unwrap();
+        let blocks = stat.blocks + 8;
+        assert!(stat.unchanged(&Stat { blocks, ..stat }));
+    }
+}
+
+#[test]
+fn thousands_of_store_links_need_few_open_files() {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+    let f = Fixture::new();
+    let links = f.root().join("a-work/links");
+    disk::create_dir_all(&links).unwrap();
+    for n in 0..2000 {
+        symlink("/fictional/store/output", links.join(n.to_string())).unwrap();
+    }
+    let limit = getrlimit(Resource::Nofile);
+    let low = Rlimit {
+        current: Some(256),
+        maximum: limit.maximum,
+    };
+    setrlimit(Resource::Nofile, low).unwrap();
+    let (result, report) = f.run();
+    setrlimit(Resource::Nofile, limit).unwrap();
+    assert_eq!(result.unwrap(), 0);
+    assert_eq!(
+        report
+            .paths
+            .iter()
+            .filter(|p| p.outcome == "removed")
+            .count(),
+        2000
+    );
+    assert!(disk::read_dir(links).unwrap().next().is_none());
+}
+
 #[test]
 fn registry_live_outside_folders_and_errors_keep_all() {
     let f = Fixture::new();
@@ -587,18 +658,147 @@ fn unrelated_and_kernel_only_references_allow_cleanup() {
     assert_eq!(disk::read(outside).unwrap(), b"outside");
 }
 
+/// Process 4242 ends: at once, or when the scan has read its status.
+fn end_process(f: &Fixture, state: &'static str, threads: u32, during_scan: bool) {
+    f.process(4242, f.temp.path(), Path::new("/fictional/bin/agent"), b"");
+    let path = f.proc.join("4242");
+    let end = move |at: &str| {
+        if at == "process_owned" {
+            let uid = rustix::process::geteuid().as_raw();
+            let zeros = " 0".repeat(16);
+            let stat = format!("4242 (a) S) {state}{zeros} {threads} 0 7");
+            disk::write(path.join("status"), status(uid, state))?;
+            disk::write(path.join("stat"), stat)?;
+            // The kernel has no working directory for a main thread that ended.
+            let _ = disk::remove_file(path.join("cwd"));
+        }
+        Ok(())
+    };
+    if during_scan {
+        hook(end);
+    } else {
+        end("process_owned").unwrap();
+    }
+}
+
 #[test]
-fn zombie_and_other_owner_processes_are_skipped() {
+fn dead_and_other_owner_processes_are_skipped() {
+    use rustix::process::{Pid, WaitId, WaitIdOptions, waitid};
+    for (state, threads) in [("Z", 1), ("X", 1)] {
+        for during_scan in [false, true] {
+            let f = Fixture::new();
+            let target = f.target("a-target");
+            end_process(&f, state, threads, during_scan);
+            let result = f.run().0;
+            clear_hook();
+            assert_eq!(result.unwrap(), 0, "{state} during_scan={during_scan}");
+            assert!(!target.exists());
+        }
+    }
     let f = Fixture::new();
+    f.target("a-target");
+    let mut child = Command::new("true").spawn().unwrap();
+    let exited = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
+    waitid(WaitId::Pid(Pid::from_child(&child)), exited).unwrap();
+    let real = f.proc.join(child.id().to_string());
+    symlink(format!("/proc/{}", child.id()), &real).unwrap();
+    let result = f.run().0;
+    child.wait().unwrap();
+    assert_eq!(result.unwrap(), 0);
+    disk::remove_file(real).unwrap();
     f.target("a-target");
     disk::create_dir(f.proc.join("4242")).unwrap();
     let uid = rustix::process::geteuid().as_raw();
-    disk::write(f.proc.join("4242/status"), status(uid, "Z")).unwrap();
-    assert_eq!(f.run().0.unwrap(), 0);
-    f.target("a-target");
     // The directory is ours, but status reports a different effective owner.
     disk::write(f.proc.join("4242/status"), status(uid.wrapping_add(1), "S")).unwrap();
     assert_eq!(f.run().0.unwrap(), 0);
+}
+
+#[test]
+fn a_process_whose_main_thread_ended_before_the_others_is_not_skipped() {
+    // During exec by another thread the kernel can count 0 threads.
+    for (state, threads) in [("Z", 2), ("S", 1), ("Z", 0), ("X", 0)] {
+        for during_scan in [false, true] {
+            let f = Fixture::new();
+            let target = f.target("a-target");
+            end_process(&f, state, threads, during_scan);
+            let result = f.run().0;
+            clear_hook();
+            assert!(result.is_err(), "{state} during_scan={during_scan}");
+            assert!(target.join("debug/deps/output").exists());
+        }
+    }
+}
+
+#[test]
+fn an_ending_process_is_looked_at_again() {
+    // Or it runs another program: elsewhere, or in the target.
+    for (end, code) in [("gone", 0), ("dead", 0), ("elsewhere", 0), ("target", 3)] {
+        let f = Fixture::new();
+        let target = f.target("a-target");
+        end_process(&f, "Z", 2, false);
+        let (path, cwd, mut looks) = (f.proc.join("4242"), target.clone(), 0);
+        let dead = format!("4242 (a) Z{} 1 0 7", " 0".repeat(16));
+        hook(move |at| {
+            looks += usize::from(at == "process_owned");
+            match end {
+                _ if at != "process_owned" || looks != 3 => Ok(()),
+                "gone" => disk::remove_dir_all(&path),
+                "dead" => disk::write(path.join("stat"), &dead),
+                "elsewhere" => symlink("/", path.join("cwd")),
+                _ => symlink(&cwd, path.join("cwd")),
+            }
+        });
+        let result = f.run().0;
+        clear_hook();
+        assert_eq!(result.unwrap(), code, "{end}");
+        assert_eq!(target.exists(), code == 3, "{end}");
+    }
+}
+
+#[test]
+fn a_process_name_that_is_not_utf8_allows_cleanup() {
+    let f = Fixture::new();
+    let target = f.target("a-target");
+    f.process(4242, f.temp.path(), Path::new("/fictional/bin/agent"), b"");
+    let rest = status(rustix::process::geteuid().as_raw(), "S");
+    // The kernel cuts a name at 15 bytes, also inside a character.
+    let text = [&b"Name:\tfourteen-bytes\xc3\n"[..], rest.as_bytes()].concat();
+    disk::write(f.proc.join("4242/status"), text).unwrap();
+    assert_eq!(f.run().0.unwrap(), 0);
+    assert!(!target.exists());
+}
+
+#[test]
+fn only_a_process_the_kernel_calls_its_thread_may_lack_an_executable() {
+    for line in ["Kthread:\t1\n", "Kthread:\t0\n", ""] {
+        let passed = line == "Kthread:\t1\n";
+        let f = Fixture::new();
+        let target = f.target("a-target");
+        f.process(4242, Path::new("/"), Path::new("/absent"), b"");
+        disk::remove_file(f.proc.join("4242/exe")).unwrap();
+        let uid = rustix::process::geteuid().as_raw();
+        let text = status(uid, "S") + line;
+        disk::write(f.proc.join("4242/status"), text).unwrap();
+        assert_eq!(f.run().0.is_ok(), passed, "{line:?}");
+        assert_eq!(target.exists(), !passed, "{line:?}");
+    }
+}
+
+#[test]
+fn an_io_uring_mapping_allows_cleanup() {
+    let f = Fixture::new();
+    let target = f.target("a-target");
+    f.process(4242, f.temp.path(), Path::new("/fictional/bin/agent"), b"");
+    // Copied from /proc/PID/maps of a process with a mapped ring.
+    let ring = "7b77d1d66000-7b77d1d67000 rw-s 00000000 00:11 480003543                  anon_inode:[io_uring]\n";
+    disk::write(f.proc.join("4242/maps"), ring).unwrap();
+    assert_eq!(f.run().0.unwrap(), 0);
+    assert!(!target.exists());
+    for name in ["target/output", "anon_inode", "x anon_inode:[io_uring]"] {
+        let line = format!("1000-2000 rw-s 0 00:11 42 {name}\n");
+        assert!(mapped_paths(line.as_bytes()).is_err(), "{name}");
+    }
 }
 
 #[test]
@@ -1282,7 +1482,27 @@ fn parsing_and_config_validation() {
         assert_eq!(parse(&[name.into()]).unwrap_err().0, 2);
     }
     let mut f = Fixture::new();
+    // The names of `launch --name`, and the longer ones without a dot.
+    for name in ["v1.2_a-b".to_string(), "a.".repeat(32), "_".repeat(128)] {
+        f.options.name = parse(std::slice::from_ref(&name)).unwrap().name;
+        let target = f.target(&format!("{name}-target"));
+        assert_eq!(f.run().0.unwrap(), 0, "{name}");
+        assert!(!target.exists(), "{name}");
+    }
+    assert_eq!(parse(&["a.".repeat(33)]).unwrap_err().0, 2);
+    let project = f.config.projects.remove("alpha").unwrap();
+    f.config.projects.insert("-beta".into(), project);
+    validate(&f.config).unwrap();
+    let args = ["a", "--project", "-beta", "--bead", "task-1"].map(String::from);
+    f.options = parse(&args).unwrap();
+    let target = f.target("a-target");
     assert_eq!(f.run().0.unwrap(), 0);
+    assert!(!target.exists());
+    assert!(parse(&["a", "--project", ""].map(String::from)).is_err());
+    assert!(parse(&["a", "--project", "--dry-run"].map(String::from)).is_err());
+    assert!(parse(&["a", "--bead", "-beta"].map(String::from)).is_err());
+    let project = f.config.projects.remove("-beta").unwrap();
+    f.config.projects.insert("alpha".into(), project);
     for idle in ["0", "bad", "999999999999999999999h"] {
         f.config.cleanup.min_idle = idle.into();
         assert!(validate(&f.config).is_err());

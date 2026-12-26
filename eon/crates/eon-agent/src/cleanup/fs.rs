@@ -14,6 +14,7 @@ pub(super) struct Stat {
     pub dev: u64,
     pub ino: u64,
     pub mode: u32,
+    pub len: i64,
     pub blocks: u64,
     pub mtime: i64,
     pub nanos: i64,
@@ -22,6 +23,11 @@ pub(super) struct Stat {
 impl Stat {
     pub fn is(&self, kind: u32) -> bool {
         self.mode & libc::S_IFMT == kind
+    }
+    /// The same entry, not written since. Some file systems settle `blocks` later without a write.
+    pub fn unchanged(&self, other: &Self) -> bool {
+        let blocks = self.blocks;
+        *self == Self { blocks, ..*other }
     }
     pub fn identity(&self, other: &Self) -> bool {
         (self.dev, self.ino, self.mode & libc::S_IFMT)
@@ -119,6 +125,7 @@ impl Dir {
             dev: stat.st_dev,
             ino: stat.st_ino,
             mode: stat.st_mode,
+            len: stat.st_size,
             blocks: stat.st_blocks.max(0) as u64,
             mtime: stat.st_mtime,
             nanos: stat.st_mtime_nsec as i64,

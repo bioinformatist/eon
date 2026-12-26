@@ -10,6 +10,13 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon agent retire` works while unrelated programs use io_uring or are just
+  ending, and takes every agent name that `eon agent launch` takes. It refuses
+  when a process of the same user still cannot be inspected after five looks,
+  20 ms apart, also when only the main thread of that process has ended. It keeps
+  the cache tag that a new build writes when it found the target empty, or when
+  the build rewrote the tag before the removal (EON-C37, `eon-bvir6`,
+  `eon-w93gm`).
 - When `--wait` runs out during an admission, `eon agent launch` and
   `eon agent run` now hold with exit 75. After the deadline the admission reads
   no further backend and starts no quota `refresh`, folder-trust write or

@@ -25,6 +25,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
+use std::rc::Rc;
 
 const TAG: &str = "CACHEDIR.TAG";
 const SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
@@ -139,9 +140,11 @@ pub fn parse(args: &[String]) -> Result<Options, Failure> {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--project" | "--bead" => {
+                // A project may be named "-beta", but `--project --dry-run` must not delete.
+                let flag = if arg == "--project" { "--" } else { "-" };
                 let value = args
                     .next()
-                    .filter(|s| !s.is_empty() && !s.starts_with('-'))
+                    .filter(|s| !s.is_empty() && !s.starts_with(flag))
                     .ok_or_else(|| (2, format!("{arg} needs a value")))?;
                 let slot = if arg == "--project" {
                     &mut result.project
@@ -159,8 +162,11 @@ pub fn parse(args: &[String]) -> Result<Options, Failure> {
             _ => return Err((2, "unknown retire option or extra name".into())),
         }
     }
-    if !identifier(&result.name) {
-        return Err((2, "retire needs one identifier NAME".into()));
+    if !identifier(&result.name) && !crate::command::valid_name(&result.name) {
+        return Err((
+            2,
+            "retire needs one NAME (letters, digits, '.', '_' or '-', not starting with '.' or '-', up to 64 characters or 128 without a '.')".into(),
+        ));
     }
     Ok(result)
 }
@@ -236,7 +242,7 @@ struct PathReport {
 }
 
 struct Candidate {
-    parent: Dir,
+    parent: Rc<Dir>,
     node: Node,
     report: usize,
     target: bool,
@@ -284,7 +290,7 @@ fn store_link(node: &Node, prefixes: &[PathBuf]) -> bool {
 }
 
 struct Inventory<'a> {
-    root: &'a Dir,
+    root: &'a Rc<Dir>,
     project: &'a Project,
     config: &'a Cleanup,
     options: &'a Options,
@@ -296,7 +302,7 @@ struct Inventory<'a> {
 impl Inventory<'_> {
     fn add(
         &mut self,
-        parent: &Dir,
+        parent: &Rc<Dir>,
         path: PathBuf,
         node: Node,
         kind: &str,
@@ -308,7 +314,7 @@ impl Inventory<'_> {
         let bytes = size(&node, &mut self.seen);
         let index = self.report.add(path, kind, bytes, reason);
         self.candidates.push(Candidate {
-            parent: parent.child(OsStr::new("."))?,
+            parent: parent.clone(),
             node,
             report: index,
             target: kind == "target",
@@ -316,7 +322,7 @@ impl Inventory<'_> {
         Ok(())
     }
 
-    fn target(&mut self, parent: &Dir, path: &Path, name: &OsStr) -> io::Result<()> {
+    fn target(&mut self, parent: &Rc<Dir>, path: &Path, name: &OsStr) -> io::Result<()> {
         let stat = match parent.stat(name) {
             Ok(stat) => stat,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -343,7 +349,7 @@ impl Inventory<'_> {
         self.add(parent, path.join(name), node, "target", reason)
     }
 
-    fn work_links(&mut self, dir: &Dir, path: &Path, top: bool) -> io::Result<u64> {
+    fn work_links(&mut self, dir: &Rc<Dir>, path: &Path, top: bool) -> io::Result<u64> {
         let mut bytes = 0;
         for name in dir.names()? {
             if top && name == "target" {
@@ -351,7 +357,7 @@ impl Inventory<'_> {
             }
             let stat = dir.stat(&name)?;
             if stat.is(libc::S_IFDIR) {
-                let child = dir.child(&name)?;
+                let child = Rc::new(dir.child(&name)?);
                 if !stat.identity(&child.stat(OsStr::new("."))?) {
                     return Err(invalid("work directory replaced"));
                 }
@@ -382,7 +388,7 @@ impl Inventory<'_> {
         let work = OsString::from(format!("{}-work", self.options.name));
         match root.stat(&work) {
             Ok(stat) if stat.is(libc::S_IFDIR) => {
-                let dir = root.child(&work)?;
+                let dir = Rc::new(root.child(&work)?);
                 if !stat.identity(&dir.stat(OsStr::new("."))?) {
                     return Err(invalid("work directory changed"));
                 }
@@ -530,7 +536,8 @@ fn mapped_paths(maps: &[u8]) -> io::Result<Vec<PathBuf>> {
             line = &line[end..];
         }
         let path = line.trim_ascii_start();
-        if path.is_empty() || path.starts_with(b"[") {
+        // The kernel names an anonymous inode (io_uring) without the slash every file has.
+        if path.is_empty() || path.starts_with(b"[") || path.starts_with(b"anon_inode:") {
             continue;
         }
         if !path.starts_with(b"/") {
@@ -554,6 +561,12 @@ fn mapped_paths(maps: &[u8]) -> io::Result<Vec<PathBuf>> {
         }
     }
     Ok(paths)
+}
+
+/// The status of a process, whose name may not be valid UTF-8.
+fn process_status(process: &Path) -> io::Result<String> {
+    let status = std::fs::read(process.join("status"))?;
+    Ok(String::from_utf8_lossy(&status).into_owned())
 }
 
 fn process_uid(status: &str) -> io::Result<u32> {
@@ -605,18 +618,14 @@ fn live(
         }
         let path = entry.path();
         let inspect = || -> io::Result<Option<bool>> {
-            let status = std::fs::read_to_string(path.join("status"))?;
+            let status = process_status(&path)?;
             // Non-dumpable tasks can have root-owned /proc directories without changing UID.
             if process_uid(&status)? != uid {
                 return Ok(None);
             }
             event("process_owned")?;
-            let state = status
-                .lines()
-                .find_map(|s| s.strip_prefix("State:"))
-                .and_then(|s| s.split_whitespace().next())
-                .ok_or_else(|| invalid("cannot determine process state"))?;
-            if matches!(state, "Z" | "X" | "x") {
+            // A kernel thread has no executable. A kernel without this line: refuse.
+            if status.contains("\nKthread:\t1\n") {
                 return Ok(None);
             }
             let cwd = std::fs::read_link(path.join("cwd"))?;
@@ -652,31 +661,45 @@ fn live(
             if !in_use {
                 in_use = fs::ancestors_match(&path.join("cwd"), &directory_ids)?;
             }
-            if process_uid(&std::fs::read_to_string(path.join("status"))?)? != uid {
+            if process_uid(&process_status(&path)?)? != uid {
                 return Ok(None);
             }
             Ok(Some(in_use))
         };
-        match inspect() {
-            Ok(Some(in_use)) => {
-                if in_use {
-                    found = Some(format!(
-                        "live session: pid {pid} uses its worktree, work directory or target (cwd, executable, target environment, open fd or mapping)"
-                    ));
-                }
+        let mut looks = 1;
+        let in_use = loop {
+            let error = match inspect() {
+                Ok(in_use) => break in_use,
+                Err(e) => e,
+            };
+            // A main thread that ended before its other threads also shows `Z`, but its process
+            // lives: only a dead state with one thread confirms the end. During exec the kernel
+            // can count 0 threads for a living process.
+            let dead = std::fs::read(path.join("stat")).is_ok_and(|stat| {
+                matches!(
+                    crate::projects::parse_stat(&stat),
+                    Some(('Z' | 'X' | 'x', 1, _))
+                )
+            });
+            let other = process_status(&path)
+                .and_then(|status| process_uid(&status))
+                .is_ok_and(|owner| owner != uid);
+            // Last: a process reaped before the reads above has no directory now.
+            let gone = std::fs::metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+            if dead || other || gone {
+                break None;
             }
-            Ok(None) => (),
-            Err(e) => {
-                let gone =
-                    std::fs::metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
-                let other = std::fs::read_to_string(path.join("status"))
-                    .ok()
-                    .and_then(|status| process_uid(&status).ok())
-                    .is_some_and(|owner| owner != uid);
-                if !gone && !other {
-                    return Err(invalid(format!("cannot inspect process {pid}: {e}")));
-                }
+            if looks == 5 {
+                return Err(invalid(format!("cannot inspect process {pid}: {error}")));
             }
+            // It may be about to end, or to run another program.
+            looks += 1;
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        };
+        if in_use == Some(true) {
+            found = Some(format!(
+                "live session: pid {pid} uses its worktree, work directory or target (cwd, executable, target environment, open fd or mapping)"
+            ));
         }
     }
     let (sessions, problems) = crate::session::list(&config.state_file)?;
@@ -707,8 +730,9 @@ fn live(
 
 // Only a validated target may remove regular files beneath the work directory.
 fn remove_tree(parent: &Dir, node: &Node, target_root: bool) -> io::Result<()> {
-    if !node.stat.identity(&parent.stat(&node.name)?) {
-        return Err(invalid("entry replaced before removal"));
+    // Not the inode alone: a build may have rewritten the same file since the scan.
+    if !node.stat.unchanged(&parent.stat(&node.name)?) {
+        return Err(invalid("entry changed before removal"));
     }
     if !node.stat.is(libc::S_IFDIR) {
         return parent.unlink(&node.name, false);
@@ -726,7 +750,9 @@ fn remove_tree(parent: &Dir, node: &Node, target_root: bool) -> io::Result<()> {
     }
     if target_root {
         event("before_tag_unlink")?;
-        dir.unlink(OsStr::new(TAG), false)?;
+        for tag in node.children.iter().filter(|child| child.name == TAG) {
+            remove_tree(&dir, tag, false)?;
+        }
         event("after_tag_unlink")?;
         event("final_rmdir")?;
     }
@@ -740,12 +766,16 @@ fn remove_candidate(candidate: &Candidate) -> io::Result<()> {
         return Err(invalid("candidate replaced or changed after inspection"));
     }
     drop(actual);
+    event("after_last_scan")?;
     candidate.parent.check_write()?;
-    if candidate.target && tag(&candidate.parent.child(&candidate.node.name)?)?.is_none() {
+    if candidate.target {
+        // A tag that shows up now belongs to a build that just started: rmdir keeps both.
         if candidate.node.children.is_empty() {
             return candidate.parent.unlink(&candidate.node.name, true);
         }
-        return Err(invalid("target tag changed"));
+        if tag(&candidate.parent.child(&candidate.node.name)?)?.is_none() {
+            return Err(invalid("target tag changed"));
+        }
     }
     remove_tree(&candidate.parent, &candidate.node, candidate.target)
 }
@@ -757,7 +787,7 @@ fn execute(
     proc: &Path,
     report: &mut Report,
 ) -> io::Result<u8> {
-    let root = Dir::absolute(&project.agents_root)?;
+    let root = Rc::new(Dir::absolute(&project.agents_root)?);
     let candidates = Inventory {
         root: &root,
         project,

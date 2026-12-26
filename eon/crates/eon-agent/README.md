@@ -603,11 +603,15 @@ route, Boat's among them, live in Eon's `eon-boat` crate.
 ## Retiring build output
 
 `rota retire NAME --project P --bead ID` frees finished agents' Cargo caches.
-Configure `[projects.P]` with absolute `repo` and `agents_root`. Names identify
+Configure `[projects.P]` with absolute `repo` and `agents_root`. `--project`
+does not take a P that starts with two hyphens. NAME is any name that
+`launch --name` takes, or up to 128 letters, digits, `_` or `-`, not starting
+with a hyphen. Names identify
 `NAME-target` and `NAME-work/target` directly under that root. Target contents
 are removed only from plain directories with their own regular, non-symlink
 Cargo `CACHEDIR.TAG`. An empty directory at either exact target path can be
-finished without a tag using `rmdir`; non-empty untagged targets stay.
+finished without a tag using `rmdir`, which keeps it when a build has written a
+tag or another file there meanwhile; non-empty untagged targets stay.
 The worktree and work directory stay. Every regular work file survives except
 contents of that direct tagged Cargo target. Full retire also removes store
 symlinks beneath the work directory and the exact root files `NAME-prompt.md`
@@ -634,13 +638,18 @@ cleanup without a done bead. It retains the full live-session guard: any owned
 process using the worktree, work directory or targets (cwd, executable,
 `CARGO_TARGET_DIR`, open file descriptors or mapped files), or a matching
 unfinished registry record whose PID exists, keeps the session. An inspection
-failure, including unreadable process details, keeps files and exits 1. A failed
+failure, including unreadable process details, keeps files and exits 1. Before
+that, `retire` looks at the process up to five times, 20 ms apart, because
+it may be ending or starting another program. A failed
 explicitly requested done check also exits 1.
 The guard checks resolved paths plus cwd ancestor device/inode identities.
 Bind-mount aliases of agent directories are unsupported and may escape
 detection; do not rely on the guard to protect such a setup. `rota retire --help`
 also describes this limit. Unreadable fd or maps details for an owned process
-refuse cleanup with its PID named; other users' processes are skipped.
+refuse cleanup with its PID named; other users' processes are skipped, and so
+is a process that has ended with all its threads. As root, `retire` needs a
+kernel whose `/proc/PID/status` has the `Kthread:` line, because kernel threads
+have no executable to inspect.
 Run retire after stopping work for the session; a scan cannot prevent a later
 build from starting.
 
