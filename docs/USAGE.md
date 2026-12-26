@@ -1323,8 +1323,8 @@ and the pane opt-out open a pane per selected file. Neovim also works in the
 package without Helix. Other files keep Yazi's default openers. A new tab must have its directory first: until then, Enter on
 a text file refuses with `choose-directory-first`.
 
-To find the file you're editing in Helix, add the normal-mode Alt+R binding
-to your Helix configuration. [Reveal the current file in Files](CONFIGURATION.md#reveal-the-current-file-in-files).
+In Eon's Helix, Alt+R in normal mode
+[shows the current file in Files](CONFIGURATION.md#reveal-the-current-file-in-files) by default.
 
 A new tab has no terminal until you choose its directory: it starts on quick
 search. Using a folder starts the tab's first terminal there and hides the

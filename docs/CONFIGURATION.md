@@ -2083,6 +2083,7 @@ Helix config:
 | `editor.cursor-shape.insert` | `"bar"` | `"block"` |
 | `editor.indent-guides.render` | `true` | `false` |
 | `editor.auto-reload.focus-gained` | `true` | `false` |
+| `keys.normal.A-r` | `":reveal-in-files"` | `"no_op"` |
 
 For example, `theme = "default"` restores the upstream theme, and
 `editor.soft-wrap.enable = false` turns wrapping off. Omitted settings keep the
@@ -2112,33 +2113,22 @@ directory.
 
 #### Reveal the current file in Files
 
-To bind Alt+R in normal mode, add these settings to your Eon Helix
-`config.toml`. If `[editor]` or `[keys.normal]` already exists, add the key
-under its existing table. Run `:config-reload` in Helix to load the settings.
+In Eon's Helix, press Alt+R in normal mode to open Files with the current file
+highlighted. No configuration is needed. Unsaved changes stay in the buffer.
+For a buffer without a filename, Helix shows `No file to reveal`. If the file
+does not exist on disk, it shows `No file on disk to reveal`.
+Outside Eon, it shows `Reveal works only inside Eon`. If a filter is active in
+Yazi, the file may stay hidden.
 
-```toml
-[editor]
-shell = ["/bin/sh", "-c", '''
-case "$1" in
-  "eon-files-reveal: "*)
-    file=${1#eon-files-reveal: }
-    if [ -d "$file" ]; then
-      printf '%s\n' 'Reveal in Files needs a file buffer.' >&2
-      exit 1
-    fi
-    exec eon files reveal -- "$file" >/dev/null
-    ;;
-  *) exec /bin/sh -c "$1" ;;
-esac
-''', "helix"]
+To turn off Alt+R, set `A-r = "no_op"` under `[keys.normal]` in your Helix
+`config.toml`. To use another key, add a binding such as `F8 = ":reveal-in-files"`
+in the same table. Run `:config-reload` to apply your changes. In Eon 0.2.0 and
+0.2.1, Helix accepts this binding but shows `no such command: 'reveal-in-files'`
+when you press F8.
 
-[keys.normal]
-A-r = ':sh eon-files-reveal: %{file_path_absolute}'
-```
-
-The recipe passes the absolute filename as one argument to `eon files reveal`.
-If you use a different shell for other Helix commands, keep it in the fallback
-line. Choose another key in `[keys.normal]` if you bind Alt+R in Eon.
+If you use the old shell recipe, it still works. To use the default instead,
+remove both its `A-r` line and its `shell` setting. If that wrapper called your
+own shell, set `shell` to that shell again.
 
 #### Syntax highlighting
 

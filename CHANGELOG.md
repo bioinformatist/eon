@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- In Eon's Helix, Alt+R in normal mode now shows the current file in Files
+  without any configuration. Your own Alt+R binding still takes precedence
+  (`eon-ktgvf`).
 - `eon import nova` reports a quoted name such as `"shell.program"` even beside
   the nested `shell.program`, and writes names that need quotes as TOML does.
   It reads only regular files up to 4 MiB, so a named pipe no longer hangs it.
