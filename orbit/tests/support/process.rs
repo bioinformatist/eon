@@ -1,5 +1,57 @@
 //! Native process and FIFO operations shared by the integration-test targets.
-use std::io;
+use std::{cell::RefCell, fs, io, os::unix::fs::MetadataExt, path::PathBuf, time::SystemTime};
+
+type Stamp = (u64, u64, u64, SystemTime);
+fn stamp(m: fs::Metadata) -> Stamp {
+    (m.dev(), m.ino(), m.len(), m.modified().unwrap())
+}
+
+thread_local! {
+    static HOST: RefCell<Option<(PathBuf, Stamp, fs::File)>> = const { RefCell::new(None) };
+}
+
+pub fn observe(pid: u32, _under_valgrind: bool) {
+    #[cfg(target_os = "linux")]
+    let image = if _under_valgrind {
+        // Under Valgrind /proc/PID/exe names the tool.
+        let maps = fs::read_to_string(format!("/proc/{pid}/maps")).unwrap();
+        let executable = |l: &&str| l.contains(" r-x") && l.ends_with("/eon-orbit");
+        let line = maps.lines().find(executable).expect("Orbit mapping");
+        PathBuf::from(&line[line.find('/').unwrap()..])
+    } else {
+        PathBuf::from(format!("/proc/{pid}/exe"))
+    };
+    #[cfg(target_os = "macos")]
+    let image = {
+        use std::os::unix::ffi::OsStringExt;
+        let mut buf = vec![0; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+        // SAFETY: buf is writable for its full reported capacity.
+        let n =
+            unsafe { libc::proc_pidpath(pid as i32, buf.as_mut_ptr().cast(), buf.len() as u32) };
+        assert!(n > 0, "proc_pidpath: {}", io::Error::last_os_error());
+        buf.truncate(n as usize);
+        PathBuf::from(std::ffi::OsString::from_vec(buf))
+    };
+    let file = fs::File::open(&image).expect("open live Orbit host");
+    let path = image.canonicalize().unwrap();
+    let id = stamp(file.metadata().unwrap());
+    HOST.with_borrow_mut(|host| match host {
+        Some((first, old, _)) => assert_eq!((&*first, *old), (&path, id), "Orbit host changed"),
+        None => *host = Some((path, id, file)),
+    });
+}
+
+pub fn finish(start: impl AsRef<std::path::Path>) {
+    let (path, id, file) = HOST.take().expect("no live Orbit host observed");
+    let mut hash = std::process::Command::new("sha256sum");
+    let sum = hash.stdin(file).output().unwrap();
+    assert!(sum.status.success());
+    let sha = std::str::from_utf8(&sum.stdout[..64]).unwrap();
+    let now = fs::metadata(&path).ok().map(stamp);
+    assert_eq!(now, Some(id), "Orbit host changed");
+    let (path, start) = (path.display(), start.as_ref().display());
+    println!("orbit host seen running: sha256={sha} path={path}; started as: {start}");
+}
 
 #[cfg(target_os = "macos")]
 pub fn bsd_info(pid: i32, include_zombies: bool) -> io::Result<libc::proc_bsdinfo> {

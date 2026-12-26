@@ -67,6 +67,7 @@ pub fn serial(name: &'static str, check: fn()) {
         }
     });
     check();
+    crate::native_process::finish(env::var_os("ORBIT_BIN").unwrap());
     drop(finished);
 }
 
@@ -1026,6 +1027,7 @@ impl Server {
                 && wait.iter().all(|file| file.exists())
                 && let Some(child) = pty_child(process.pid())
             {
+                crate::native_process::observe(process.pid() as u32, false);
                 return Self {
                     path,
                     child,

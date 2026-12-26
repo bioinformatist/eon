@@ -270,6 +270,7 @@ impl Client {
                 match read_message(&mut reader) {
                     Ok(ServerMessage::Attached) if !attached => attached = true,
                     Ok(ServerMessage::Frame(frame)) if attached => {
+                        observe(eon_process::peer_pid(reader.get_ref())?);
                         return Ok(Break(Self {
                             reader,
                             frame: *frame,
@@ -738,9 +739,19 @@ fn set_management_timeouts(stream: &UnixStream, path: &Path, read: Duration) -> 
     Ok(())
 }
 
+const ORBIT: &str = env!("CARGO_BIN_EXE_eon-orbit");
+
+fn observe(pid: u32) {
+    native_process::observe(pid, std::env::var_os("ORBIT_MEMCHECK").is_some());
+}
+
+fn finish() -> TestResult {
+    native_process::finish(ORBIT);
+    Ok(())
+}
+
 fn server_command() -> Command {
     eon_test_support::require_test_sandbox();
-    let binary = env!("CARGO_BIN_EXE_eon-orbit");
     let mut command = if let Some(valgrind) = std::env::var_os("ORBIT_MEMCHECK") {
         let mut command = Command::new(valgrind);
         command.args([
@@ -751,11 +762,11 @@ fn server_command() -> Command {
             "--track-fds=yes",
             "--error-exitcode=97",
             "--log-file=target/orbit-memcheck.%p.log",
-            binary,
+            ORBIT,
         ]);
         command
     } else {
-        Command::new(binary)
+        Command::new(ORBIT)
     };
     command
         .arg("serve")
@@ -1235,7 +1246,7 @@ fn default_colors_follow_independent_osc_updates_resets_and_reattachment() -> Te
     );
     drop(client);
     assert!(server.shutdown()?.success());
-    Ok(())
+    finish()
 }
 
 const PALETTE: &str = "000102,101112,202122,303132,404142,505152,606162,707172,808182,909192,a0a1a2,b0b1b2,c0c1c2,d0d1d2,e0e1e2,f0f1f2";
@@ -1275,7 +1286,7 @@ fn ansi_palette_launch_is_visible_and_survives_reattachment() -> TestResult {
     assert_eq!(second.frame.colors.palette[1], rgb(0x10, 0x11, 0x12));
     drop(second);
     assert!(server.shutdown()?.success());
-    Ok(())
+    finish()
 }
 
 #[test]
@@ -1326,7 +1337,10 @@ fn launch_rejects_invalid_color_values_before_starting_child() -> TestResult {
         assert_eq!(output.status.code(), Some(1), "{options:?}: {stderr}");
         assert_eq!(stderr, diagnostic, "{options:?}");
     }
-    Ok(())
+    let server = spawn_server(&invalid_socket)?;
+    drop(Client::attach(&invalid_socket)?);
+    server.shutdown()?;
+    finish()
 }
 
 #[test]
@@ -1363,7 +1377,7 @@ fn attachment_negotiation_and_races_recover_for_canonical_client() -> TestResult
     drop(Client::attach(&socket)?);
     assert_eq!(first.read(&mut [0; 1])?, 0);
     assert!(server.shutdown()?.success());
-    Ok(())
+    finish()
 }
 
 /// Titles the slow phase prints, each over 1 KB: about ten times what the
@@ -1545,7 +1559,7 @@ fn metadata_observer_streams_inactive_title_and_cwd_without_owning_input() -> Te
         shell_cpu.lines().next().unwrap_or_default(),
         reaped_children_cpu(),
     );
-    Ok(())
+    finish()
 }
 
 #[test]
@@ -1583,7 +1597,7 @@ fn pty_pressure_disconnect_ignores_stale_client_readiness() -> TestResult {
 
     let _second = Client::attach(&socket)?;
     assert!(server.shutdown()?.success());
-    Ok(())
+    finish()
 }
 
 /// A client that no longer reads but never stops writing holds up neither the
@@ -1670,7 +1684,7 @@ fn a_client_that_stops_reading_but_keeps_writing_is_detached() -> TestResult {
     if linux {
         Client::attach(&socket)?;
     }
-    Ok(())
+    finish()
 }
 
 #[test]
@@ -1723,7 +1737,7 @@ fn transient_pty_eio_recovers_when_the_live_child_reopens_the_terminal() -> Test
     client.paste("after-reopen\n")?;
     assert_eq!(wait_file_text(&input)?, "after-reopen");
     assert!(wait_bounded(&mut server)?.success());
-    Ok(())
+    finish()
 }
 
 #[test]
@@ -1753,12 +1767,13 @@ fn writing_descendant_cannot_hold_server_open_after_known_child_exit() -> TestRe
         descendant_pid,
         process_start_identity(descendant_pid)?,
     )));
+    observe(server.0.id());
     fs::write(&release, b"release")?;
 
     assert!(wait_bounded(&mut server)?.success());
     assert!(!socket.exists());
     wait_process_gone(descendant_pid)?;
-    Ok(())
+    finish()
 }
 
 #[test]
@@ -1857,7 +1872,7 @@ fn shell_survives_detach_and_one_client_reattaches() -> TestResult {
     assert!(wait_bounded(&mut server)?.success());
     assert!(!socket.exists());
     wait_process_gone(shell_pid)?;
-    Ok(())
+    finish()
 }
 
 #[test]
@@ -2012,7 +2027,7 @@ fn conformance_c9_selection_copy_is_authoritative_bounded_and_client_scoped() ->
     drop(second);
     assert!(wait_bounded(&mut server)?.success());
     assert!(!socket.exists());
-    Ok(())
+    finish()
 }
 
 #[test]
@@ -2221,7 +2236,7 @@ fn authoritative_viewport_survives_detach_and_slow_reader_pressure() -> TestResu
     drop(third);
     assert!(wait_bounded(&mut server)?.success());
     assert!(!socket.exists());
-    Ok(())
+    finish()
 }
 
 #[test]
@@ -2330,7 +2345,7 @@ fn conformance_c5_authoritative_input_modes_and_resize_survive_detach() -> TestR
     drop(second);
     assert!(wait_bounded(&mut server)?.success());
     assert!(!socket.exists());
-    Ok(())
+    finish()
 }
 
 #[test]
@@ -2409,7 +2424,7 @@ fn conformance_c2_parser_state_and_terminal_replies_survive_client_failure() -> 
     drop(second);
     assert!(wait_bounded(&mut server)?.success());
     assert!(!socket.exists());
-    Ok(())
+    finish()
 }
 
 #[test]
@@ -2474,7 +2489,7 @@ fn stale_socket_and_safe_signal_shutdown() -> TestResult {
     let _replacement = UnixListener::bind(&socket)?;
     assert!(replaced.shutdown()?.success());
     assert!(socket.exists(), "server removed a replacement socket");
-    Ok(())
+    finish()
 }
 
 #[test]
@@ -2500,9 +2515,10 @@ fn shutdown_hups_the_unreaped_direct_child() -> TestResult {
     );
 
     wait_file_text(&child_pid_file)?;
+    observe(server.0.id());
     assert!(server.shutdown()?.success());
     assert_eq!(fs::read_to_string(&hup_marker)?, "hup");
-    Ok(())
+    finish()
 }
 
 #[test]
@@ -2546,6 +2562,7 @@ fn shutdown_escalates_foreground_and_permits_a_detached_process() -> TestResult 
     let foreground_pid = wait_file_text(&foreground_pid_file)?.trim().parse()?;
     let detached_start = process_start_identity(detached_pid)?;
     let _detached_cleanup = ProcessCleanup(Some((detached_pid, detached_start)));
+    observe(server.0.id());
     assert_eq!(
         process_group_and_session(initial_pid)?,
         (initial_pid, initial_pid)
@@ -2557,7 +2574,7 @@ fn shutdown_escalates_foreground_and_permits_a_detached_process() -> TestResult 
     wait_process_gone(foreground_pid)?;
     assert!(process_identity_matches(detached_pid, detached_start));
     assert!(unrelated.0.try_wait()?.is_none());
-    Ok(())
+    finish()
 }
 
 #[test]
@@ -2632,7 +2649,7 @@ fn simultaneous_stale_socket_claim_has_one_reachable_owner() -> TestResult {
         assert!(wait_bounded(winner)?.success());
         assert!(!socket.exists());
     }
-    Ok(())
+    finish()
 }
 
 #[test]
@@ -2644,9 +2661,10 @@ fn signal_during_startup_removes_socket() -> TestResult {
         fs::symlink_metadata(&socket).map(Some)
     })?;
 
+    observe(server.0.id());
     assert!(server.shutdown()?.success());
     assert!(!socket.exists());
-    Ok(())
+    finish()
 }
 
 #[test]
@@ -2811,7 +2829,7 @@ fn managed_run_survives_launcher_loss_and_has_one_replacement_owner() -> TestRes
     assert!(!identity.management.path.is_empty());
     assert!(!PathBuf::from(std::ffi::OsString::from_vec(identity.management.path)).exists());
     assert!(record_path.exists());
-    Ok(())
+    finish()
 }
 
 #[test]
@@ -2844,6 +2862,7 @@ fn management_authority_negatives_fail_closed_without_stopping_session() -> Test
         ManagementRecord::Live(identity) => identity,
         record => return Err(format!("expected live management record, got {record:?}").into()),
     };
+    observe(server.0.id());
     let management_path = PathBuf::from(std::ffi::OsString::from_vec(
         identity.management.path.clone(),
     ));
@@ -2907,7 +2926,7 @@ fn management_authority_negatives_fail_closed_without_stopping_session() -> Test
     assert_eq!(tombstone.reason, TerminationReason::NaturalExit);
     assert_eq!(tombstone.outcome, ProcessOutcome::ExitCode(23));
     drop(replacement);
-    Ok(())
+    finish()
 }
 
 fn pty_window_size(terminal: &Path) -> TestResult<[u16; 4]> {
@@ -2969,7 +2988,7 @@ fn finish_deccolm(mut client: Client, server: Server) -> TestResult {
     }
     drop(client);
     assert_eq!(server.wait()?.code(), Some(7));
-    Ok(())
+    finish()
 }
 
 #[test]

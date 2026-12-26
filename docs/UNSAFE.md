@@ -54,7 +54,7 @@ only for tests.
 | `orbit/tests/lifecycle.rs` | none | mod native_process | Declares the shared process helpers. |
 | `orbit/tests/real_pty/job_control.rs` | 2 test blocks | fn block_escalation, fn relay_command | Block the escalation signal before `exec`, verify the command's signal mask, and set its dispositions and process groups in an isolated PTY. |
 | `orbit/tests/real_pty/main.rs` | none | mod native_process | Declares the shared process helpers. |
-| `orbit/tests/support/process.rs` | 5 test blocks | none | macOS libproc and `mkfifo`, `getrusage`, Linux `PTRACE_SEIZE`, and controlling-terminal setup before `exec`. |
+| `orbit/tests/support/process.rs` | 6 test blocks | none | macOS libproc and `mkfifo`, `getrusage`, Linux `PTRACE_SEIZE`, and controlling-terminal setup before `exec`. |
 | `eon/crates/eon/tests/process/mod.rs` | 4 test blocks | module | Session and terminal setup before `exec`, and macOS `proc_pidinfo(PROC_PIDTASKINFO)` and `sysctl` queries. |
 | `eon/crates/eon-boat/tests/slot.rs` | 1 test block | mod platform | Terminal setup before `exec`. |
 | `venus/tests/appkit_event_driver.rs` | 5 test blocks | in fn first_rect: 1 statement, in fn insert_text: 1 statement, in fn post_frame_did_change: 1 statement, in fn set_marked: 1 statement, in fn unmark: 1 statement | Proof-only AppKit `NSTextInputClient` protocol calls verified by `MainThreadMarker` and `TextInputClient` (`respondsToSelector:`) and posting `NSViewFrameDidChangeNotification` for `win.contentView()`. |

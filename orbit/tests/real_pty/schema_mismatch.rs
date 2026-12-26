@@ -19,6 +19,7 @@ pub fn run() {
         .expect("MISMATCHED_WORKER names a worker generated from another schema");
     symlink(worker, directory.join("eon-orbit-worker")).expect("link worker");
     let refused = run_unopened(&directory);
+    let _server = Server::start(&directory, std::path::Path::new("/bin/sh"), &[]);
 
     // The host refuses the worker with a message naming both schemas, before
     // it binds the socket or starts the child.

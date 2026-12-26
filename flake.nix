@@ -574,6 +574,7 @@
           # the real-PTY checks. This build sandbox lacks setsid, so eon-test
           # (nix/test-sandbox.nix) runs tests/lifecycle.rs with setsid from
           # util-linux pinned in nix/test-tools.nix.
+          # running_host_identity runs whole PTY checks and needs pgrep from eon-test.
           orbitPackage =
             assert ghostty.rev == "573c4a21e02311ae87844af26b6a7a179f82858e";
             assert bend.rev == "624dd9f4607cd29b0871a9b96d413bfb11e92f52";
@@ -603,6 +604,7 @@
                 "--test"
                 "real_pty"
               ];
+              checkFlags = [ "--skip=running_host_identity" ];
               nativeBuildInputs = [
                 pkgs.ncurses
                 pkgs.pkg-config

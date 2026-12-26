@@ -142,10 +142,24 @@ let
           // env
         )
         ''
-          timeout ${timeout} ${orbitPackage.tests}/libexec/real-pty --ignored --exact \
+          set -o pipefail
+          timeout ${timeout} ${orbitPackage.tests}/libexec/real-pty --ignored --exact --show-output \
             ${builtins.replaceStrings [ "-" ] [ "_" ] name} | tee test.log
           grep -q '^test result: ok. 1 passed;' test.log
-          touch "$out"
+          grep '^orbit host seen running: ' test.log > "$out"
+          test "$(wc -l < "$out")" -eq 1
+          host=${orbitPackage}/bin/eon-orbit
+          sum=$(sha256sum "$host")
+          expected="orbit host seen running: sha256=''${sum%% *} path=$host; started as: $ORBIT_BIN"
+          verify() { grep -Fxq "$expected"; }
+          verify < "$out"
+          if [[ "$ORBIT_BIN" != "$host" ]]; then
+            for wrong in "$(printf '%064d' 0)" "$(sha256sum "$ORBIT_BIN" | cut -d' ' -f1)"; do
+              bad=$(sed "s/sha256=[0-9a-f]*/sha256=$wrong/" "$out")
+              if verify <<< "$bad"; then exit 1; fi
+              echo "Rejected planted sha256=$wrong"
+            done
+          fi
         ''
     );
   # orbit-unreaped-stop checks Linux's ptrace stop, which macOS lacks.
@@ -296,6 +310,7 @@ let
       name = "client-embed";
       timeout = "60s";
       env.ORBIT_BASH = bash;
+      env.ORBIT_BIN = pkgs.writeShellScript "orbit-launch" ''exec ${orbitPackage}/bin/eon-orbit "$@"'';
     }
     {
       name = "visible-text";

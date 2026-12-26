@@ -155,6 +155,69 @@ checks!(
 );
 
 #[test]
+fn running_host_identity() {
+    use std::{env, fs, process::Command};
+    use support::{TempDir, executable};
+
+    eon_test_support::require_test_sandbox();
+    let dir = TempDir::new();
+    let launch = r#"#!/bin/sh
+case "$2" in */inner.sock) if [ -x "$0-inner" ]; then exec "$0-inner" "$@"; fi;; esac
+exec "$0-host" "$@"
+"#;
+    let launcher = executable(&dir, "run", launch);
+    executable(&dir, "eon-orbit", "#!/bin/sh\nexit 42\n");
+    let host = dir.join("run-host");
+    let path = format!("{}:{}", dir.display(), env::var("PATH").unwrap());
+    for (case, change) in [
+        ("delayed_output", ""),
+        ("delayed_output", "rm run-host"),
+        ("delayed_output", "mv new run-host"),
+        ("client_embed", ""),
+        ("client_embed", "different inner host"),
+    ] {
+        if !host.exists() {
+            fs::copy(env!("CARGO_BIN_EXE_eon-orbit"), &host).unwrap();
+        }
+        if change == "mv new run-host" {
+            fs::copy(&host, dir.join("new")).unwrap();
+        } else if change == "different inner host" {
+            fs::copy(&host, dir.join("run-inner")).unwrap();
+        }
+        let script = format!(
+            "#!{}\ncd \"$(dirname \"$0\")\"\ntrap '{change}' EXIT\n{}",
+            support::bash().display(),
+            include_str!("../delayed-output-shell.sh")
+        );
+        let shell = executable(&dir, "exit", &script);
+        let result = Command::new(env::current_exe().unwrap())
+            .args(["--ignored", "--exact", case, "--show-output"])
+            .env("ORBIT_BIN", &launcher)
+            .env("ORBIT_MEMCHECK", "unused-by-real-pty")
+            .env("DELAY_SHELL", shell)
+            .env("PATH", &path)
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&result.stdout);
+        assert_eq!(result.status.success(), change.is_empty(), "{change} {log}");
+        if change.is_empty() {
+            let sum = Command::new("sha256sum").arg(&host).output().unwrap();
+            let sha = std::str::from_utf8(&sum.stdout[..64]).unwrap();
+            let path = host.canonicalize().unwrap();
+            let (path, start) = (path.display(), launcher.display());
+            let expected = format!("sha256={sha} path={path}; started as: {start}");
+            let seen = log.lines().find(|l| l.starts_with("orbit host ")).unwrap();
+            assert!(seen.ends_with(&expected), "{log}");
+            if case == "client_embed" {
+                println!("{seen}");
+            }
+        } else {
+            assert!(log.contains("Orbit host changed"), "{log}");
+        }
+    }
+}
+
+#[test]
 #[ignore = "the embedder process that client_embed starts, which does nothing on its own"]
 fn orbit_client_embed_helper() {
     client_embed::helper();

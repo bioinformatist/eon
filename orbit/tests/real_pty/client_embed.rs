@@ -108,6 +108,7 @@ impl Session {
             session.child = pty_child(server).unwrap_or_default();
             session.child != 0
         });
+        crate::native_process::observe(server as u32, false);
         session
     }
 
@@ -309,9 +310,13 @@ fn attach_example_screen(typed: char, end: &str) {
     let (bash, pid) = (bash(), record.display());
     let shell = format!("#!{}\necho $PPID >'{pid}'\n{shell}\n", bash.display());
     executable(&directory, "bash", &shell);
-    let orbit = PathBuf::from(env::var_os("ORBIT_BIN").expect("ORBIT_BIN"));
+    // Resolve bare names on the original PATH, before this script and the fake bash.
+    let forward = r#"#!/bin/sh
+exec "$(PATH=${PATH#*:} command -v "$ORBIT_BIN")" "$@"
+"#;
+    executable(&directory, "eon-orbit", forward);
     let path = env::var_os("PATH").unwrap_or_default();
-    let first = [directory.to_path_buf(), orbit.parent().expect("bin").into()];
+    let first = [directory.to_path_buf()];
     let path = env::join_paths(first.into_iter().chain(env::split_paths(&path))).expect("PATH");
     let socket = directory.join("inner.sock");
     let example = env::current_exe().expect("the test executable");
