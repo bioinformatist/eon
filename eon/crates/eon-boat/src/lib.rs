@@ -237,6 +237,9 @@ impl Client {
         }
         let stdout = child.stdout.take().unwrap();
         let stderr = child.stderr.take().unwrap();
+        let (done, failed) = (AtomicBool::new(false), AtomicBool::new(false));
+        let stdout = Pipe(stdout.take(u64::MAX), &done, &failed, false);
+        let stderr = Pipe(stderr.take(u64::MAX), &done, &failed, false);
         std::thread::scope(|scope| {
             // A streamed call runs under its guard.
             let (stdout, stderr, guard) = match output {
@@ -252,28 +255,19 @@ impl Client {
                 ),
                 Output::Saved => unreachable!("a saved call is collected above"),
             };
-            let result: Result<u8, String> = loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => break Ok(exit_code(status)),
-                    Ok(None) => (),
-                    Err(_) => break Err("boat-client-wait".into()),
-                }
-                if let Err(reason) = guard.check(self) {
-                    break Err(reason);
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            };
-            if result.is_err() {
-                // This group belongs to our unreaped direct child, not a process-name match.
-                let _ = rustix::process::kill_process_group(
-                    rustix::process::Pid::from_raw(child.id() as i32).unwrap(),
-                    rustix::process::Signal::KILL,
-                );
-                let _ = child.wait();
+            let mut guarded = Ok(());
+            let status = eon_process::wait_streamed(child, attach::STEP, || {
+                guarded = guard.check(self);
+                guarded.is_err()
+            });
+            done.store(true, Ordering::Release);
+            let readers = stdout.join().and(stderr.join());
+            guarded?;
+            let status = status.map_err(|_| "boat-client-wait")?;
+            if readers.is_err() || failed.load(Ordering::Relaxed) {
+                return Err("boat-client-output".into());
             }
-            stdout.join().map_err(|_| "boat-client-output")?;
-            let _ = stderr.join();
-            Ok((result?, Vec::new()))
+            Ok((exit_code(status), Vec::new()))
         })
     }
 
@@ -314,6 +308,38 @@ fn status_ok(code: u8) -> Result<(), String> {
         Ok(())
     } else {
         Err("boat-command-failed".into())
+    }
+}
+
+/// Sole reader. Once the client ends, later helper writes cannot extend the snapshot.
+struct Pipe<'a, R>(io::Take<R>, &'a AtomicBool, &'a AtomicBool, bool);
+impl<R: Read + std::os::fd::AsFd> Read for Pipe<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        use rustix::event::{PollFd, PollFlags as Flags, Timespec, poll};
+        let Self(input, done, failed, nonblocking) = self;
+        let tick = Timespec::try_from(attach::STEP).unwrap();
+        let mut next = || loop {
+            if !*nonblocking {
+                rustix::io::ioctl_fionbio(input.get_ref(), true)?;
+                *nonblocking = true;
+            }
+            if done.load(Ordering::Acquire) {
+                if input.limit() == u64::MAX {
+                    input.set_limit(rustix::io::ioctl_fionread(input.get_ref())?);
+                }
+                return input.read(buf);
+            }
+            if poll(&mut [PollFd::new(input.get_ref(), Flags::IN)], Some(&tick))? != 0 {
+                return input.get_mut().read(buf);
+            }
+        };
+        loop {
+            match next() {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => (),
+                result => return result.inspect_err(|_| failed.store(true, Ordering::Relaxed)),
+            }
+        }
     }
 }
 
@@ -1955,6 +1981,26 @@ mod tests {
     use eon_test_support::poll_until;
     use rustix::process::Signal;
     use serde_json::json;
+
+    #[test]
+    fn finished_stream_drains_only_the_queued_tail() {
+        let (reader, mut writer) = io::pipe().unwrap();
+        let (done, failed) = (AtomicBool::new(true), AtomicBool::new(false));
+        let mut pipe = Pipe(reader.take(u64::MAX), &done, &failed, false);
+        writer.write_all(b"tail").unwrap();
+        let mut bytes = vec![0; 2];
+        pipe.read_exact(&mut bytes).unwrap();
+        writer.write_all(b"later").unwrap();
+        pipe.take(7).read_to_end(&mut bytes).unwrap();
+        assert_eq!(bytes, b"tail");
+        assert!(!failed.load(Ordering::Relaxed));
+
+        let directory = File::open("/").unwrap();
+        let done = AtomicBool::new(false);
+        let mut pipe = Pipe(directory.take(u64::MAX), &done, &failed, false);
+        assert!(pipe.read(&mut bytes).is_err());
+        assert!(failed.load(Ordering::Relaxed));
+    }
 
     /// In-process Boat for the timing tables: a virtual clock behind `now`/`pause` and a
     /// scripted provider behind `Client::invoke`. Without a `Sim`, both are the real ones.

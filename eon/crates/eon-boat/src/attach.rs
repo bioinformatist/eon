@@ -21,7 +21,7 @@ const HARD_CAP: u64 = 2 * 1024 * 1024;
 /// An attempt held this long resets the re-attach backoff.
 const HELD: Duration = Duration::from_secs(60);
 const BACKOFF_MAX: Duration = Duration::from_secs(30);
-const STEP: Duration = Duration::from_millis(100);
+pub(super) const STEP: Duration = Duration::from_millis(100);
 
 fn budget_safe(limits: &Value, client: &Client) -> bool {
     if !keep_going_off(limits) {
@@ -659,6 +659,150 @@ mod tests {
             Stream::new(sink(&sinks[0]), sink(&sinks[1]), sink(&sinks[2])),
             sinks,
         )
+    }
+
+    #[test]
+    fn streamed_client_exit_finishes_with_inherited_pipes() {
+        use std::os::unix::process::CommandExt;
+        use std::process::{Command, Stdio};
+
+        let mut wrong = Vec::new();
+        for (mode, group) in [
+            ("Attach", "group"),
+            ("Attach", "setsid"),
+            ("Log", "group"),
+            ("Log", "setsid"),
+            ("Guard", "group"),
+            ("Guard", "setsid"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let cwd = dir.path().to_owned();
+            let (hold, release) = io::pipe().unwrap();
+            let (_sim, _, _) = sim::scripted(move |_, _, _| {
+                let mut client = Command::new("python3");
+                client
+                    .current_dir(&cwd)
+                    .args([
+                        "-I",
+                        "-c",
+                        r#"
+import os, sys
+from pathlib import Path
+mode, group = sys.argv[1:]
+r, w = os.pipe()
+pid = os.fork()
+if not pid:
+    os.close(r)
+    if group == 'setsid':
+        os.setsid()
+    os.write(w, b'!')
+    os.read(0, 1)
+    Path('released').touch()
+    os._exit(0)
+os.close(w)
+assert os.read(r, 1) == b'!'
+if mode == 'Attach':
+    os.write(1, b'{"type":"stdout","data":"A' + b'x' * 131072 + b'"}\n')
+    os.write(1, b'{"type":"stderr","data":"B"}\n')
+    if group == 'group':
+        os.write(1, b'{"type":"error"}\n')
+    os.write(1, b'{"type":"exit"}')
+else:
+    os.write(1, b'raw')
+os.write(2, b'diag')
+Path('ready').write_text(str(pid))
+os.rename('ready', 'pid')
+if mode == 'Guard':
+    os.read(0, 1)
+os._exit(17 if mode == 'Attach' and group == 'group' else 0)
+"#,
+                        mode,
+                        group,
+                    ])
+                    .stdin(hold.try_clone().unwrap())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped())
+                    .process_group(0);
+                Reply::Spawn(client)
+            });
+            let client = Client::cleanup(crate::Machine::Large, 3600, false);
+            let guard = Guard::new(60);
+            let (mut stream, [_, out, err]) = stream();
+            stream.data(0, b"A");
+            stream.reattach();
+            let (evidence, _file) = evidence();
+            let mut attempt = Attempt::default();
+            let log = dir.path().join("log");
+            let raw = File::create(&log).unwrap();
+            let output = if mode == "Attach" {
+                Output::Attach(&mut stream, &evidence, &guard, &mut attempt)
+            } else {
+                Output::Log(&raw, &guard)
+            };
+            // Only the watchdog releases a stuck invocation. A surviving helper
+            // records that it saw EOF on stdin before closing the inherited pipes.
+            let bound = Duration::from_secs(20);
+            let (done, finished) = mpsc::channel::<()>();
+            let watchdog = std::thread::spawn(move || {
+                let timeout = finished.recv_timeout(bound) == Err(mpsc::RecvTimeoutError::Timeout);
+                drop(release);
+                timeout
+            });
+            let pid = dir.path().join("pid");
+            let result = std::thread::scope(|scope| {
+                if mode == "Guard" {
+                    scope.spawn(|| {
+                        eon_test_support::poll_until("client ready", bound, |_| fs::metadata(&pid))
+                            .unwrap();
+                        guard.give_up("x".into());
+                    });
+                }
+                client.invoke(true, &["exec", "bx_test", "--attach", "7"], output)
+            });
+            drop(done);
+            let timeout = watchdog.join().unwrap();
+            let pid = fs::read_to_string(pid).unwrap().parse().unwrap();
+            let gone = eon_test_support::poll_until("helper exit", Duration::from_secs(5), |_| {
+                match eon_process::process_info(pid) {
+                    Ok(None) => Ok(()),
+                    Ok(Some(info)) if info.ended => Ok(()),
+                    _ => Err("helper still alive or unobservable"),
+                }
+            });
+            let released = dir.path().join("released").exists();
+            let output_ok = if mode == "Attach" {
+                let tail = "x".repeat(131072);
+                out.text() == format!("A{tail}")
+                    && err.text().ends_with("\nB")
+                    && stream.delivered == [131073, 1]
+                    && sim::terminal().text() == "diag"
+                    && attempt.exit_frame
+                    && attempt.error_frame == (group == "group")
+            } else {
+                matches!(
+                    fs::read_to_string(log).unwrap().as_str(),
+                    "rawdiag" | "diagraw"
+                )
+            };
+            let expected = match (mode, group) {
+                ("Guard", _) => Err("x".to_owned()),
+                ("Attach", "group") => Ok((17, Vec::new())),
+                _ => Ok((0, Vec::new())),
+            };
+            let reason = if timeout {
+                "hung"
+            } else if gone.is_err() || released != (group == "setsid") {
+                "helper"
+            } else if !output_ok {
+                "output"
+            } else if result != expected {
+                "status"
+            } else {
+                continue;
+            };
+            wrong.push(format!("{mode}/{group} {reason}"));
+        }
+        assert!(wrong.is_empty(), "{wrong:?}");
     }
 
     #[test]

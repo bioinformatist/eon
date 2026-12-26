@@ -117,6 +117,21 @@ pub fn collect(mut child: Child, limits: &Limits) -> Result<Output, Error> {
     })
 }
 
+/// Stop the streamed child's group on exit or cancellation before reaping the leader.
+/// The child must lead its own group and the caller must be its only waiter (as in [`collect`]).
+pub fn wait_streamed(
+    mut child: Child,
+    tick: Duration,
+    mut cancel: impl FnMut() -> bool,
+) -> io::Result<std::process::ExitStatus> {
+    let mut leader = Leader(Some(Pid::from_child(&child)));
+    while leader.exited()?.is_none() && !cancel() {
+        std::thread::sleep(tick);
+    }
+    leader.signal(Signal::KILL);
+    leader.settle(REAP).and_then(|()| child.wait())
+}
+
 /// The unreaped child's PID, until a check of it fails: after that it is never trusted again.
 struct Leader(Option<Pid>);
 

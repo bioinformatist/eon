@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- A Boat run no longer hangs, with its VM still up, when a process left behind by
+  the local `boat` command keeps the run's output open (`eon-n149m`, EON-C43).
 - An option error after `--json` is printed as JSON again where words in a help
   note, or `eon eon --dir --json`, made it plain text (`eon-h1hma`,
   `eon-r5x9r`, EON-C10).
