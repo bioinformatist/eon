@@ -10,6 +10,14 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- For plain local runs without a terminal, `rota slot run` and
+  `eon agent slot run` now forward TERM, INT and HUP to the command and
+  adopted children and hold the slot until they exit. This requires
+  `/dev/tty` to fail with `ENXIO`, no terminal on any standard stream and
+  a wrapper able to supervise its own children. The first handled signal
+  sets the exit code to 128 plus its number. A signal sent only to the
+  wrapper in a terminal (`eon-gnb9g`), or KILL sent to the wrapper
+  (`eon-a66un`), can still leave the command running after release (`eon-unoxy`).
 - A late answer to a scroll no longer disconnects the pane after a copy, key or
   selection was refused while a program held its output. In a rare case at the
   end of a selection the pane reconnects by itself instead. That selection is

@@ -215,6 +215,33 @@ its exit status, or 128 plus the signal that ended it. If rota cannot register
 a ticket, it exits 3 and prints
 the queue directory that needs write access.
 
+For a plain local run without a terminal, send TERM, INT or HUP to the
+wrapper to stop the job. This applies when opening `/dev/tty` fails with
+`ENXIO` and none of the three standard streams is a terminal. The wrapper
+checks for cancellation just before spawning. A signal during launch can
+reach the command only after it starts. The first signal the wrapper handles
+sets the exit code to 128 plus its number. A signal after the final check
+before logging the exit takes effect after unlock and leaves that record intact.
+Signals the wrapper inherited as ignored or blocked, such as HUP under
+`nohup`, do not trigger a stop.
+
+The wrapper signals its command and any children it adopts, even in another
+session. A waiting shell can delay delivery to its children until it exits.
+Signalling the whole process group, as `timeout` can do, may deliver the
+signal twice to the command (directly and through the wrapper), cutting
+short cleanup in programs that exit immediately on a second signal.
+A stop also ends a server that the job itself started. A stop can take up
+to 60 seconds before the wrapper sends KILL. Wait longer than that before
+sending KILL to the wrapper itself. The wrapper keeps waiting and reports
+children still present five seconds after KILL when stderr is writable.
+A job running as another user may hold the slot until it ends on its own.
+
+With a terminal, or when the wrapper cannot safely supervise (for example,
+it already has children or cannot read its own child list), the wrapper
+still waits only for the command. Signalling just the wrapper in those
+cases, or killing it with KILL in any case, can leave work running in a
+released slot.
+
 `rota slot ls` lists holders by slot and waiters by priority and arrival time.
 The JSON form returns `holders` and `waiters` arrays. Each waiter has a
 `slots` array with its current eligibility. An empty array means quiet policy
@@ -229,8 +256,9 @@ non-blocking lock, so neither limit applies to them. Waiters in a configured
 `slots.legacy_dir` queue are checked by PID through `/proc`, so they do not
 depend on the device match but still need the host PID namespace. Listing works
 with read-only state and exits 1 if the lock table cannot be read. Slot locks
-stay with the rota wrapper and close on exec. A descendant that outlives the
-command cannot retain a slot lock.
+stay with the rota wrapper and close on exec. On normal exit, background
+children do not keep the slot. During a supervised stop the wrapper holds
+the slot until the command and all adopted children are gone.
 
 Fleet/experimental quiet-slot scheduling lives under `slot quiet` (Linux-only,
 hidden from user `--help`; chosen inside `eon-agent` over external Python/shell

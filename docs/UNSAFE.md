@@ -43,7 +43,7 @@ only for tests.
 | `eon/crates/eon-process/src/lib.rs` | none | mod platform | Declares the process-helper crate's platform module. |
 | `eon/crates/eon-process/src/platform.rs` | 5 blocks | none | A parent-death signal set up before `exec`, which needs `pre_exec`. Unix peer credentials (Linux `SO_PEERCRED` preserving PID 0 because rustix's safe types cannot hold PID 0; macOS `LOCAL_PEERPID` and `getpeereid`) and macOS process info (`proc_pidinfo(PROC_PIDTBSDINFO)`). |
 | `eon/crates/eon-agent/src/lib.rs` | none | mod platform | Declares rota's platform module. |
-| `eon/crates/eon-agent/src/platform.rs` | 10 blocks | none | Signal handlers, and terminal foreground setup and a nice level before `exec`. A `close` that reports its error. An effective-ID access check on Linux older than 5.8. `pidfd_send_signal` for signal 0 and realtime signals. |
+| `eon/crates/eon-agent/src/platform.rs` | 14 blocks | none | Signal handlers, masking and waiting for slot cancellation, restoring inherited signal state in the child and wrapper, and terminal foreground setup and a nice level before `exec`. A `close` that reports its error. An effective-ID access check on Linux older than 5.8. `pidfd_send_signal` for signal 0 and realtime signals. |
 | `venus/src/system.rs` | 8 blocks | fn cpu_load, fn cpu_name, fn load_average, fn memory, fn per_cpu_load, fn port | macOS Mach and sysctl calls for the bar's CPU and memory readings. |
 | `launcher/src/bin/eon-macos-launcher.rs` | 1 extern block | extern block | Declares the C library's `getuid` and `kill` as safe functions: they take and return only integers. |
 

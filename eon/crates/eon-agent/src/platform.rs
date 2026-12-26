@@ -25,6 +25,80 @@ pub(crate) fn install_run_signals() {
     }
 }
 
+pub(crate) struct SlotSignals {
+    set: libc::sigset_t,
+    mask: libc::sigset_t,
+    child: libc::sigaction,
+    previous: Option<Pid>,
+    pub(crate) first: Option<Signal>,
+}
+
+impl SlotSignals {
+    pub(crate) fn block() -> Option<Self> {
+        use std::mem::zeroed;
+        use std::ptr::{null, null_mut};
+        let ok = |rc| (rc == 0).then_some(());
+        // SAFETY: single thread, valid signals and zero-initialized Linux buffers.
+        unsafe {
+            let (mut mask, mut child) = (zeroed(), zeroed());
+            ok(libc::sigprocmask(libc::SIG_BLOCK, null(), &mut mask))?;
+            ok(libc::sigaction(libc::SIGCHLD, null(), &mut child))?;
+            let mut s = Self {
+                mask,
+                child,
+                set: zeroed(),
+                first: None,
+                previous: rustix::process::child_subreaper().ok()?,
+            };
+            let mut action: libc::sigaction = zeroed();
+            libc::sigaddset(&mut s.set, libc::SIGCHLD);
+            for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+                ok(libc::sigaction(sig, null(), &mut action))?;
+                if action.sa_sigaction != libc::SIG_IGN && libc::sigismember(&s.mask, sig) == 0 {
+                    libc::sigaddset(&mut s.set, sig);
+                }
+            }
+            ok(libc::sigprocmask(libc::SIG_BLOCK, &s.set, null_mut()))?;
+            ok(libc::sigaction(libc::SIGCHLD, &zeroed(), null_mut()))?;
+            rustix::process::set_child_subreaper(Some(Pid::INIT)).ok()?;
+            Some(s)
+        }
+    }
+
+    pub(crate) fn next(&self, nanos: Option<libc::c_long>) -> Option<Signal> {
+        let timeout = nanos.map(|tv_nsec| libc::timespec { tv_sec: 0, tv_nsec });
+        let limit = timeout.as_ref().map_or(std::ptr::null(), |t| t);
+        // SAFETY: blocked signals and live timeout (null waits indefinitely on Linux).
+        let sig = unsafe { libc::sigtimedwait(&self.set, std::ptr::null_mut(), limit) };
+        Signal::from_named_raw(sig).filter(|s| *s != Signal::CHILD)
+    }
+
+    pub(crate) fn on_exec(&self, cmd: &mut Command) {
+        let (mask, child) = (self.mask, self.child);
+        // SAFETY: the copied state outlives fork and restore is async-signal-safe.
+        unsafe { cmd.pre_exec(move || Self::restore(&mask, &child)) };
+    }
+
+    fn restore(mask: &libc::sigset_t, child: &libc::sigaction) -> io::Result<()> {
+        use std::ptr::null_mut;
+        // SAFETY: restore saved action and mask from live input buffers.
+        unsafe {
+            let rc = libc::sigaction(libc::SIGCHLD, child, null_mut());
+            let mask_rc = libc::sigprocmask(libc::SIG_SETMASK, mask, null_mut());
+            (rc == 0 && mask_rc == 0)
+                .then_some(())
+                .ok_or_else(io::Error::last_os_error)
+        }
+    }
+}
+
+impl Drop for SlotSignals {
+    fn drop(&mut self) {
+        let _ = rustix::process::set_child_subreaper(self.previous);
+        let _ = Self::restore(&self.mask, &self.child);
+    }
+}
+
 pub(crate) struct RouteSignals(Vec<(i32, libc::sighandler_t)>);
 
 impl RouteSignals {

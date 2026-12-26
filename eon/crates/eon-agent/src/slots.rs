@@ -1,6 +1,7 @@
 pub(crate) mod delegate;
 mod legacy;
 pub(crate) mod load_repro;
+mod local;
 pub(crate) mod memory;
 pub mod private;
 pub(crate) mod quiet;
@@ -22,12 +23,12 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::{self, Command};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::{self, Command, ExitStatus};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Nanoseconds per second, the unit of [`now_ns`].
 pub const SECOND: u64 = 1_000_000_000;
@@ -989,6 +990,7 @@ fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Fail
         .map_or(Duration::from_secs(5), Duration::from_millis);
     let mut source: Option<Value> = None;
     let mut observed = initial_limit;
+    let mut local = None;
     let (holder, slot_lock, holder_lock) = loop {
         let limit = memory.limit();
         let limit_changed = limit != observed;
@@ -1144,6 +1146,9 @@ fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Fail
                     ticket,
                 };
                 let path = slots.holder_path(slot);
+                if slots.route.is_none() || !holder.ticket.routed() {
+                    local = local::arm();
+                }
                 let record =
                     serde_json::to_vec(&holder).map_err(|e| slots.failure(&holder.ticket, e))?;
                 let holder_lock = (|| {
@@ -1175,18 +1180,19 @@ fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Fail
         slots.program
     );
     let mut child = command(slots.config, options, slot, &nesting_token);
-    let status = source
+    let mut status = source
         .as_ref()
         .map_or(Ok(()), |source| {
             verify(slots.route, source).map_err(|e| (125, e))
         })
         .and_then(|()| {
             let fallback = holder.ticket.fallback();
-            match (&fallback, slots.route) {
-                (Some(fallback), Some(route)) if fallback.kind.routed() => route.run_local(Local {
+            match (&fallback, slots.route, &mut local) {
+                (_, _, Some(signals)) => signals.run(&mut child),
+                (Some(f), Some(route), _) if f.kind.routed() => route.run_local(Local {
                     root: &slots.root,
                     command: &mut child,
-                    fallback: Some(fallback),
+                    fallback: Some(f),
                     source: source.as_ref(),
                     program: slots.program,
                 }),
@@ -1203,7 +1209,22 @@ fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Fail
             })
         });
     let cleanup = (|| {
-        let _queue = slots.queue_lock(Access::Create)?;
+        let _queue = loop {
+            let Some(signals) = &mut local else {
+                break slots.queue_lock(Access::Create)?;
+            };
+            let queue = private::lockfile(&slots.queue.join(".lock"), Access::Create, true);
+            let held = match &queue {
+                Ok(Some(file)) => private::lock(file, Some(Duration::from_millis(100))),
+                _ => Ok(true),
+            };
+            if let Some(sig) = signals.next(Some(0)) {
+                drop(queue);
+                status = Ok(exit_code(signals.stop(sig)));
+            } else if held? {
+                break queue?;
+            }
+        };
         slots.log(
             "exit",
             &holder.ticket,

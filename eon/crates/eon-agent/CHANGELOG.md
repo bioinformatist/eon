@@ -5,6 +5,14 @@ see.
 
 ## Unreleased
 
+- Without a terminal, `rota slot run` now forwards TERM, INT and HUP to
+  the command and adopted children and holds the slot until they exit
+  (`eon-unoxy`). This requires `ENXIO` opening `/dev/tty`, no terminal on
+  any standard stream and a wrapper able to supervise its own children.
+  Allow 60 seconds for cleanup before escalation to KILL. Signalling only
+  the wrapper in a terminal (`eon-gnb9g`) or sending KILL to the wrapper
+  (`eon-a66un`) can still leave work running after the slot is released.
+
 - `retire` no longer refuses because an unrelated process has mapped an io_uring
   or has a name that is not valid UTF-8, or, as root, because of kernel threads
   if `/proc/PID/status` has the `Kthread:` line. When it cannot inspect a process

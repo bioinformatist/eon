@@ -36,7 +36,7 @@ toml = { version = "=1.1.4", default-features = false, features = ["parse", "ser
 tempfile = "=3.27.0"
 libc = "=0.2.189"
 time = { version = "=0.3.55", default-features = false, features = ["parsing"] }
-rustix = { version = "=1.1.4", default-features = false, features = ["fs", "param", "process", "rand", "std", "termios", "time", "use-libc-auxv"] }
+rustix = { version = "=1.1.4", default-features = false, features = ["event", "fs", "param", "process", "rand", "std", "termios", "time", "use-libc-auxv"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 rustix = { version = "=1.1.4", default-features = false, features = ["mount"] }
