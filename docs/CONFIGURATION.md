@@ -2189,7 +2189,10 @@ replaces this pair. With neither, Eon discovers the invoking installation;
 inside an Eon terminal, package update modes first run the external `eon`
 selected by absolute PATH entries, skipping Eon's internal command directories.
 That CLI validates its own installation, even when it selects a newer build
-than the window. Without an external launcher, configure or name the target.
+than the window. Without an external launcher, add the launcher's absolute
+directory to PATH, update a Nix profile install with
+`nix profile upgrade --refresh ENTRY`, or use `--prefix` or
+`updates.bundle_prefix` for a direct install.
 An incomplete pair, a relative profile, a `nix_profile` path containing `..`,
 or an empty name fails without mutation.
 `updates.bundle_prefix`, also unset, selects an existing absolute installer-owned

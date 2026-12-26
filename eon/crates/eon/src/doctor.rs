@@ -642,7 +642,7 @@ fn update_check(route: &LocalUpdate) -> Check {
         LocalUpdate::NoExternalLauncher => Check::warn(
             id,
             "Could not select an external Eon launcher for maintenance.",
-            "Put the installed Eon launcher on PATH or configure the [updates] target in config.toml.",
+            "Put the installed Eon launcher on PATH. Update a Nix profile install with nix profile upgrade --refresh ENTRY, or set updates.bundle_prefix in config.toml for a direct install.",
         ),
         LocalUpdate::ConfigurationUnknown => Check::warn(
             id,

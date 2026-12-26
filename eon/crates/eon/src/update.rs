@@ -117,10 +117,11 @@ pub(crate) fn run(arguments: &[OsString], invoked: Build) -> u8 {
             report.capability = Capability {
                 install: false,
                 reason: Some(code),
-                next_step: Some(message),
+                next_step: Some(message.clone()),
             };
             if request.operation == Some("install") {
                 report.outcome = "refused";
+                report.error.as_mut().unwrap().next_step = Some(message);
             } else {
                 report.outcome = "checked";
                 report.error = None;
@@ -207,17 +208,17 @@ pub(crate) fn run(arguments: &[OsString], invoked: Build) -> u8 {
     print_report(&report, request.json)
 }
 
-/// EON-C37's notice. It names the profile link that Install gives Nix, because Nix
-/// replaces an alias such as `~/.nix-profile` instead of following it.
+/// EON-C37's notice. It names the profile link that Install gives Nix, or `/ABS/PROFILE`
+/// when there is no profile link or the path is not UTF-8, because Nix replaces aliases.
 fn warn_deprecated(report: &Report) {
-    if let Some(entry) = &report.snapshot
+    if let Some(target) = &report.target
         && report.install_kind == "nix-profile"
     {
         eprintln!(
             "eon update: Nix profile support is deprecated and will be removed in a later \
              release. Update with Nix instead: nix profile upgrade --profile {} --refresh {}",
-            shell_word(&entry.location.to_string_lossy()),
-            shell_word(&entry.element.name)
+            report.profile_word(),
+            shell_word(&target.entry)
         );
     }
 }
@@ -258,7 +259,7 @@ fn handoff(arguments: &[OsString], places: &Places) -> Result<(), Trouble> {
     {
         return Ok(());
     }
-    let manual = "Configure an update target, name --profile /ABS/PROFILE --entry ENTRY or --prefix /ABS/PREFIX, or add its absolute launcher directory to PATH";
+    let manual = "Add the installed launcher's absolute directory to PATH. Update a Nix profile install with nix profile upgrade --refresh ENTRY, or use --prefix /ABS/PREFIX or updates.bundle_prefix for a direct install";
     let launcher = maintenance_launcher(process_external_launcher)
         .map_err(|reason| ("install-ambiguous", format!("{reason}. {manual}.")))?;
     let mut command = Command::new(&launcher);
@@ -1379,6 +1380,10 @@ impl Report {
         }
     }
 
+    fn profile_word(&self) -> String {
+        shell_path(self.snapshot.as_ref().map(|entry| entry.location.as_path()))
+    }
+
     fn status(&self) -> u8 {
         if self.outcome == "refused" {
             return 4;
@@ -1657,6 +1662,10 @@ fn json_path(path: &Path) -> Value {
     }
 }
 
+fn shell_path(path: Option<&Path>) -> String {
+    shell_word(path.and_then(Path::to_str).unwrap_or("/ABS/PROFILE"))
+}
+
 /// Quotes `word` for a POSIX shell when it needs it.
 fn shell_word(word: &str) -> String {
     if !word.is_empty()
@@ -1912,11 +1921,10 @@ fn inspect_route(
     if invoked_here && proved {
         report.invoked.as_mut().unwrap().revision = source.revision.clone();
     }
-    let profile_word = shell_word(&profile.to_string_lossy());
+    let profile_word = shell_path(Some(&profile));
     let entry_word = shell_word(&element.name);
     // Nix replaces an alias such as `~/.nix-profile`, so its commands name the link itself.
-    let link = report.snapshot.as_ref().map(|it| &*it.location);
-    let link_word = shell_word(&link.unwrap_or(Path::new("/ABS/PROFILE")).to_string_lossy());
+    let link_word = report.profile_word();
     let follows = matches!(source.policy, "main" | "edge") && product.is_some();
     report.capability = if matches!(source.policy, "tag" | "commit") {
         let package_selector = if product == Some("no-helix") {
@@ -1968,14 +1976,22 @@ fn inspect_route(
                 "Choose an active entry that supplies this profile's selected eon launcher.".into(),
             ),
         }
-    } else if !writable(&profile) {
+    } else if report.snapshot.is_none() || !writable(&profile) {
+        let next_step = if report.snapshot.is_none() {
+            format!(
+                "Eon could not capture a profile snapshot for {}. If it is one Nix generation or an alias to one, select the profile itself",
+                profile.display()
+            )
+        } else {
+            format!(
+                "You cannot change {}; update it as the user who owns it",
+                profile.display()
+            )
+        };
         Capability {
             install: false,
             reason: Some("target-unwritable"),
-            next_step: Some(format!(
-                "You cannot change {}; update it as the user who owns it",
-                profile.display()
-            )),
+            next_step: Some(next_step),
         }
     } else {
         Capability {
@@ -2532,19 +2548,21 @@ fn profile_location(profile: &Path) -> std::io::Result<PathBuf> {
         let name = link
             .file_name()
             .ok_or_else(|| std::io::Error::other("profile has no name"))?;
-        let location = fs::canonicalize(directory)?.join(name);
-        let target = fs::read_link(&location)?;
-        let target = location.parent().unwrap().join(target);
-        if target
+        let directory = fs::canonicalize(directory)?;
+        let location = directory.join(name);
+        let target = directory.join(fs::read_link(&location)?);
+        let own_generation = target
             .file_name()
-            .and_then(OsStr::to_str)
-            .is_some_and(|name| {
-                name.strip_suffix("-link")
-                    .and_then(|name| name.rsplit_once('-'))
-                    .is_some_and(|(_, number)| {
-                        !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit())
-                    })
-            })
+            .and_then(|target| target.as_bytes().strip_prefix(name.as_bytes()))
+            .and_then(|rest| rest.strip_prefix(b"-"))
+            .and_then(|rest| rest.strip_suffix(b"-link"))
+            .is_some_and(|number| !number.is_empty() && number.iter().all(u8::is_ascii_digit));
+        if own_generation
+            && target
+                .parent()
+                .and_then(|parent| fs::canonicalize(parent).ok())
+                .as_deref()
+                == Some(directory.as_path())
         {
             return Ok(location);
         }
@@ -3051,6 +3069,62 @@ mod tests {
         assert!(exact_entry("eon+x"));
         assert!(exact_entry("EON"));
         assert!(profile_location(Path::new("/tmp/..")).is_err());
+    }
+
+    #[test]
+    fn profile_location_requires_a_links_own_generation() {
+        let tree = Tree::new();
+        let product = tree.package("eon", receipt(Some(OLD), BUILD));
+        tree.home_profile(&product);
+        for name in ["per-user/me", "home/replaced", "profiles/my-profile"] {
+            let path = tree.profile(&tree.0.join(name), &product);
+            assert_eq!(profile_location(&path).unwrap(), path, "{name}");
+        }
+        symlink("../store/env-profile", tree.0.join("profiles/dot-2-link")).unwrap();
+        assert_eq!(
+            profile_location(&tree.0.join("home/.nix-profile")).unwrap(),
+            tree.0.join("profiles/profile")
+        );
+        for (link, target, expected) in [
+            ("home/rel", "../profiles/profile", Some("profiles/profile")),
+            ("profiles/dot", "./dot-2-link", Some("profiles/dot")),
+            ("home/pin", "../profiles/profile-1-link", None),
+            ("profiles/pin", "profile-1-link", None),
+            ("home/profile", "../profiles/profile-1-link", None),
+        ] {
+            let path = tree.0.join(link);
+            symlink(target, &path).unwrap();
+            assert_eq!(
+                profile_location(&path).ok(),
+                expected.map(|p| tree.0.join(p)),
+                "{link}"
+            );
+        }
+        assert!(profile_location(&tree.0.join("profiles/profile-1-link")).is_err());
+        // Non-UTF-8 profile paths use /ABS/PROFILE in printed commands (APFS returns EILSEQ).
+        let raw_gen = tree.0.join(OsStr::from_bytes(b"profiles/p\xff-1-link"));
+        assert_eq!(shell_path(Some(&raw_gen)), "/ABS/PROFILE");
+        if let Err(error) = symlink("../store/env-profile", &raw_gen) {
+            assert_eq!(error.raw_os_error(), Some(libc::EILSEQ), "{error}");
+            return;
+        }
+        let raw = tree.0.join(OsStr::from_bytes(b"profiles/p\xff"));
+        symlink(OsStr::from_bytes(b"p\xff-1-link"), &raw).unwrap();
+        assert_eq!(profile_location(&raw).unwrap(), raw);
+        let selector = Selector {
+            profile: raw.clone(),
+            entry: "eon".into(),
+        };
+        let list = edge_listing(&product, "github:eonterm/eon/edge", ATTRIBUTE);
+        let fake = Fake {
+            listings: [(raw, list)].into(),
+            ..Fake::default()
+        };
+        let places = tree.places(&product.join("bin/eon"));
+        let report = inspect(Some(&selector), invoked(), &places, &fake, at(0));
+        assert_eq!(report.profile_word(), "/ABS/PROFILE");
+        let cmd = "run eon update --install --profile /ABS/PROFILE --entry eon";
+        assert_eq!(report.capability.next_step.as_deref(), Some(cmd));
     }
 
     #[test]
@@ -3605,16 +3679,26 @@ mod tests {
                     profile: tree.0.join("profiles/profile-1-link"),
                     entry: "eon".into(),
                 };
+                let pin = tree.0.join("home/pin");
+                symlink(&generation.profile, &pin).unwrap();
+                let alias = Selector {
+                    profile: pin,
+                    entry: "eon".into(),
+                };
                 let fake = Fake {
-                    listings: [&profile, &generation.profile]
+                    listings: [&profile, &generation.profile, &alias.profile]
                         .map(|path| (path.clone(), edge_listing(&product, original, attribute)))
                         .into(),
                     ..Fake::default()
                 };
                 let places = tree.places(&profile.join("bin/eon"));
-                // Nix commands name the link behind an alias; one generation has no such link.
+                // Nix commands name the link behind an alias. A single generation or an alias to it has no such link.
                 let link = tree.0.join("profiles/profile").display().to_string();
-                for (selector, named) in [(None, &*link), (Some(&generation), "/ABS/PROFILE")] {
+                for (selector, named) in [
+                    (None, &*link),
+                    (Some(&generation), "/ABS/PROFILE"),
+                    (Some(&alias), "/ABS/PROFILE"),
+                ] {
                     let report = check(selector, invoked(), &places, &fake, at(0));
                     assert_eq!(report.status(), 0);
                     assert_eq!(report.source.as_ref().unwrap().policy, policy);
@@ -3952,6 +4036,8 @@ mod tests {
         let report = check(None, invoked(), &places, &fake, at(0));
         mode(0o755);
         assert_eq!(report.capability.reason, Some("target-unwritable"));
+        let next = report.capability.next_step.as_deref().unwrap();
+        assert!(next.contains("update it as the user who owns it"), "{next}");
         assert_eq!(report.availability.state, "current");
     }
 

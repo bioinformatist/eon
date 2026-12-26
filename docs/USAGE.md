@@ -393,12 +393,13 @@ object (EON-C41). It checks only when you run it.
   and empty or relative PATH entries. That installation may select a newer
   build than the window. Explicit CLI or configured targets take precedence.
   Ambiguous ownership still refuses and names the candidate entries.
-- If PATH has no external launcher, configure the update target or name it:
-  `eon update --check --profile ~/.nix-profile --entry eon` (deprecated), with
-  absolute paths. This can happen with macOS Dock launches because launchd's PATH may
-  omit your profile's `bin`; adding its absolute directory to PATH is another
-  option. This route has no native macOS installed proof. `nix run` and local
-  builds still belong to no installation unless you name a managed target.
+- If PATH has no external launcher, add the launcher's absolute directory to
+  PATH. You can also update a Nix profile install with
+  `nix profile upgrade --refresh ENTRY`, or use `--prefix` or
+  `updates.bundle_prefix` for a direct install. This can happen with macOS
+  Dock launches because launchd's PATH may omit your profile's `bin`. This
+  route has no native macOS installed proof. `nix run` and local builds still
+  belong to no installation unless you name a managed target.
 
 For an installer-owned Linux prefix, use `eon update --check --prefix /ABS/PREFIX`
 or run the selected prefix's `bin/eon update --check`. This discovers published

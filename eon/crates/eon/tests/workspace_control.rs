@@ -2215,6 +2215,7 @@ fn doctor_verifies_the_calling_build_and_keeps_update_target_separate() {
     let session_bin = root.join("package/libexec/eon/bin");
     let package = root.join("package");
     let profile = home.join(".nix-profile");
+    let profiles = root.join("profiles");
     let profile_generation = root.join("profile-generation");
     for directory in [
         &config,
@@ -2223,6 +2224,7 @@ fn doctor_verifies_the_calling_build_and_keeps_update_target_separate() {
         &package.join("bin"),
         &package.join("share"),
         &profile_generation.join("bin"),
+        &profiles,
         &home,
     ] {
         fs::create_dir_all(directory).unwrap();
@@ -2231,8 +2233,9 @@ fn doctor_verifies_the_calling_build_and_keeps_update_target_separate() {
     symlink(built, package.join("bin/eon")).unwrap();
     symlink(package.join("bin/eon"), session_bin.join("eon")).unwrap();
     symlink(package.join("bin/eon"), profile_generation.join("bin/eon")).unwrap();
-    symlink(&profile_generation, home.join("profile-1-link")).unwrap();
-    symlink("profile-1-link", &profile).unwrap();
+    symlink(&profile_generation, profiles.join("profile-1-link")).unwrap();
+    symlink("profile-1-link", profiles.join("profile")).unwrap();
+    symlink(profiles.join("profile"), &profile).unwrap();
     executable(&bin.join("editor"), "#!/bin/sh\nexit 1\n");
     executable(&bin.join("infocmp"), "#!/bin/sh\nexit 0\n");
     let path =
@@ -2403,7 +2406,9 @@ fn doctor_verifies_the_calling_build_and_keeps_update_target_separate() {
         .env("PATH", &session_bin)
         .output()
         .unwrap();
-    assert_eq!(doctor_result(&missing, "update")["status"], "WARN");
+    let missing_update = doctor_result(&missing, "update");
+    assert_eq!(missing_update["status"], "WARN");
+    assert_update_advice(missing_update["fix"].as_str().unwrap(), "");
 
     let external = root.join("external");
     fs::create_dir(&external).unwrap();
@@ -6679,13 +6684,36 @@ fn update_handoff_preserves_the_process_boundary_and_bounds_script_recursion() {
 
     // A wrapper may invoke bare eon again; the original internal wrapper resets its bin locator.
     executable(&external.join("eon"), "#!/bin/sh\nexec eon \"$@\"\n");
-    let output = bounded_output(command().args(["update", "--check", "--json"]));
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(
-        report["capability"]["reason"], "install-ambiguous",
-        "{output:?}"
-    );
-    assert!(String::from_utf8_lossy(&output.stderr).contains("EON_UPDATE_HANDOFF"));
+    for (mode, status) in [("--check", 0), ("--install", 4)] {
+        let output = bounded_output(command().args(["update", mode, "--json"]));
+        assert_eq!(output.status.code(), Some(status), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(
+            report["capability"]["reason"], "install-ambiguous",
+            "{output:?}"
+        );
+        assert!(String::from_utf8_lossy(&output.stderr).contains("EON_UPDATE_HANDOFF"));
+        let next = report["capability"]["next_step"].as_str().unwrap();
+        assert_update_advice(next, "--prefix /ABS/PREFIX");
+        if mode == "--install" {
+            assert_eq!(report["error"]["code"], "install-ambiguous");
+            assert_eq!(report["error"]["next_step"], next);
+        }
+    }
+}
+
+fn assert_update_advice(text: &str, extra: &str) {
+    let ok = text.contains("nix profile upgrade --refresh ENTRY")
+        && text.contains("updates.bundle_prefix")
+        && text.contains(extra);
+    let bad = [
+        "--profile",
+        "--entry",
+        "nix_profile",
+        "nix_entry",
+        "[updates] target",
+    ];
+    assert!(ok && bad.iter().all(|s| !text.contains(s)), "{text}");
 }
 
 #[test]
@@ -6799,12 +6827,11 @@ fn update_check_reports_a_profile_entry_as_one_json_object_without_changing_it()
     ];
 
     // EON-C37's notice: once on stderr with the profile's own link, never on stdout.
-    let notice = |output: &Output, entry: Option<&str>| {
+    let notice_at = |output: &Output, profile_arg: &str, entry: Option<&str>| {
         let stderr = String::from_utf8_lossy(&output.stderr);
         let line = format!(
             "eon update: Nix profile support is deprecated and will be removed in a later \
-             release. Update with Nix instead: nix profile upgrade --profile {} --refresh {}\n",
-            location.display(),
+             release. Update with Nix instead: nix profile upgrade --profile {profile_arg} --refresh {}\n",
             entry.unwrap_or_default()
         );
         for text in [&line, "support is deprecated"] {
@@ -6813,6 +6840,8 @@ fn update_check_reports_a_profile_entry_as_one_json_object_without_changing_it()
         }
         assert!(!stdout(output).contains("deprecated"), "{output:?}");
     };
+    let location_text = location.display().to_string();
+    let notice = |output: &Output, entry: Option<&str>| notice_at(output, &location_text, entry);
 
     let output = check(binary, &explicit);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
@@ -6902,22 +6931,31 @@ fn update_check_reports_a_profile_entry_as_one_json_object_without_changing_it()
     assert_eq!(report(&output)["install_kind"], "unmanaged");
     notice(&output, None);
 
-    // Nor is there a true command for a declarative or absent entry, or a frozen generation.
+    // Declarative/absent entries print no notice. Frozen generations and aliases use /ABS/PROFILE.
     let mut declarative = listing.clone();
     declarative["elements"]["home-manager-path"] =
         serde_json::json!({"storePaths": [], "active": true, "priority": 5});
     fs::write(root.join("listing.json"), declarative.to_string()).unwrap();
-    for (link, entry, kind) in [
-        ("profile", "home-manager-path", "externally-managed"),
-        ("profile", "absent", "unknown"),
-        ("profile-1-link", "eon", "nix-profile"),
+    let pin_gen = root.join("profiles/profile-1-link");
+    let pin = root.join("home/pin");
+    symlink(&pin_gen, &pin).unwrap();
+    for (rel, entry, kind, expected) in [
+        (
+            "profiles/profile",
+            "home-manager-path",
+            "externally-managed",
+            None,
+        ),
+        ("profiles/profile", "absent", "unknown", None),
+        ("profiles/profile-1-link", "eon", "nix-profile", Some("eon")),
+        ("home/pin", "eon", "nix-profile", Some("eon")),
     ] {
-        let link = root.join("profiles").join(link);
+        let link = root.join(rel);
         let mut arguments = explicit;
         (arguments[3], arguments[5]) = (link.as_os_str(), entry.as_ref());
         let output = check(binary, &arguments);
         assert_eq!(report(&output)["install_kind"], kind, "{output:?}");
-        notice(&output, None);
+        notice_at(&output, "/ABS/PROFILE", expected);
     }
     fs::write(root.join("listing.json"), listing.to_string()).unwrap();
 
@@ -7438,6 +7476,19 @@ esac
         assert!(!root.join("upgrade-argv").exists());
     }
     fs::write(root.join("listing.json"), install_a.to_string()).unwrap();
+    let mut pin_install = install;
+    pin_install[4] = pin.as_os_str();
+    let output = check(binary, &pin_install);
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+    let pin_report = report(&output);
+    assert_eq!(pin_report["error"]["code"], "target-unwritable");
+    let why = pin_report["capability"]["next_step"].as_str().unwrap();
+    let gen_msg = "one Nix generation or an alias to one";
+    assert!(why.contains(gen_msg) && !why.contains("owns it"), "{why}");
+    assert_eq!(pin_report["error"]["message"], why);
+    notice_at(&output, "/ABS/PROFILE", Some("eon+x"));
+    assert!(!root.join("upgrade-argv").exists());
+    assert_eq!(fs::read_link(&pin).unwrap(), pin_gen);
     let output = check(binary, &install);
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     notice(&output, Some("eon+x"));

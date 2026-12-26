@@ -10,6 +10,14 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon update` no longer mistakes an alias to a single Nix generation for the
+  profile link. Its advice and deprecation notice use `/ABS/PROFILE` when there
+  is no profile link, including for a frozen generation, and `--install` refuses
+  instead of letting Nix replace an alias (`eon-9fvri`).
+- When `eon doctor` or `eon update` inside a window finds no external launcher
+  on `PATH`, its advice now names `nix profile upgrade --refresh ENTRY` for a
+  Nix install and `updates.bundle_prefix` or `--prefix` for a direct install,
+  without sending Nix users to deprecated settings or flags (`eon-u0j4b`).
 - On Linux without Nix, installs and updates now check your `allowed_signers`
   file once and work from a private copy, so another user cannot swap it
   halfway. The installer refuses a file that every user can write or that
