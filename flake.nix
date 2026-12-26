@@ -569,11 +569,8 @@
             );
 
           # Orbit's host and its Bend worker (orbit/docs/HOST.md), which
-          # orbit/build.rs compiles. The unit tests run here; the real-PTY test
-          # binary, whose checks are ignored here, goes to the tests output for
-          # the real-PTY checks. This build sandbox lacks setsid, so eon-test
-          # (nix/test-sandbox.nix) runs tests/lifecycle.rs with setsid from
-          # util-linux pinned in nix/test-tools.nix.
+          # orbit/build.rs compiles. Run unit tests here and ship both integration
+          # binaries in the tests output for orbit-checks.nix with its own tools.
           # running_host_identity runs whole PTY checks and needs pgrep from eon-test.
           orbitPackage =
             assert ghostty.rev == "573c4a21e02311ae87844af26b6a7a179f82858e";
@@ -605,6 +602,11 @@
                 "real_pty"
               ];
               checkFlags = [ "--skip=running_host_identity" ];
+              postCheck = ''
+                ${pkgs.rust.envVars.setEnv} cargo test --locked --offline --profile release -j "$NIX_BUILD_CORES" \
+                  --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget} --package ${workspacePackages.orbit} \
+                  --test lifecycle --no-run
+              '';
               nativeBuildInputs = [
                 pkgs.ncurses
                 pkgs.pkg-config
@@ -614,10 +616,13 @@
               postInstall = ''
                 mapfile -t workers < <(find target -type f -path '*/release/build/${workspacePackages.orbit}/*/out/${workspacePackages.orbit}-worker')
                 mapfile -t realPty < <(find target -type f -path '*/release/build/${workspacePackages.orbit}/*/out/real_pty-*' -perm -u+x)
+                mapfile -t lifecycle < <(find target -type f -path '*/release/build/${workspacePackages.orbit}/*/out/lifecycle-*' -perm -u+x)
                 test ''${#workers[@]} = 1
                 test ''${#realPty[@]} = 1
+                test ''${#lifecycle[@]} = 1
                 install -Dm755 "''${workers[0]}" "$out/libexec/${workspacePackages.orbit}/${workspacePackages.orbit}-worker"
                 install -Dm755 "''${realPty[0]}" "$tests/libexec/real-pty"
+                install -Dm755 "''${lifecycle[0]}" "$tests/libexec/lifecycle"
                 ${lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
                   # Zig numbers libghostty's anonymous data symbols by compiler thread, so
                   # their names differed between hosts; dropping them keeps the release

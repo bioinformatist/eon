@@ -342,6 +342,47 @@ let
 in
 realPtyChecks
 // {
+  orbit-lifecycle-suite = pkgs.runCommand "orbit-lifecycle-suite"
+    {
+      nativeBuildInputs = [
+        pkgs.bash
+        pkgs.coreutils
+        pkgs.gnugrep
+      ] ++ lib.optional pkgs.stdenv.isLinux pkgs.util-linux;
+      ORBIT_BIN = "${orbitPackage}/bin/eon-orbit";
+      EON_TEST_SANDBOX = "1";
+    }
+    ''
+      ${lib.optionalString pkgs.stdenv.isDarwin ''
+        # The builder's TMPDIR can push management sockets past Darwin's 103-byte limit.
+        private=$(mktemp -d /tmp/eon.XXXXXX)
+        trap 'rm -rf "$private"' EXIT
+        export TMPDIR="$private"
+        echo "Darwin omits four Linux-only tests and the managed-owner listener FD check."
+      ''}
+      export HOME="$TMPDIR/home" XDG_RUNTIME_DIR="$TMPDIR/r"
+      mkdir -m 700 "$HOME" "$XDG_RUNTIME_DIR"
+      timeout -k 5s 300s ${orbitPackage.tests}/libexec/lifecycle --test-threads=1 --show-output > test.log 2>&1 || {
+        rc=$?
+        cat test.log
+        case "$rc" in 124|137) echo "Orbit lifecycle suite timed out after 300s" >&2 ;; esac
+        exit "$rc"
+      }
+
+      host=${orbitPackage}/bin/eon-orbit
+      sum=$(sha256sum "$host")
+      expected="orbit host seen running: sha256=''${sum%% *} path=$host; started as: $host"
+      grep '^orbit host seen running:' test.log > "$out"
+      observed=$(sort -u "$out")
+      echo "Package files: $(cd ${orbitPackage} && find . -type f | sort | paste -sd ' ')"
+      echo "Expected: $expected"
+      echo "Observed $(wc -l < "$out") reports:"
+      echo "$observed"
+      test "$observed" = "$expected"
+      grep '^invalid-color check rejected' test.log
+      grep -E '^test result: ok\. [1-9][0-9]* passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;' test.log
+    '';
+
   # With only the package's terminfo, `eon` resolves and `clear` emits
   # xterm-256color's sequence, which the entry inherits; without it, `eon` is
   # unknown, so no fallback hides a missing entry (ORB-C10).

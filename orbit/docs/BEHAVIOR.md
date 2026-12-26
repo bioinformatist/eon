@@ -2557,6 +2557,8 @@ documents the current methods.
 - `orbit-standalone-package` checks that the server from
   `packages.<system>.orbit` starts its worker and a child that resolves `eon`,
   and that Eon's closure excludes that package.
+- `orbit-lifecycle-suite` runs [tests/lifecycle.rs](../tests/lifecycle.rs) against
+  the packaged server and compares the live host reports with its path and SHA-256.
 - `orbit-NAME` runs the real-PTY check NAME against the package, for each
   real-PTY check this document names: lifecycle, guardian-containment,
   delayed-output, request-half-close, detached-exit,
@@ -2581,9 +2583,10 @@ canonical `eon-orbit-protocol` codec, as clients do. One harness,
 Orbit's command line, finds its PTY child with `pgrep` and `ps`, opens the FIFO
 gates the child scripts (tests/NAME-shell.sh) wait on, and checks how the
 session ends. `cargo test` builds them and leaves them ignored. The package
-keeps their test binary in its `tests` output, and each flake check runs one
-test with the child script and timeout its table entry names. A check that
-runs for three minutes terminates the servers it started and ends the run.
+keeps separate real-PTY and lifecycle binaries in its `tests` output. Each
+real-PTY flake check runs one test with the child script and timeout its table
+entry names. A check that runs for three minutes terminates the servers it
+started and ends the run.
 
 Inside `nix develop`, from the repository root, cargo builds the host and
 [build.rs](../build.rs) builds the worker with the pinned Bend compiler and
@@ -2620,3 +2623,7 @@ runs unmodified against Orbit with Eon's workspace suites, or alone:
 ```sh
 nix develop -c eon-test -p eon-orbit --test lifecycle
 ```
+
+Without `ORBIT_BIN`, `eon-test` selects the debug Orbit even with `--release`.
+For `ORBIT_MEMCHECK`, point `ORBIT_BIN` directly at the executable because
+Memcheck does not follow a wrapper script into the program it starts.

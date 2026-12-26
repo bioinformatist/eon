@@ -739,14 +739,16 @@ fn set_management_timeouts(stream: &UnixStream, path: &Path, read: Duration) -> 
     Ok(())
 }
 
-const ORBIT: &str = env!("CARGO_BIN_EXE_eon-orbit");
+fn orbit_bin() -> std::ffi::OsString {
+    std::env::var_os("ORBIT_BIN").unwrap_or_else(|| env!("CARGO_BIN_EXE_eon-orbit").into())
+}
 
 fn observe(pid: u32) {
     native_process::observe(pid, std::env::var_os("ORBIT_MEMCHECK").is_some());
 }
 
 fn finish() -> TestResult {
-    native_process::finish(ORBIT);
+    native_process::finish(orbit_bin());
     Ok(())
 }
 
@@ -762,11 +764,11 @@ fn server_command() -> Command {
             "--track-fds=yes",
             "--error-exitcode=97",
             "--log-file=target/orbit-memcheck.%p.log",
-            ORBIT,
         ]);
+        command.arg(orbit_bin());
         command
     } else {
-        Command::new(ORBIT)
+        Command::new(orbit_bin())
     };
     command
         .arg("serve")
@@ -780,6 +782,53 @@ fn server_command() -> Command {
 #[test]
 fn soak_server_command_guard() {
     eon_test_support::probe_guard("soak_server_command_guard", server_command);
+}
+
+#[test]
+fn lifecycle_selects_orbit_bin() -> TestResult {
+    eon_test_support::require_test_sandbox();
+    let dir = TestDir::new("program")?;
+    let orbit = dir.join("failing orbit");
+    let memcheck = dir.join("fake memcheck");
+    for path in [&orbit, &memcheck] {
+        fs::write(
+            path,
+            r#"#!/bin/sh
+while [ "${1#--}" != "$1" ]; do shift; done
+printf '<%s>' "$0" "$1" "$2" >&2
+exit 86
+"#,
+        )?;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+
+    // The invalid-color check captures the failing server's stderr and exit code.
+    let mut test = Command::new(std::env::current_exe()?);
+    test.args([
+        "--exact",
+        "launch_rejects_invalid_color_values_before_starting_child",
+        "--nocapture",
+    ])
+    .env("ORBIT_BIN", &orbit)
+    .env_remove("ORBIT_MEMCHECK");
+    let probe = |test: &mut Command, program: &Path, wrapped: bool| -> TestResult {
+        let result = test.output()?;
+        let log = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            !result.status.success(),
+            "Cargo's program ran in place of ORBIT_BIN"
+        );
+        let expected = format!("<{}><serve>", program.display());
+        assert!(log.contains(&expected) && log.contains("Some(86)"), "{log}");
+        let wrapper = format!("<{}>", memcheck.display());
+        assert_eq!(log.contains(&wrapper), wrapped, "{log}");
+        println!("invalid-color check rejected exit 86, memcheck={wrapped} {expected}");
+        Ok(())
+    };
+    probe(&mut test, &orbit, false)?;
+    probe(test.env("ORBIT_MEMCHECK", &memcheck), &orbit, true)?;
+    let cargo = Path::new(env!("CARGO_BIN_EXE_eon-orbit"));
+    probe(test.env_remove("ORBIT_BIN"), cargo, true)
 }
 
 fn gated_server_command(ready: &Path, release: &Path) -> Command {
