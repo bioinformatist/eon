@@ -1536,7 +1536,7 @@ pub(super) fn name_presentation(
         let now = Instant::now();
         let mut pending = false;
         for session in sessions.iter_mut() {
-            pending |= name_lease(session, venus, wait, now, log);
+            pending |= name_lease(session, venus, wait, now, log) == NamingProgress::Pending;
         }
         if !wait || !pending || now >= deadline {
             return;
@@ -1545,7 +1545,16 @@ pub(super) fn name_presentation(
     }
 }
 
-/// Advances one lease's naming; returns whether it awaits a reply that is
+#[derive(PartialEq, Eq)]
+enum NamingProgress {
+    /// A late request can still be in flight.
+    Idle,
+    Pending,
+    Closed,
+    Stopped,
+}
+
+/// Advances one lease's naming. Pending means it awaits a reply that is
 /// not yet late.
 fn name_lease(
     session: &mut RunningSession,
@@ -1553,9 +1562,11 @@ fn name_lease(
     wait: bool,
     now: Instant,
     log: &DiagnosticLog,
-) -> bool {
+) -> NamingProgress {
+    use NamingProgress::{Closed, Idle, Pending, Stopped};
+
     if session.is_finished() || session.stop_sent {
-        return false;
+        return Idle;
     }
     let needs = |naming: Option<Naming>, venus: AttachName| match naming {
         None => true,
@@ -1584,7 +1595,7 @@ fn name_lease(
                             // A stopped Orbit's unsolicited result (ORB-C12)
                             // came in the reply's place; the EOF probe finds the
                             // lease closed after it.
-                            Ok(ManagementServerMessage::Stopped(_)) => return false,
+                            Ok(ManagementServerMessage::Stopped(_)) => return Stopped,
                             Ok(ManagementServerMessage::Busy) => {
                                 naming_failed(session, name, "Orbit answered Busy", now, log);
                             }
@@ -1611,30 +1622,31 @@ fn name_lease(
                             ),
                         }
                     }
-                    ReplyProgress::WouldBlock if now < request.deadline => return true,
+                    ReplyProgress::WouldBlock if now < request.deadline => return Pending,
                     // The request stays in flight; its reply, if it comes, still
                     // names the process.
                     ReplyProgress::WouldBlock => {
                         naming_failed(session, name, "Orbit did not answer in time", now, log);
-                        return false;
+                        return Idle;
                     }
-                    ReplyProgress::Closed | ReplyProgress::DrainerFailed => return false,
+                    ReplyProgress::Closed => return Closed,
+                    ReplyProgress::DrainerFailed => return Idle,
                 }
             }
             Some(_) => {
                 if !wait || !venus.is_some_and(|venus| needs(session.naming, venus)) {
-                    return false;
+                    return Idle;
                 }
                 match drain_request(session) {
                     Ok(true) => {}
-                    Ok(false) => return true,
-                    Err(_) => return false,
+                    Ok(false) => return Pending,
+                    Err(_) => return Idle,
                 }
             }
             None => {}
         }
         let Some(venus) = venus.filter(|venus| needs(session.naming, *venus)) else {
-            return false;
+            return Idle;
         };
         let message = ManagementClientMessage::AttachAllow {
             process_id: venus.process_id,
@@ -1647,10 +1659,10 @@ fn name_lease(
             now + ATTACH_ALLOW_DEADLINE,
         ) {
             naming_failed(session, venus, &error, now, log);
-            return false;
+            return Idle;
         }
         if !wait {
-            return true;
+            return Pending;
         }
     }
 }
@@ -1717,19 +1729,28 @@ fn terminal_request(
 ) -> Result<ManagementServerMessage, Failure> {
     let deadline = Instant::now() + TERMINAL_DEADLINE;
     let clock = session.clock;
+    let input = matches!(message, ManagementClientMessage::Input { .. });
+    let stopped = |reply: &[u8]| {
+        matches!(
+            management::decode_server_message(reply),
+            Ok(ManagementServerMessage::Stopped(_))
+        )
+    };
     loop {
         if session.is_finished() || session.stop_sent {
-            let unsent = matches!(message, ManagementClientMessage::Input { .. });
-            return Err(ended(&session.id, unsent));
+            return Err(ended(&session.id, input));
         }
+        let mut saw_stop = false;
         match &mut session.request {
             None => break,
             Some(LeaseRequest {
                 kind: RequestKind::AttachAllow(_),
                 ..
-            }) => {
-                name_lease(session, None, false, Instant::now(), log);
-            }
+            }) => match name_lease(session, None, false, Instant::now(), log) {
+                NamingProgress::Closed => return Err(lease_closed(session, PREVIOUS_CLOSED)),
+                NamingProgress::Stopped => saw_stop = true,
+                NamingProgress::Idle | NamingProgress::Pending => {}
+            },
             Some(
                 request @ LeaseRequest {
                     kind: RequestKind::ProgramStatus,
@@ -1737,6 +1758,7 @@ fn terminal_request(
                 },
             ) => match advance_request(&mut session.lease, request) {
                 ReplyProgress::Complete => {
+                    saw_stop = stopped(&request.reply);
                     let observed = request.observed.unwrap_or_else(|| clock.now());
                     session.answered_status =
                         Some((std::mem::take(&mut request.reply), request.deadline));
@@ -1748,11 +1770,17 @@ fn terminal_request(
                 ReplyProgress::DrainerFailed => return Err(unavailable(session, DRAIN_FAILED)),
             },
             Some(request) => match advance_request(&mut session.lease, request) {
-                ReplyProgress::Complete => finish_request(session),
+                ReplyProgress::Complete => {
+                    saw_stop = stopped(&request.reply);
+                    finish_request(session);
+                }
                 ReplyProgress::WouldBlock => {}
                 ReplyProgress::Closed => return Err(lease_closed(session, PREVIOUS_CLOSED)),
                 ReplyProgress::DrainerFailed => return Err(unavailable(session, DRAIN_FAILED)),
             },
+        }
+        if saw_stop {
+            return Err(ended(&session.id, input));
         }
         if session.request.is_none() {
             break;
@@ -1774,9 +1802,12 @@ fn terminal_request(
         tests::waiting_for_request();
         thread::sleep(Duration::from_millis(1));
     }
+    // With no request in flight, anything waiting here is a stop, an EOF or an error.
+    if unread(&session.lease) {
+        return Err(lease_closed(session, NOT_SENT));
+    }
     send_drained_request(session, RequestKind::Terminal, message, deadline)
         .map_err(|error| unavailable(session, &error))?;
-    let input = matches!(message, ManagementClientMessage::Input { .. });
     let reply = await_reply(session, input, deadline)?;
     match management::decode_server_message(&reply) {
         // A stopped Orbit's unsolicited result (ORB-C12) came in the reply's
@@ -6385,6 +6416,151 @@ pub(crate) mod tests {
             assert!(detail.contains("unexpected reply"), "{detail}");
             assert!(!detail.contains(secret), "{detail}");
         }
+    }
+
+    fn pending_attach() -> RequestKind {
+        RequestKind::AttachAllow(AttachName::of(std::process::id()).unwrap())
+    }
+
+    fn prior_request(
+        root: &TempDir,
+        kind: RequestKind,
+    ) -> (
+        RunningSession,
+        UnixStream,
+        Tombstone,
+        std::sync::Arc<DiagnosticLog>,
+    ) {
+        let log = DiagnosticLog::open_in(Ok(root.join("logs")), "g1-test", "eon");
+        let (mut session, mut peer, tombstone) =
+            tombstoned_session(root, 1, TerminationReason::NaturalExit);
+        let deadline = Instant::now();
+        let expected = match kind {
+            RequestKind::AttachAllow(name) => {
+                name_presentation(std::slice::from_mut(&mut session), Some(name), false, &log);
+                ManagementClientMessage::AttachAllow {
+                    process_id: name.process_id,
+                    process_start: name.process_start,
+                }
+            }
+            RequestKind::ProgramStatus => {
+                assert!(super::send_program_status(&mut session, deadline).unwrap());
+                ManagementClientMessage::ProgramStatus
+            }
+            RequestKind::Terminal => {
+                let read = ManagementClientMessage::ReadVisible;
+                super::send_drained_request(&mut session, kind, &read, deadline).unwrap();
+                read
+            }
+            _ => unreachable!(),
+        };
+        allow_read(&mut peer);
+        assert_eq!(read_request(&mut peer), expected);
+        (session, peer, tombstone, log)
+    }
+
+    fn test_key() -> LeaseInput {
+        LeaseInput::key(orbs::PhysicalKey::ARROW_LEFT, orbs::Modifiers::SHIFT)
+    }
+
+    #[test]
+    fn closed_during_attach_ends_input_before_waiting() {
+        let root = TempDir::new();
+        let (mut session, mut peer, _, log) = prior_request(&root, pending_attach());
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        WAIT_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(|| panic!("waited after EOF"))));
+        let failure = super::send_input(&mut session, test_key(), 0, &log).unwrap_err();
+        WAIT_HOOK.with(|h| assert!(h.borrow_mut().take().is_some()));
+        assert!(quiet(&mut peer));
+        assert_eq!(failure.code, "terminal-ended");
+        assert!(failure.detail.contains("closed the management lease"));
+        assert!(!super::delivery_uncertain(&failure));
+    }
+
+    #[test]
+    fn late_attach_can_still_answer_before_input() {
+        use ManagementServerMessage::{Allowed, Input};
+
+        let root = TempDir::new();
+        let (mut session, mut peer, _, log) = prior_request(&root, pending_attach());
+        session.request.as_mut().unwrap().deadline = Instant::now();
+        let orbit = answer(&peer, vec![Input { bracketed: false }]);
+        let allowed = management::encode_server_message(&Allowed).unwrap();
+        WAIT_HOOK.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || peer.write_all(&allowed).unwrap()));
+        });
+        let result = super::send_input(&mut session, test_key(), 0, &log);
+        assert_eq!(result, Ok(false));
+        assert!(named(&session).is_some());
+        WAIT_HOOK.with(|h| assert!(h.borrow().is_none()));
+        let requests = orbit.join().unwrap();
+        assert!(matches!(requests[0], ManagementClientMessage::Input { .. }));
+    }
+
+    fn stopped_before_input(kind: RequestKind) {
+        let root = TempDir::new();
+        let (mut session, mut peer, tombstone, log) = prior_request(&root, kind);
+        let stopped = ManagementServerMessage::Stopped(tombstone);
+        peer.write_all(&management::encode_server_message(&stopped).unwrap())
+            .unwrap();
+        if matches!(kind, RequestKind::Terminal) {
+            await_drainer(&session);
+        }
+        let failure = super::send_input(&mut session, test_key(), 0, &log).unwrap_err();
+        assert!(quiet(&mut peer), "sent bytes after Stopped");
+        assert!(session.request.is_none());
+        let status = matches!(kind, RequestKind::ProgramStatus);
+        assert_eq!(super::status_answered(&session), status);
+        assert_eq!(failure.code, "terminal-ended");
+        assert!(failure.detail.contains("has ended"));
+        assert!(!failure.detail.contains("management lease"));
+        assert!(!super::delivery_uncertain(&failure));
+    }
+
+    #[test]
+    fn stopped_during_attach_prevents_input() {
+        stopped_before_input(pending_attach());
+    }
+
+    #[test]
+    fn stopped_during_status_prevents_input() {
+        stopped_before_input(RequestKind::ProgramStatus);
+    }
+
+    #[test]
+    fn stopped_during_abandoned_read_prevents_input() {
+        stopped_before_input(RequestKind::Terminal);
+    }
+
+    fn queued_stop_prevents_input(allowed: bool) {
+        let root = TempDir::new();
+        let mut replies = Vec::new();
+        let (mut session, mut peer, tombstone, log) = if allowed {
+            replies = management::encode_server_message(&ManagementServerMessage::Allowed).unwrap();
+            prior_request(&root, pending_attach())
+        } else {
+            let log = DiagnosticLog::open_in(Ok(root.join("logs")), "g1-test", "eon");
+            let (session, peer, stop) =
+                tombstoned_session(&root, 1, TerminationReason::NaturalExit);
+            (session, peer, stop, log)
+        };
+        let stopped = ManagementServerMessage::Stopped(tombstone);
+        replies.extend(management::encode_server_message(&stopped).unwrap());
+        peer.write_all(&replies).unwrap();
+        let failure = super::send_input(&mut session, test_key(), 0, &log).unwrap_err();
+        assert!(quiet(&mut peer), "error: sent input, Allowed={allowed}");
+        assert_eq!(failure.code, "terminal-ended");
+        assert!(!super::delivery_uncertain(&failure));
+    }
+
+    #[test]
+    fn stopped_after_allowed_prevents_input() {
+        queued_stop_prevents_input(true);
+    }
+
+    #[test]
+    fn stopped_on_idle_lease_prevents_input() {
+        queued_stop_prevents_input(false);
     }
 
     /// EON-C36: a failed send says whether Orbit may have taken the input. A

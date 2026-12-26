@@ -10,6 +10,10 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- When a terminal closes while Eon waits for an earlier reply, `eon pane send`,
+  `eon pane read` and `eon pane history` now report `terminal-ended` as soon as
+  Eon sees it. Before, they could wait two seconds, and a send could still write
+  its input (`eon-yymo2`, EON-C35, EON-C36).
 - Google quota checks now slow down when `agy` exits normally and its report
   shows spent turns or tokens. This also applies when the status is missing
   or unknown. Eon shows `provider_error` as the reason. Claude quota widgets now
