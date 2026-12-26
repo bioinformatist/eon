@@ -16621,6 +16621,98 @@ fn agent_auto_popup_pins_the_resume_store_and_shares_cli_admission() {
     check_agent_auto_popup(true, None, true);
 }
 
+/// The built-in Agent popup reopens its tab's Claude conversation, and the record
+/// of it ends with the tab and with the window, not with a lost supervisor (EON-C10).
+#[test]
+fn agent_popup_reopens_its_conversation_until_its_tab_or_window_ends() {
+    const ID: &str = "00000000-0000-4000-8000-000000000001";
+    let window = PairWindow::new();
+    symlink(&window.binary, window.root.join("session-bin/eon")).unwrap();
+    let claude = window.root.join("session-bin/claude");
+    executable(
+        &claude,
+        r#"#!/bin/sh
+printf '%s\n' "$$ $*" >> "$0.log"
+while [ ! -e "$EON_TEST_STOP" ]; do sleep 0.01; done
+"#,
+    );
+    let settings = window.config.join("config.toml");
+    let original = fs::read_to_string(&settings).unwrap();
+    let configure = |agent: &str| {
+        fs::write(&settings, format!("{original}\n[popups.agent]\n{agent}\n")).unwrap();
+    };
+    // Shows the Agent popup until its tab's next Claude, the `count`th, has started.
+    let show = |count: usize| {
+        let line = poll_until("Claude", WAIT, |_| {
+            let shown = window.eon(&["popup", "show", "agent", "--json"]);
+            let lines = log_lines(&claude.with_extension("log"));
+            lines.get(count).cloned().ok_or(format!("{shown:?}"))
+        });
+        let line = line.unwrap();
+        let (pid, arguments) = line.split_once(' ').unwrap();
+        (pid.to_owned(), arguments.to_owned())
+    };
+    let end = |pid| assert!(Command::new("kill").arg(pid).status().unwrap().success());
+    // Reports ID as Claude does, from a popup that was given nothing to reopen.
+    let report = |pid: &str, arguments: &str| {
+        let given = arguments.strip_prefix("--settings ").unwrap();
+        let given: serde_json::Value = serde_json::from_str(given).unwrap();
+        let hook = &given["hooks"]["UserPromptSubmit"][0]["hooks"][0]["args"];
+        let words = hook.as_array().unwrap().iter();
+        let mut line = Command::new("env");
+        line.args(words.map(|word| word.as_str().unwrap()));
+        line.envs([("CLAUDE_PID", pid), ("CLAUDE_CODE_SESSION_ID", ID)]);
+        assert!(line.stdin(Stdio::null()).status().unwrap().success());
+    };
+    let records = window.runtime.join("agent-conversations");
+    let start = || window.start_ready(window.command_with_arguments(&["run", "--dir", "/"]));
+
+    configure("command = ['claude', '--mine']");
+    let mut supervisor = start();
+    assert_eq!(show(0).1, "--mine");
+    window.stop_generation(&mut supervisor);
+    configure("conversation = 'new'");
+    let mut retired = vec![supervisor];
+    let mut supervisor = start();
+    let (pid, arguments) = show(1);
+    assert_eq!(arguments, "");
+    assert!(!records.exists());
+
+    // The setting counts from the next popup.
+    configure("");
+    end(pid);
+    let (pid, arguments) = show(2);
+    report(&pid, &arguments);
+    end(pid);
+    let (pid, arguments) = show(3);
+    assert!(arguments.ends_with(&format!(" --resume {ID}")));
+    end(pid);
+    let generation = window.generation();
+    let record = records.join(generation.file_name().unwrap());
+    let record = record.with_added_extension("json");
+    assert!(fs::read_to_string(&record).unwrap().contains(ID));
+    let tab = |change: &[&str]| assert!(window.eon(change).status.success());
+    tab(&["tab", "create", "--dir", "/"]);
+    tab(&["tab", "close", "t1", "--yes"]);
+    let gone = |_| (!record.exists()).then_some(()).ok_or("the record stays");
+    poll_until("the closed tab's record", WAIT, gone).unwrap();
+
+    let (pid, arguments) = show(4);
+    report(&pid, &arguments);
+    window.crash(&mut supervisor);
+    retired.push(std::mem::replace(&mut supervisor, start()));
+    // The recovered window has new tabs, and its agent still holds the conversation.
+    let kept = poll_until("the old tabs forgotten", WAIT, |_| {
+        let text = fs::read_to_string(&record).unwrap();
+        let forgotten = text.contains("\"remembered\":[]");
+        forgotten.then(|| text.clone()).ok_or(text)
+    })
+    .unwrap();
+    assert!(kept.contains(&format!("\"pid\":{pid},")) && kept.contains(ID));
+    window.stop_generation(&mut supervisor);
+    assert!(!record.exists());
+}
+
 #[cfg(target_os = "linux")]
 fn check_agent_auto_popup(primary: bool, relative_in_tab: Option<bool>, pin: bool) {
     let mut window = PairWindow::new();
@@ -16722,17 +16814,12 @@ fn check_agent_auto_popup(primary: bool, relative_in_tab: Option<bool>, pin: boo
         .unwrap();
     let lines = wait_for_lines(&launched, 1);
     let context = lines[0].split('|').collect::<Vec<_>>();
-    // The built-in command has no arguments, the configured popup_command has one.
-    let (count, arguments) = if relative_in_tab == Some(false) {
-        ("0", "")
-    } else {
-        ("1", "--resume")
-    };
-    assert_eq!(
-        &context[..3],
-        &[count, arguments, window.home.to_str().unwrap()]
-    );
+    let home = window.home.to_str().unwrap();
     if relative_in_tab == Some(false) {
+        // The built-in command, whose hooks hold the log's separator too.
+        let given = lines[0].starts_with("2|--settings {\"hooks\":");
+        let placed = lines[0].contains(&format!("|{home}|terminal-"));
+        assert!(given && placed, "{lines:?}");
         assert!(
             !decisions.exists(),
             "supervisor cwd must not select managed admission"
@@ -16749,6 +16836,7 @@ fn check_agent_auto_popup(primary: bool, relative_in_tab: Option<bool>, pin: boo
         window.stop_generation(&mut supervisor);
         return;
     }
+    assert_eq!(context[..3], ["1", "--resume", home]);
     assert!(
         context[3].starts_with(&format!("{}.", popup.session)),
         "{context:?}"

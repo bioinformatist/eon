@@ -89,6 +89,9 @@ impl EonConfig {
         }
         for (id, popup) in &self.popups {
             keys.extend(popup.unknown.keys().map(|key| format!("popups.{id}.{key}")));
+            if popup.conversation.is_some() && id != "agent" {
+                keys.push(format!("popups.{id}.conversation"));
+            }
         }
         keys.sort();
         keys
@@ -238,6 +241,8 @@ pub struct Defaults {
     pub agent_commands: &'static [&'static [&'static str]],
     /// A managed Agent launch for its config root and directory, or None for built-ins.
     pub agent_launch: AgentLaunch,
+    /// Whether the built-in Agent popup reopens Claude's own conversation of the tab.
+    pub agent_reopens_conversation: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -572,6 +577,9 @@ struct PopupEntrySettings {
     label: Option<String>,
     enabled: Option<bool>,
     keep_alive: Option<bool>,
+    /// Known only in the Agent popup's table.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    conversation: Option<toml::Value>,
     #[serde(flatten)]
     unknown: BTreeMap<String, toml::Value>,
 }
@@ -1016,6 +1024,10 @@ fn configuration_metadata() -> &'static [ConfigKey] {
                 "Enable this feature or popup.", SUPERVISOR;
             "popups.<id>.keep_alive", "boolean",
                 "Keep this popup running when hidden.", SUPERVISOR;
+            "popups.agent.conversation", "string",
+                "Claude only: reopen the tab's own conversation, or \"new\" each time.", &["next-terminal"],
+                choices: &["same", "new"],
+                rules: &["Takes effect at the next Agent popup."];
         }
         keys
     })
@@ -1163,6 +1175,10 @@ fn all_defaults_config(defaults: &Defaults) -> Result<serde_json::Value, String>
                 label: Some(entry.label.clone()),
                 enabled: Some(true),
                 keep_alive: Some(entry.keep_alive),
+                conversation: (entry.id == "agent").then(|| {
+                    let same = defaults.agent_reopens_conversation;
+                    if same { "same" } else { "new" }.into()
+                }),
                 unknown: BTreeMap::new(),
             },
         );
@@ -1408,14 +1424,13 @@ fn defaults_table(
         });
     }
     for (key, value) in fields {
-        let path = if section.starts_with("popups.") {
-            format!("popups.<id>.{key}")
-        } else {
-            format!("{section}.{key}")
-        };
+        let path = format!("{section}.{key}");
+        let shared = section
+            .starts_with("popups.")
+            .then(|| format!("popups.<id>.{key}"));
         let comment = configuration_metadata()
             .iter()
-            .find(|metadata| metadata.path == path)
+            .find(|metadata| metadata.path == path || Some(&metadata.path) == shared.as_ref())
             .map_or_else(
                 || "Built-in setting.".into(),
                 |metadata| metadata.description(value),
@@ -1820,11 +1835,28 @@ fn release_choice(chord: &Shortcut) -> Option<&'static str> {
         .find_map(|(choice, _)| (*choice == canonical).then_some(*choice))
 }
 
+/// Whether the built-in Agent popup reopens Claude's own conversation of the tab.
+fn reopens_conversation(
+    popups: &BTreeMap<String, PopupEntrySettings>,
+    defaults: &Defaults,
+) -> Result<bool, String> {
+    let setting = popups
+        .get("agent")
+        .and_then(|agent| agent.conversation.as_ref());
+    match setting.map(toml::Value::as_str) {
+        None => Ok(defaults.agent_reopens_conversation),
+        Some(Some("same")) => Ok(true),
+        Some(Some("new")) => Ok(false),
+        Some(_) => Err("popups.agent.conversation must be \"same\" or \"new\"".into()),
+    }
+}
+
 fn resolve_popups(
     mut popups: BTreeMap<String, PopupEntrySettings>,
     keys: KeysSettings,
     defaults: &Defaults,
 ) -> Result<PopupCatalog, String> {
+    reopens_conversation(&popups, defaults)?;
     let input_lock = match keys.input_lock.as_deref() {
         Some(value) => parse_shortcut("keys.input_lock", value)?,
         None => defaults.popups.input_lock.clone(),
@@ -2170,6 +2202,7 @@ pub(crate) fn prepare_popup_command(
     programs: &ManagedPrograms,
     directory: &Path,
     config: &Path,
+    runtime: Option<&Path>,
     defaults: &Defaults,
     log: Option<&DiagnosticLog>,
 ) -> Result<PreparedCommand, String> {
@@ -2205,8 +2238,14 @@ pub(crate) fn prepare_popup_command(
                 });
             }
             for candidate in defaults.agent_commands {
-                let argv = candidate.iter().map(OsString::from).collect::<Vec<_>>();
+                let mut argv = candidate.iter().map(OsString::from).collect::<Vec<_>>();
                 if popup_executable(&argv[0], programs, directory)?.is_some() {
+                    if argv == ["claude"]
+                        && let Some(launcher) = runtime.and_then(crate::conversation::launcher)
+                        && reopens_conversation(&read_config(config, log)?.popups, defaults)?
+                    {
+                        argv = launcher;
+                    }
                     return Ok(PreparedCommand {
                         argv,
                         listener: None,
@@ -3988,6 +4027,7 @@ mod tests {
                 &inputs.managed,
                 &root,
                 &root,
+                None,
                 &inputs.defaults,
                 None,
             )
@@ -4205,6 +4245,7 @@ mod tests {
             terminal_default_colors: defaults.terminal_default_colors,
             agent_commands: defaults.agent_commands,
             agent_launch: defaults.agent_launch,
+            agent_reopens_conversation: defaults.agent_reopens_conversation,
         };
         let mut resolved: serde_json::Value =
             serde_json::from_str(&super::print_defaults(&resolved, true)?).unwrap();
@@ -4402,6 +4443,8 @@ new_field = true
 [popups.agent]
 label = "Configured Agent"
 new_field = true
+[popups.git]
+conversation = "same"
 [new_table]
 nested = { value = true }
 "#,
@@ -4436,6 +4479,7 @@ nested = { value = true }
             "panels.future_fill",
             "popup",
             "popups.agent.new_field",
+            "popups.git.conversation",
             "session.new_field",
             "shell.new_field",
             "sidebar.new_field",
@@ -5368,6 +5412,7 @@ label = "Browse"
                 &crate::fixtures::inputs().managed,
                 &f.root,
                 &f.root,
+                None,
                 &f.defaults,
                 None
             )
@@ -5382,7 +5427,7 @@ label = "Browse"
         inputs.managed.shell_bin = None;
         let root = TempDir::new();
         let run = |command: &_, programs: &_, dir: &_, defaults: &_| {
-            prepare_popup_command(command, programs, dir, &root, defaults, None)
+            prepare_popup_command(command, programs, dir, &root, None, defaults, None)
         };
         let with_bin = |bin: &str| ManagedPrograms {
             shell_bin: Some(bin.into()),

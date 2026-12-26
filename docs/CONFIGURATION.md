@@ -852,6 +852,7 @@ open_in = "popup" # Open in the Helix or Neovim Editor popup, or "pane" for a ne
 
 [popups.agent]
 command = "auto" # Direct argv, or auto for Agent's command selection.
+conversation = "same" # Claude only: reopen the tab's own conversation, or "new" each time.
 enabled = true # Enable this feature or popup.
 keep_alive = true # Keep this popup running when hidden.
 keybinding = "Alt+Shift+L" # Popup shortcut using physical keys.
@@ -1709,9 +1710,21 @@ An invalid or unreadable source, or a managed refusal, never retries through
 the built-ins. On Linux without a source and on macOS, `auto` runs the first
 command with an executable on the terminal PATH in the order `claude`,
 `codex resume --no-daemon`, `agy --continue`, `opencode --continue`, `grok`,
-`pi`. Each provider handles first-run and resume behavior. Claude starts a new
-session; type `/resume` in it to open an earlier one. To choose a command
-directly, set `[popups.agent] command` to its argv, for example
+`pi`. Each provider handles first-run and resume behavior.
+When this built-in route runs `claude`, the popup reopens the tab's own
+conversation: the one that Claude last reported to Eon from this tab and launch
+directory. A tab without one starts a new conversation, and `/resume` in Claude
+opens any earlier one. The popup asks first when that conversation is still open
+in another pane of the window, when Eon cannot tell, and when Claude did not
+report the last time it was reopened. Eon forgets the conversation when the tab
+or the window ends, and Claude keeps it. To start a new conversation each time,
+set `conversation = "new"` under `[popups.agent]`. Eon then adds nothing to the
+`claude` command. The next Agent popup that starts uses the edited value, without
+a new window. With a `config.toml` that cannot be read, the popup does not open
+and shows the error, as new panes do. The setting covers only Claude on this
+built-in route. Other agents, a managed launch and an explicit command start the
+same way with either value.
+To choose a command directly, set `[popups.agent] command` to its argv, for example
 `["claude", "--resume"]` for Claude's session picker. A window reads its popup
 commands when its supervisor starts, and `eon window reload` keeps them, so
 open a new window to use an edited command. On Linux with an agent

@@ -1231,8 +1231,21 @@ terminals. Git and Agent are tab-scoped
 terminals whose terminal state survives hiding and reopening. When the tab's
 directory changes, a running Agent moves out of its popup into a pane of the
 tab, with its conversation and old directory intact, and the next Alt+Shift+L
-starts a fresh agent in the new directory. Git restarts in the new directory
-the next time you open it. Anima is transient:
+starts an agent in the new directory. Git restarts in the new directory
+the next time you open it.
+
+When the Agent popup starts Claude itself, without an agent configuration, it
+reopens the conversation that this tab last had in its directory. A new tab or
+directory starts a new conversation. If the conversation is still open in
+another pane, the popup asks before it starts a new one. To start a new
+conversation each time, set `[popups.agent] conversation = "new"` (see
+[Popups](CONFIGURATION.md#popups)). If you press the left arrow on an empty
+prompt in Claude, Claude goes on in a background copy with its own ID, and what
+you write there stays in that copy. The Agent popup later reopens the
+conversation as it was before. `claude agents` lists the copy, and
+`claude attach ID` opens it.
+
+Anima is transient:
 closing its popup stops playback. Closing a transient popup such as Commands,
 Sessions or Anima, including after a session switch, returns to the popup
 it covered, such as Agent, or to the pane when it covered none.

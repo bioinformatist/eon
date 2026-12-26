@@ -8,6 +8,7 @@ use super::{
         probe_launch_mode, probe_presentable_runtime, send_action_on, socket_identity,
         stop_failure,
     },
+    conversation,
     diagnostics::DiagnosticLog,
     editor::{self, Sockets},
     events::Projection,
@@ -1311,6 +1312,7 @@ fn recovered_workspace_sessions(
 struct GenerationCleanup<'a> {
     runtime: &'a Path,
     log: &'a DiagnosticLog,
+    file: Option<PathBuf>, // Full Eon's record of Agent conversations.
 }
 
 impl Drop for GenerationCleanup<'_> {
@@ -1318,8 +1320,15 @@ impl Drop for GenerationCleanup<'_> {
         if let Err(error) = cleanup_metadata(self.runtime) {
             self.log.note(&error);
         }
+        if let Some(file) = &self.file
+            && let Err(error) = conversation::keep_tabs(file, &[], Duration::from_secs(1))
+        {
+            self.log.note(&format!("{AGENT_RECORD}: {error}"));
+        }
     }
 }
+
+const AGENT_RECORD: &str = "cannot clean up the record of Agent conversations";
 
 #[expect(clippy::too_many_arguments, reason = "take acquired resources")]
 fn supervise(
@@ -1420,7 +1429,8 @@ fn supervise(
         log.note(&error);
     }
     // Declared after the lifecycle lock and before the listener: teardown stays locked.
-    let _metadata_cleanup = GenerationCleanup { runtime, log };
+    let file = (mode == LaunchMode::Workspace).then(|| conversation::record(base, runtime));
+    let _metadata_cleanup = GenerationCleanup { runtime, log, file };
     if let Some(attention) = &mut attention {
         for session in &sessions {
             attention.recover(session.run_id());
@@ -1689,6 +1699,7 @@ fn supervise(
                             &inputs.managed,
                             directory,
                             config,
+                            Some(runtime),
                             &inputs.defaults,
                             Some(log),
                         )
@@ -1903,6 +1914,7 @@ fn service(
                     Instant::now(),
                     inherited.as_ref().map(update::InheritedPresentation::name),
                 );
+                state.forget_closed_tabs(base, runtime);
                 // Also while an incomplete Stop waits, so the notice's confirmed
                 // Quit retries it.
                 if answer_detach_notice(&mut state, runtime, mode) {
@@ -2186,6 +2198,8 @@ impl InitialPane {
 }
 
 struct SupervisorState {
+    /// The tabs whose Agent conversations the record kept last.
+    conversation_tabs: Vec<String>,
     registry_worker: Option<session_registry::Worker>,
     registry_pending: Option<RegistryPending>,
     started_at: u64,
@@ -2331,8 +2345,28 @@ impl SupervisorState {
             pair_shown,
             pair_ya: inputs.managed.shell_bin.as_ref().map(|bin| bin.join("ya")),
             visits: Vec::new(),
+            conversation_tabs: Vec::new(),
             log,
         }
+    }
+
+    /// Drops what a closed tab's Agent popup would reopen, in a later turn while
+    /// an agent holds the record.
+    fn forget_closed_tabs(&mut self, base: &Path, runtime: &Path) {
+        let Some(workspaces) = &self.workspaces else {
+            return;
+        };
+        if workspaces.tab_ids().eq(&self.conversation_tabs) {
+            return;
+        }
+        let tabs: Vec<_> = workspaces.tab_ids().cloned().collect();
+        let record = conversation::record(base, runtime);
+        match conversation::keep_tabs(&record, &tabs, Duration::ZERO) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return,
+            Err(error) => self.log.note_once(&format!("{AGENT_RECORD}: {error}")),
+            Ok(()) => {}
+        }
+        self.conversation_tabs = tabs;
     }
 }
 
@@ -5162,6 +5196,7 @@ fn dispatch_registered_request(
                             &inputs.managed,
                             directory,
                             config,
+                            Some(runtime),
                             &inputs.defaults,
                             Some(&state.log),
                         )
@@ -5340,6 +5375,7 @@ fn edit_terminal_history(
                 &inputs.managed,
                 directory,
                 config,
+                None,
                 &inputs.defaults,
                 Some(log),
             )
@@ -10322,6 +10358,7 @@ mod tests {
     ) -> SupervisorState {
         let pair_shown = super::shown_pairs(workspaces.as_ref());
         SupervisorState {
+            conversation_tabs: Vec::new(),
             created_build: ADMISSION_GENERATION.into(),
             active_build: ADMISSION_GENERATION.into(),
             failed_starts: sessions::FailedStarts::default(),

@@ -17,6 +17,10 @@ fn main() -> ExitCode {
     if let Some(status) = atuin::dispatch(&arguments) {
         return ExitCode::from(status);
     }
+    // Claude waits for this at each prompt.
+    if let Some(status) = eon_runtime::agent_conversation(&arguments) {
+        return ExitCode::from(status);
+    }
     let launch = launch::capture();
     let app_venus = if cfg!(target_os = "macos") && launch.is_ok() {
         std::env::var_os("EON_LAUNCH_APP_VENUS")

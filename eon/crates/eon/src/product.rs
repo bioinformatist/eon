@@ -242,6 +242,7 @@ pub(crate) fn inputs(launch: Result<eon_runtime::LaunchInputs, String>) -> Input
                 &["pi"],
             ],
             agent_launch: agent_popup_launch,
+            agent_reopens_conversation: true,
         },
         orbit: configured_program("EON_ORBIT", "eon-orbit"),
         venus: configured_program("EON_VENUS", "eon-venus"),

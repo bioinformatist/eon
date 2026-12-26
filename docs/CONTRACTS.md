@@ -2112,6 +2112,9 @@ names its socket. CLI JSON names a session `session` and a terminal
   built-in Agent command for Claude is `claude`, in place of `claude --resume`,
   and the rules for a directory with no earlier session and for a command that
   ends.
+  Amended on 2026-12-24 (approved by eon-desk) by `eon-dol0n.2`: Agent popup
+  conversation. The built-in Agent popup reopens the tab's own Claude
+  conversation.
 - **Consumer:** One local CLI or approved composition controlling a live Eon
   supervisor.
 - **Trigger:** The client submits one versioned session or supervisor-lifecycle
@@ -2883,9 +2886,11 @@ names its socket. CLI JSON names a session `session` and a terminal
   source and on macOS, a new Agent `auto` popup runs the first command with
   an executable on the terminal PATH in the order `claude`,
   `codex resume --no-daemon`, `agy --continue`, `opencode --continue`, `grok`,
-  `pi`. In a directory with no earlier session, once the agent is signed in
-  and the directory is trusted, a built-in command opens a new session, or a
-  picker whose Esc opens one. One popup start runs one built-in command: when
+  `pi`. `claude` takes the arguments that Agent popup conversation below adds.
+  In a directory with no earlier session, once the agent is signed in and the
+  directory is trusted, a built-in command opens a new session, or a picker
+  whose Esc opens one, unless Agent popup conversation reopens the tab's
+  conversation or asks first. One popup start runs one built-in command: when
   it ends, whatever its status, Eon starts no other command in its place. A
   managed refusal or invalid or unreadable configuration never retries
   through this built-in path.
@@ -2906,7 +2911,8 @@ names its socket. CLI JSON names a session `session` and a terminal
   expanded pane when its popup was shown or the tab had no panes. In other
   cases the tab keeps its selection. Parking starts
   and stops nothing and cannot fail on terminal or column capacity. The next
-  Agent invocation starts a fresh agent at the new directory. Files defaults to
+  Agent invocation starts an agent at the new directory, under Agent popup
+  conversation below. Files defaults to
   Alt+Shift+Y and runs the pinned Yazi at the tab directory with Eon's packaged
   popup configuration. Files is the tab's pair (EON-C18), whose key table,
   footers and Zoxide rules apply. `[popups.files]` accepts `keybinding` and
@@ -3098,6 +3104,96 @@ names its socket. CLI JSON names a session `session` and a terminal
   name and runs `eon session rename` for the popup's session (an empty
   name clears it), and Close this session runs `eon session close` for the
   popup's own `sN`, keeping its confirmation. None adds an EONW action.
+- **Agent popup conversation.** `[popups.agent] conversation` is `"same"` by
+  default. With it, a new built-in Agent `auto` popup that runs `claude`
+  reopens the tab's own conversation by its exact ID. `"new"` keeps the start
+  without this clause: no hook, no record, the same arguments. The value is
+  read when an Agent popup starts. It covers `claude` only: every other agent
+  starts as Runtime policy says with either value, so built-in `agy` and
+  `opencode` continue the directory's last conversation, `codex` opens its
+  picker, and Eon does not keep their conversations apart by tab.
+  - **Memory.** Eon remembers at most one conversation for each tab and launch
+    directory, with its provider and native store, which is the agent's
+    effective configuration directory. Two paths of one directory are one
+    store. It reopens that conversation only with the same provider and store,
+    and not when Eon cannot establish the store. Without one it starts a new
+    conversation. The end of the agent, a hidden or stopped popup and a parked
+    Agent keep the memory. The end of the tab removes it. It does not outlive
+    the window lifetime, and a tab made by recovery inherits none.
+  - **Order.** Launches of one tab and directory are ordered by the creation of
+    their popup terminals, not by when they answer or start. A launch takes
+    over an existing memory only when no later launch has done so. A resume
+    also needs the memory still there and unchanged since the launch read it.
+    Otherwise the launch starts nothing. When a memory was dropped at the
+    limit, its order ends with it, and any launch may begin a new one with a
+    new conversation. Only the latest launch that took over the memory changes
+    it by its reports, so a parked Agent or a popup that waited at a question
+    never takes it back.
+  - **Reports.** Eon starts `claude` with hooks given on its command line, and
+    writes no file of the agent. A process that Claude starts itself, such as a
+    copy in the background, can keep these hooks and outlive the window. The
+    hook starts `/bin/sh` without inherited `SHELLOPTS`, `BASHOPTS`,
+    `BASH_XTRACEFD` and `BASH_ENV`, with a fixed script and with the paths as
+    arguments, and looks up no program on PATH. While the window's runtime
+    folder belongs to the user, the script tries to run an Eon helper by the
+    absolute path of the window's `eon` link (EON-C11), which Update moves to
+    the new build. The helper takes only the conversation ID and Claude's
+    process ID, from its environment. It discards the hook's input without
+    parsing it, never stores, logs or prints it, also not in an error or crash,
+    prints nothing and exits 0, by itself after at most 1 second. If the helper
+    cannot start or exits nonzero, the script discards the input until it ends
+    or Claude's own limit stops the hook, prints nothing and exits 0 at the end
+    of the input. When the helper exits 0 before EOF, the script leaves the
+    remaining input unread. A report counts only when it names the exact
+    process that Eon started, while that process lives. Eon believes the process
+    and the conversation ID that a report names and does not authenticate its
+    sender, so what this clause says about reports holds for those that Claude
+    itself sends. While hooks are on and work, Claude reports at each prompt and
+    when a conversation is resumed.
+  - **Last accepted report.** Eon knows a conversation only from the last
+    report it accepted. After a switch inside Claude that was not reported, Eon
+    reopens the conversation of the last accepted report without a notice when
+    the next Agent popup would otherwise reopen that conversation, no earlier
+    question under Question applies and there is no unreported resume. When
+    Eon's last resume is not reported, for example because hooks are off, the
+    next Agent popup that would reopen that conversation asks, after the
+    questions that come before this one under Question.
+  - **One view.** Before the agent starts, Eon claims the conversation ID under
+    one lock for the runtime directory. The claim lasts until that process ends
+    or reports another conversation. Eon resumes a conversation only under such
+    a claim, and it never claims one that a run of this window's Agent popups
+    holds at that moment by its last accepted report or claim, also when that
+    run is now a pane. A switch inside an agent that is reported between the
+    claim and the start is not prevented. For this, the same provider and ID
+    are the same conversation, whatever store either run names. When Eon cannot
+    tell whether such a run is alive, it does not resume. A conversation that
+    the person opens inside an agent, or outside the Agent popup, is not
+    prevented.
+  - **Question.** The popup asks in its own terminal before it starts the
+    agent, in this order: when Eon cannot read the window's record, when such a
+    run holds the conversation, or when Eon cannot tell, Enter starts a new
+    conversation. When the last resume was not reported, Enter tries again,
+    which is the same start as without a question, and `n` starts a new
+    conversation. Esc and EOF close the popup in every case. The text names the
+    agent and, when Eon knows it, that the conversation is open in another
+    pane. It holds no conversation title or text. A launch that starts nothing
+    after a question or a claim says why in one line, which stays in the popup
+    until Enter or EOF.
+  - **Record.** Runtime owns one private file for each window lifetime (0600,
+    in one 0700 directory at the base of the runtime directory, atomic rename,
+    format version 1, at most 1 MiB and 64 remembered conversations). It holds
+    IDs, paths, tab, terminal, run and process identities, and no conversation
+    text. A `claude` ID is a UUID. At the limit Eon drops the oldest memory
+    whose latest launch has ended and whose conversation no live run holds, and
+    no other one. A new conversation that cannot be recorded starts as with
+    `"new"` and leaves the memory as it is. A resume that cannot be recorded
+    starts nothing and keeps the memory. The clean end of the window removes
+    the file once no recorded process lives. A build that takes a window over
+    by Update reads that window's format. A file that is foreign-owned,
+    malformed, too large or of another version is never overwritten, and Eon
+    resumes nothing from it.
+  - **Explicit commands.** `[popups.agent] command` as argv and EON-C40's
+    `popup_command` get no added argument, hook or record.
 - **Control authority:** The supervisor admits each request, including
   subscriptions, the Reserved Stop and requests it defers to the session
   registry, by its principal before any terminal read, process start or
@@ -7991,13 +8087,17 @@ A missing or nonexecutable agy is `start`; an invalid reset timestamp is
   Confirmed on 2026-12-21 by eon-desk for `eon-0w5w1`, with no change to this
   text: running the person's own Atuin first fixes a bug and keeps the meaning
   of `shell.atuin`, and the `atuinPackage` argument is an addition.
+  Amended on 2026-12-24 (approved by eon-desk) by `eon-dol0n.2`: the default of
+  `popups.agent.conversation` is the one exception to defaults that keep earlier
+  behavior.
 - **Consumer:** People, scripts and agents that use Eon 0.x on x86_64 Linux on
   native Wayland and upgrade or roll back within 0.x.
 - **Trigger:** Installing a later 0.x release over an earlier one at or above
   its declared migration floor, or rolling back to one.
 - **Result:** A `config.toml` that loaded in the earlier release loads with
   the same meaning or, for a deprecated key, its documented replacement and a
-  warning naming it. A removed key warns and never stops startup, unless
+  warning naming it. The default named under Additive evolution is the one
+  exception. A removed key warns and never stops startup, unless
   ignoring it would widen access, run something the user did not configure,
   or lose data. A `[popups.<id>]` table for a built-in popup that a release
   lacks fails that release's startup instead of warning (EON-C9, EON-C10), so
@@ -8025,7 +8125,9 @@ A missing or nonexecutable agy is `start`; an invalid reset timestamp is
     names the standalone Orbit interfaces that are experimental instead.
   - **Additive evolution.** A release extends a stable interface only with
     optional commands, flags, JSON fields and values, and settings whose
-    defaults keep earlier behavior. JSON readers ignore fields and values
+    defaults keep earlier behavior. One approved exception:
+    `popups.agent.conversation` defaults to `"same"` (EON-C10). `"new"` keeps
+    the earlier behavior exactly. JSON readers ignore fields and values
     they do not know; `config.toml` warns about a key it does not know,
     naming the key and file, and starts.
   - **Deprecation.** A stable command, flag, environment variable, JSON field

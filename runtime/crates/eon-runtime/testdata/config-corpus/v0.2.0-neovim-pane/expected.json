@@ -54,6 +54,7 @@
     "popups": {
       "agent": {
         "command": "auto",
+        "conversation": "same",
         "enabled": true,
         "keep_alive": true,
         "keybinding": "Alt+Shift+L",

@@ -399,7 +399,7 @@ fn workspace_picker(inputs: &Inputs) -> i32 {
     status
 }
 
-fn wait_for_enter() {
+pub(crate) fn wait_for_enter() {
     print!("\nPress Enter to close");
     let _ = std::io::stdout().flush();
     let _ = std::io::stdin().read_line(&mut String::new());

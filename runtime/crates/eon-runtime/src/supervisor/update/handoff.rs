@@ -927,6 +927,7 @@ fn resume(inputs: &Inputs, arguments: &[OsString]) -> io::Result<i32> {
     let _cleanup = GenerationCleanup {
         runtime: &runtime,
         log: &log,
+        file: Some(crate::conversation::record(&base, &runtime)),
     };
     control.0.enable_cleanup();
     update.0.enable_cleanup();

@@ -10,6 +10,15 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Action needed: if you want the Agent popup to start a new Claude conversation
+  each time, as before, set `conversation = "new"` under `[popups.agent]`. The
+  new default `"same"` reopens the tab's own Claude conversation, and asks first
+  when that conversation is still open in another pane, when Eon cannot tell, or
+  when it did not open last time. For this, Eon adds hooks to the `claude`
+  command that report the conversation ID and never keep prompt text. This covers
+  Claude started by the built-in Agent popup without an agent configuration.
+  Explicit commands and other agents start as before (`eon-dol0n.2`, EON-C10,
+  EON-C37).
 - On Linux, the notice that terminals still run now also comes when the Eon
   window crashed or was killed, or when a failed Reload left no window, but not
   yet for a window carried through an in-place update. It gives

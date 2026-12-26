@@ -5,6 +5,7 @@ mod attention;
 mod checkpoint;
 mod cli;
 mod control;
+mod conversation;
 mod diagnostics;
 mod editor;
 mod events;
@@ -33,6 +34,7 @@ mod workspace;
 
 pub use cli::{Inputs, ReleaseStage, quota_facts_json, run, wants_json};
 pub use control::Error;
+pub use conversation::agent_conversation;
 pub use eon_workspace_protocol::launch::LAUNCH_CAPTURE_PREFIX;
 pub use generation::current_generation as build_identity;
 pub use launch_environment::{

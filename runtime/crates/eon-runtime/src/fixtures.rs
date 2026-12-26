@@ -211,6 +211,7 @@ pub(crate) fn inputs() -> Inputs {
             editor_open_in: crate::EditorOpenIn::Popup,
             agent_commands: &[],
             agent_launch: |_, _| Ok(None),
+            agent_reopens_conversation: true,
         },
         orbit: "fixture-orbit".into(),
         venus: "fixture-venus".into(),

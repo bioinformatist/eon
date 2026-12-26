@@ -57,6 +57,7 @@
         "command": [
           "claude"
         ],
+        "conversation": "same",
         "enabled": true,
         "keep_alive": false,
         "keybinding": "Alt+Shift+C",

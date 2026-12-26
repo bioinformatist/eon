@@ -319,6 +319,11 @@ pub(crate) struct WorkspaceSet {
 }
 
 impl WorkspaceSet {
+    pub(crate) fn tab_ids(&self) -> impl Iterator<Item = &String> {
+        let tabs = self.workspaces.iter().flat_map(|workspace| &workspace.tabs);
+        tabs.map(|tab| &tab.id)
+    }
+
     /// Whether the allocator's initial tab is still pending its first pane.
     pub(crate) fn initial_tab_pending(&self) -> bool {
         self.ids.first_reserved

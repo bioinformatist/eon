@@ -474,6 +474,7 @@ fn source(root: &Path, inputs: &Inputs) {
     let _cleanup = GenerationCleanup {
         runtime: &runtime,
         log: &log,
+        file: Some(crate::conversation::record(&base, &runtime)),
     };
     let foreign = update::fault("foreign-fd").then(|| {
         let file = File::create(root.join("foreign")).unwrap();

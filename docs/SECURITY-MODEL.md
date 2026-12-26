@@ -264,6 +264,27 @@ quit that window without asking (`docs/USAGE.md:1887`,
 `runtime/crates/eon-runtime/src/windows.rs:708`). Backend daemon behavior
 requires version-specific validation.
 
+With `[popups.agent] conversation = "same"`, the default, the built-in Agent
+popup starts `claude` with two hooks on its command line, so that Eon learns
+which conversation the tab has (EON-C10,
+`runtime/crates/eon-runtime/src/conversation.rs`). Claude hands the text of each
+prompt to these hooks. The hook is a fixed `/bin/sh` line that passes the text
+to an Eon helper as its input. The helper takes only the conversation ID and
+Claude's process ID, from its environment. It reads the input and discards it. It
+never parses, writes, logs or prints prompt text, also not in an error or crash.
+If the helper cannot start or exits nonzero, the shell line discards the input
+unseen. A report names a Claude process, and Eon accepts it only when that is the
+process it started for the popup and it still runs. Eon does not check who sent
+the report, so any process of the same user can send one that names that process
+and change which conversation the tab reopens. The record is one file for each
+window in the folder `agent-conversations` of the runtime directory. The folder
+has mode 0700 and the file 0600. The file holds conversation IDs, folder paths,
+tab and terminal IDs and process numbers, and no title or text of a
+conversation. Eon removes it at the clean end of the window once no recorded
+process lives, so it can stay after a crash. A background copy that Claude starts
+can keep the hooks after the window ends. With `conversation = "new"`, or with an
+explicit command, Eon adds no hook and writes no record.
+
 Interactive launch inherits its process environment, applies backend
 `unset_env` removals and then backend overrides. Headless `run` clears its
 command environment, repopulates it from the inherited environment minus

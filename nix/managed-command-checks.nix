@@ -104,6 +104,14 @@ let
     esac
     exec ${eonPackage}/libexec/eon/atuin-fallback/atuin "$@"
   '';
+  # A Claude that still has its BASH_ENV and runs its own hook line once.
+  fakeClaude = pkgs.writeScript "claude" ''
+    #!/bin/sh
+    [ "$BASH_ENV" = "$HOME/slow" ] || exit 1
+    eval "set -- $(printf %s "$2" | ${pkgs.jq}/bin/jq -r '.hooks.UserPromptSubmit[0].hooks[0].args | @sh')"
+    export CLAUDE_PID=$$ CLAUDE_CODE_SESSION_ID=00000000-0000-4000-8000-000000000001
+    ${pkgs.coreutils}/bin/timeout 4 ${pkgs.coreutils}/bin/env "$@" < /dev/null || true
+  '';
 in
 pkgs.runCommand "eon-managed-command-path-check" { } ''
   fail() {
@@ -146,6 +154,16 @@ pkgs.runCommand "eon-managed-command-path-check" { } ''
   }
   test "$(${pkgs.coreutils}/bin/readlink -f "$(command -v eon)")" = "$(${pkgs.coreutils}/bin/readlink -f ${eonPackage}/bin/eon)" \
     || fail "eon on the managed PATH is not the package's eon"
+  # A slow BASH_ENV file never costs a report through this package's Bash wrapper (EON-C10).
+  ${pkgs.coreutils}/bin/mkdir -p "$HOME/window" "$HOME/claude"
+  ${pkgs.coreutils}/bin/ln -s ${eonPackage}/libexec/eon/bin/eon "$HOME/window/eon"
+  ${pkgs.coreutils}/bin/ln -s ${fakeClaude} "$HOME/claude/claude"
+  echo '${pkgs.coreutils}/bin/sleep 5' > "$HOME/slow"
+  BASH_ENV="$HOME/slow" EON_TERMINAL=terminal-1.run EON_TAB=t1 PATH="$HOME/claude:$PATH" "$HOME/window/eon" \
+    --eon-agent-conversation "$HOME/agent-conversations/window.json" "$HOME/window" < /dev/null \
+    || fail "the Agent popup's Claude did not start or lost its BASH_ENV"
+  ${pkgs.gnugrep}/bin/grep -qF 00000000-0000-4000-8000-000000000001 "$HOME/agent-conversations/window.json" \
+    || fail "a slow BASH_ENV file cost the report"
   for command in nu bash; do
     version_output=$("$command" --version) || fail "$command --version failed"
     test -n "$version_output" && test "$("eon-$command" --version)" = "$version_output" \
