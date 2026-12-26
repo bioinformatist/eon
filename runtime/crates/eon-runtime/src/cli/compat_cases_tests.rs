@@ -16,7 +16,7 @@ const NEEDS: &str = "run=-- true;edit=-- /d;files reveal=/d;tab directory=t1 -- 
     --entry=name --profile /d;session=ps-0123456789abcdef0123456789abcdef0123456789abcdef;\
     --clear excludes= name;--check excludes= --install";
 
-fn needs(key: &str) -> &'static str {
+pub(crate) fn needs(key: &str) -> &'static str {
     let mut rows = NEEDS.split(';').filter_map(|row| row.split_once('='));
     rows.find(|row| row.0 == key).map_or("", |row| row.1)
 }

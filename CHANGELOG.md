@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- An option error after `--json` is printed as JSON again where words in a help
+  note, or `eon eon --dir --json`, made it plain text (`eon-h1hma`,
+  `eon-r5x9r`, EON-C10).
 - `eon update` no longer mistakes an alias to a single Nix generation for the
   profile link. Its advice and deprecation notice use `/ABS/PROFILE` when there
   is no profile link, including for a frozen generation, and `--install` refuses

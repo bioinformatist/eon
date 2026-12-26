@@ -197,9 +197,10 @@ fn finish(product: &str, arguments: &[OsString], result: Result<i32, Error>) -> 
 /// Whether the selected command requests JSON errors. Anima keeps its own output.
 fn wants_json_error(product: &str, arguments: &[OsString]) -> bool {
     if product == "eonbase" {
-        // Lifecycle commands take `--` as an operand; only a launch ends its options there.
+        // Only a launch starts with `-`, takes `--application-id`, and ends options at `--`.
         let launch = matches!(arguments.first(), Some(word) if word.as_bytes().starts_with(b"-"));
-        return option_json(EONBASE_USAGE, arguments, launch);
+        let syntax = if launch { EONBASE_USAGE } else { "" };
+        return option_json(syntax, &[], arguments, launch);
     }
     let first = arguments.first().and_then(|word| word.to_str());
     if matches!(first, Some("--dir" | "--no-anima")) {
@@ -239,7 +240,11 @@ fn wants_json_error(product: &str, arguments: &[OsString]) -> bool {
     let (command, rest) = HELP_SECTIONS
         .iter()
         .flat_map(|(_, rows)| rows.iter().map(|row| row.0))
-        .filter(|command| control_path && (!control || !command.starts_with("session registry")))
+        .filter(|command| {
+            *command != "eon"
+                && control_path
+                && (!control || !command.starts_with("session registry"))
+        })
         .filter_map(|command| {
             let mut rest = words.iter();
             command
@@ -253,39 +258,39 @@ fn wants_json_error(product: &str, arguments: &[OsString]) -> bool {
 }
 
 /// Whether `--json` is in an option slot of `eon COMMAND ARGUMENTS` (EON-C10): past the
-/// value-flag operands its help syntax and notes show, and before any other `--`.
+/// value-flag operands its command syntax names, and before any other `--`.
 /// Control commands arrive with their window selectors already removed.
 pub fn wants_json(command: &str, arguments: &[OsString]) -> bool {
     let mut rows = HELP_SECTIONS.iter().flat_map(|(_, rows)| rows.iter());
-    let syntax = rows.find(|row| row.0 == command).map(|row| row.2);
-    let notes = HELP_NOTES.iter().filter(|note| note.0.contains(&command));
-    let text: Vec<_> = syntax.into_iter().chain(notes.map(|note| note.1)).collect();
-    let mut text = text.join("\n").replace("--window ID", "");
-    if command == "events" {
-        text.push_str("\n--window ID");
-    }
-    option_json(&text, arguments, true)
+    let syntax = rows.find(|row| row.0 == command).map_or("", |row| row.2);
+    // Value flags omitted from their command's help row syntax.
+    let extra: &[&str] = match command {
+        "eon" => &["--dir"],
+        "events" => &["--window"],
+        "update" => &["--prefix", "--profile", "--entry"],
+        _ => &[],
+    };
+    option_json(syntax, extra, arguments, true)
 }
 
-fn option_json(text: &str, arguments: &[OsString], ends: bool) -> bool {
-    let words: Vec<_> = text
+fn option_json(syntax: &str, extra: &[&str], arguments: &[OsString], ends: bool) -> bool {
+    let words: Vec<_> = syntax
         .split(|c: char| c.is_whitespace() || "[]|".contains(c))
         .collect();
-    // A metavar may end a sentence; a flag that does introduces none.
     let value_flag = |argument: &OsString| {
-        words.windows(2).any(|pair| {
-            let metavar = pair[1].trim_end_matches(['.', ',']);
-            pair[0].len() > 2
-                && pair[0].starts_with("--")
-                && argument == pair[0]
-                && metavar
-                    .bytes()
-                    .all(|byte| byte.is_ascii_uppercase() || byte == b':')
-                && !metavar.is_empty()
-        })
+        extra.iter().any(|flag| argument == flag)
+            || words.windows(2).any(|pair| {
+                pair[0].len() > 2
+                    && pair[0].starts_with("--")
+                    && argument == pair[0]
+                    && pair[1]
+                        .bytes()
+                        .all(|byte| byte.is_ascii_uppercase() || byte == b':')
+                    && !pair[1].is_empty()
+            })
     };
     // A launch directory, or an option before a child command, never takes `--`.
-    let child = text.contains("-- COMMAND");
+    let child = syntax.contains("-- COMMAND");
     let mut arguments = arguments.iter();
     while let Some(argument) = arguments.next() {
         if value_flag(argument) {
@@ -5086,6 +5091,7 @@ mod tests {
         for (product, words, json) in [
             ("eon", "events --tab -- --json", true),
             ("eon", "events --tab -- --json --bogus", true),
+            ("eon", "events --window --json", false),
             ("eon", "--window w1 events --session --json", false),
             ("eon", "window stop --dir --json", true),
             ("eon", "window stop --json", true),
@@ -5146,6 +5152,8 @@ mod tests {
             ("eon", "pane close --window --json", false),
             ("eon", "pane send --enter --json", true),
             ("eon", "pane send --enter -- --json", false),
+            // HELP_NOTES for pane send has "--enter.\nKEY", which must not add a value flag.
+            ("eon", "pane send --enter. --json", true),
             ("eon", "pane wait p1 --until settled --json", true),
             ("eon", "pane wait p1 --timeout --json", false),
             (
@@ -5157,6 +5165,8 @@ mod tests {
             ("eon", "--window -- events --json", true),
             ("eon", "--window session --json", true),
             ("eon", "--window --json", false),
+            ("eon", "--dir --json", false),
+            ("eon", "--dir -- --json", false),
             ("eon", "--dir run --json", true),
             ("eon", "--dir anima --json", true),
             ("eon", "--no-anima --window -- events --json", false),
@@ -5169,6 +5179,7 @@ mod tests {
             ("eon", "session registry --json", true),
             ("eon", "import nova --from --json", false),
             ("eon", "update --check --profile --json", false),
+            ("eon", "update --check --entry --json", false),
             ("eon", "update --json", true),
             ("eon", "update --refresh --json", true),
             ("eon", "tutor -- --json", false),
@@ -5195,8 +5206,11 @@ mod tests {
             ("eon", "--bogus anima --json", true),
             ("eon", "--window w1 pane --tab --json create", false),
             ("eon", "bogus --json", true),
+            ("eon", "eon --dir --json", true),
             ("eonbase", "stop --json g1", true),
             ("eonbase", "stop -- --json", true),
+            ("eonbase", "stop --application-id --json", true),
+            ("eonbase", "--application-id --json", false),
             ("eonbase", "--application-id -- --json", false),
             ("eonbase", "-- command --json", false),
         ] {
@@ -5205,6 +5219,25 @@ mod tests {
         }
         let arguments = ["session new", "--name", "--json"].map(OsString::from);
         assert!(wants_json_error("eon", &arguments));
+    }
+
+    #[test]
+    fn wants_json_matches_pinned_value_flags() {
+        let fixture: toml::Table =
+            toml::from_str(include_str!("../testdata/compat/v0.2.0.toml")).unwrap();
+        let commands: std::collections::BTreeMap<String, Vec<String>> =
+            fixture["commands"].clone().try_into().unwrap();
+        let shared: Vec<String> = fixture["shared-flags"]["flags"].clone().try_into().unwrap();
+        for (path, mut flags) in commands {
+            if path == "events" {
+                flags.extend(shared.iter().cloned());
+            }
+            for flag in flags {
+                let takes_value = !compat_cases_tests::needs(&flag).is_empty();
+                let arguments = [OsString::from(&flag), OsString::from("--json")];
+                assert_eq!(wants_json(&path, &arguments), !takes_value, "{path} {flag}");
+            }
+        }
     }
 
     #[test]
