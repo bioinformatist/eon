@@ -10,6 +10,13 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- When a window fails to answer a probe, `eon events` and `eon pane wait`
+  exit 4 and omit `"type":"refusal"` from the JSON error. While Eon looks for
+  the window, three cases can still give a refusal: a default window that
+  closes or denies the connection, an independent window that has ended, and
+  a peer that closes before the request is written. If Eon cannot start
+  watching stdout, both commands exit 1 and report the error on stderr
+  (`eon-twrzu`).
 - `eon pane wait` now exits 1 with `wait-timeout` when the limit passes even
   if events keep arriving. `--timeout` starts before the connection is set
   up. Setup has its own time limits, and the first snapshot is always tested,

@@ -187,17 +187,24 @@ pub(super) fn wait(inputs: &Inputs, arguments: &[OsString]) -> Result<i32, Error
 
 /// Runs `subscribed` with stdout watched and interrupts handled as a stream's (EON-C39).
 fn watched(subscribed: impl FnOnce(&Output) -> Result<i32, Error>) -> Result<i32, Error> {
-    let previous = crate::platform::events_interrupt().map_err(lost)?;
     let output = std::io::stdout();
-    let stdout = Output::watch(output.as_fd()).map_err(lost)?;
-    let result = if stdout.closed().map_err(lost)? {
+    with_watch(|| Output::watch(output.as_fd()), subscribed)
+}
+
+fn with_watch<'a>(
+    watch: impl FnOnce() -> std::io::Result<Output<'a>>,
+    subscribed: impl FnOnce(&Output) -> Result<i32, Error>,
+) -> Result<i32, Error> {
+    let _interrupt = crate::platform::events_interrupt().map_err(lost)?;
+    let stdout = watch().map_err(|e| endpoint::stdout_failure(&e))?;
+    let result = if stdout.closed().map_err(|e| endpoint::stdout_failure(&e))? {
         Ok(0)
     } else {
         subscribed(&stdout)
     };
-    previous.restore();
     // A reader that left ends the stream, but never hides a failed stdout write.
-    if endpoint::STDOUT.load(Relaxed) != endpoint::STDOUT_FAILED && stdout.closed().map_err(lost)? {
+    if endpoint::STDOUT.load(Relaxed) != endpoint::STDOUT_FAILED && stdout.closed().unwrap_or(false)
+    {
         Ok(0)
     } else {
         result
@@ -225,8 +232,12 @@ fn subscribe(
         after: options.after,
     };
     validate_action(caller.clone(), action.clone()).map_err(|error| Error::usage(error.detail))?;
-    let resolved = match resolve_workspace(inputs, options.target, caller.as_deref()) {
+    use crate::generation::{ResolutionPolicy, resolve_or_route_window_generation as resolve};
+    let transport = std::cell::Cell::new(false);
+    let policy = ResolutionPolicy::Subscription(&transport);
+    let resolved = match resolve(inputs, options.target, caller.as_deref(), policy) {
         Ok(resolved) => resolved,
+        Err(error) if transport.get() => return Err(Error::unreachable(error.detail)),
         Err(error) => {
             let refused = refused(&mut output, &mut errors, stdout, &error, take);
             return stream_result(refused, stdout);
@@ -1189,6 +1200,115 @@ pub(super) mod tests {
         }
         endpoint::STDOUT.store(0, Relaxed);
     }
+    #[test]
+    fn watch_start_failure_is_local() {
+        let result = with_watch(
+            || Err(std::io::Error::other("watch failed")),
+            |_| unreachable!(),
+        );
+        let error = result.unwrap_err();
+        assert_eq!(error.status, 1, "{error:?}");
+        assert_eq!(endpoint::STDOUT.swap(0, Relaxed), endpoint::STDOUT_FAILED);
+    }
+
+    #[test]
+    fn discovery_distinguishes_unanswered_probes_from_refusals() {
+        use crate::generation::tests::{bind_private_socket, private_generation_dir};
+        const CHILD: &str = "EON_TEST_EVENTS";
+        let id = "g1-00000000000000000000000000000158";
+        if let Ok(mode) = env::var(CHILD) {
+            let inputs = crate::fixtures::inputs();
+            if matches!(mode.as_str(), "closed" | "refused") {
+                use crate::generation::tests::{fixture_runtime_reply, serve_replies};
+                let base = PathBuf::from(env::var_os("EON_RUNTIME_DIR").unwrap());
+                let dir = crate::generation::generation_directory(&base, id);
+                let listener = bind_private_socket(&dir.join("eon.sock"));
+                let closed = mode == "closed";
+                thread::spawn(move || {
+                    if closed {
+                        serve_replies(listener, &[&[], &[]]);
+                    } else {
+                        let runtime =
+                            fixture_runtime_reply(id, ((id, id), None, true, false, false));
+                        let reply = Response::Failure(failure("stop-incomplete", "stopping"));
+                        let refused = wire::encode_response(&reply).unwrap();
+                        serve_replies(listener, &[&runtime, &refused, &runtime, &refused]);
+                    }
+                });
+            }
+            println!();
+            for mut words in [
+                args(&["events", "--json"]),
+                wait_args("p1 --until settled --json"),
+            ] {
+                if mode == "missing" {
+                    words.extend(args(&["--window", &format!("w-{id}")]));
+                }
+                let result = super::super::execute(&inputs, words.clone());
+                let status = finish("eon", &words, result).unwrap();
+                assert_eq!(status, if mode == "missing" { 3 } else { 4 });
+            }
+            return;
+        }
+        for (mode, route, code) in [
+            ("bogus", Some("bogus"), "supervisor-unavailable"),
+            ("missing", None, "unknown-window"),
+            ("closed", Some(id), "supervisor-unavailable"),
+            ("file", Some(id), "supervisor-unavailable"),
+            ("refused", Some(id), "supervisor-unavailable"),
+        ] {
+            let root = crate::test_support::TempDir::private();
+            if route == Some(id) {
+                let dir = private_generation_dir(&root, id);
+                if mode == "file" {
+                    std::fs::write(dir.join("eon.sock"), []).unwrap();
+                }
+            }
+            let out = Command::new(env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "cli::events::tests::discovery_distinguishes_unanswered_probes_from_refusals",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("EON_TEST_SANDBOX", "1")
+                .envs([("HOME", &*root), ("EON_RUNTIME_DIR", &*root)])
+                .env(CHILD, mode)
+                .envs((mode == "refused").then_some(("EON_TERMINAL", "terminal-1.run-1")))
+                .envs(route.map(|route| ("EON_ROUTED", route)))
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success() && out.stderr.is_empty(),
+                "{mode}: {out:?}"
+            );
+            let text = String::from_utf8(out.stdout).unwrap();
+            let frames: Vec<serde_json::Value> = text
+                .lines()
+                .filter_map(|line| serde_json::from_str(line).ok())
+                .collect();
+            assert_eq!(frames.len(), 2, "{text}");
+            for frame in frames {
+                assert_eq!(frame["schema_version"], 1);
+                assert_eq!(frame["error"]["code"], code, "{frame}");
+                if mode == "refused" {
+                    assert!(
+                        frame["error"]["detail"]
+                            .as_str()
+                            .unwrap()
+                            .contains("stop-incomplete"),
+                        "{frame}"
+                    );
+                }
+                assert_eq!(
+                    frame.get("type").and_then(|t| t.as_str()),
+                    (mode != "closed").then_some("refusal"),
+                    "{frame}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn filters_are_distinct_and_resume_is_strict() {
         let options = parse(&args(&[

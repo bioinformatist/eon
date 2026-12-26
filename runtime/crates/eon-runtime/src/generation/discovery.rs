@@ -34,8 +34,9 @@ pub(crate) struct ResolvedWorkspace {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ResolutionPolicy {
+pub(crate) enum ResolutionPolicy<'a> {
     Workspace,
+    Subscription(&'a std::cell::Cell<bool>),
     Reload,
 }
 
@@ -151,7 +152,7 @@ fn scan_namespace(
     namespace: Namespace<'_>,
     caller: Option<&str>,
     deadline: Option<Instant>,
-    policy: Option<ResolutionPolicy>,
+    policy: Option<ResolutionPolicy<'_>>,
 ) -> Result<CallerScan, String> {
     use ResolutionPolicy::*;
     let mut scan = CallerScan::default();
@@ -159,7 +160,7 @@ fn scan_namespace(
         let Some(id) = id.to_str().filter(|id| valid_generation(id)) else {
             let detail = format!("invalid generation directory {}", path.display());
             match policy {
-                Some(Workspace) => return Err(detail),
+                Some(Workspace | Subscription(_)) => return Err(detail),
                 Some(Reload) => {
                     let raw = id.to_string_lossy().into_owned();
                     scan.failures.push((raw.clone(), corrupt(detail)));
@@ -186,7 +187,8 @@ fn scan_namespace(
             match validates_caller(&path.join("eon.sock"), caller, limit.unwrap()) {
                 Ok(true) => {
                     scan.owners.push(id.to_owned());
-                    if policy == Some(Workspace) && scan.owners.len() > 1 {
+                    if matches!(policy, Some(Workspace | Subscription(_))) && scan.owners.len() > 1
+                    {
                         break;
                     }
                 }
@@ -339,13 +341,23 @@ pub(crate) fn resolve_or_route_window_generation(
             window: window.clone(),
         })
     };
+    let classify = |kind, dispatched| {
+        if let ResolutionPolicy::Subscription(lost) = policy {
+            lost.set(
+                matches!(kind, Unreachable | Dead | Denied | Starting)
+                    || (dispatched && kind != Incompatible),
+            );
+        }
+    };
     let failed = |id: &str, error: EndpointFailure| {
+        classify(error.kind, error.dispatched);
         let tail = crate::control::advice(error.kind, false);
         unavail(format!("Eon window {}: {}{tail}", label(id), error.detail))
     };
     let unavailable = |id: &str, detail: String| failed(id, corrupt(detail));
     let code = |r, w| if reload { r } else { w };
     let refused = |id: &str, error: EndpointFailure| {
+        classify(error.kind, error.dispatched);
         if error.kind == Incompatible
             && let Some(version) = live_legacy_protocol(error.protocol)
         {
@@ -450,6 +462,7 @@ pub(crate) fn resolve_or_route_window_generation(
             }
         } else {
             if scan.owners.len() <= 1 && Instant::now() >= deadline {
+                classify(Unreachable, false);
                 return Err(unavail(
                     "caller discovery exceeded the supervisor inspection deadline; no action sent"
                         .into(),
@@ -551,12 +564,8 @@ fn validates_caller(
     match send_action_from_until(socket, Some(caller.into()), action, deadline)? {
         ControlResponse::Workspace(Response::Snapshot(_)) => Ok(true),
         ControlResponse::Workspace(Response::Failure(e)) if e.code == "unknown-caller" => Ok(false),
-        ControlResponse::Workspace(Response::Failure(e)) => Err(EndpointFailure::new(
-            Unreachable,
-            format!(
-                "supervisor rejected caller inspection: {}: {}",
-                e.code, e.detail
-            ),
+        ControlResponse::Workspace(Response::Failure(Failure { code, detail })) => Err(corrupt(
+            format!("supervisor rejected caller inspection: {code}: {detail}"),
         )),
         _ => Err(corrupt(
             "supervisor returned the wrong result for caller inspection",

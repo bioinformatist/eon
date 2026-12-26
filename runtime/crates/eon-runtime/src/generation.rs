@@ -2075,7 +2075,7 @@ pub(crate) mod tests {
         listener
     }
 
-    fn fixture_runtime_reply(
+    pub(crate) fn fixture_runtime_reply(
         id: &str,
         opt: ((&str, &str), Option<&str>, bool, bool, bool),
     ) -> Vec<u8> {
@@ -2119,7 +2119,7 @@ pub(crate) mod tests {
         encode_lifecycle_response(&LifecycleResponse::Runtime(r)).unwrap()
     }
 
-    fn serve_replies(listener: UnixListener, replies: &[&[u8]]) -> UnixListener {
+    pub(crate) fn serve_replies(listener: UnixListener, replies: &[&[u8]]) -> UnixListener {
         use eon_workspace_protocol::v52::{HEADER_BYTES, declared_message_len};
         use std::io::{Read, Write};
         for reply in replies {

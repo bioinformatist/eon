@@ -589,8 +589,8 @@ pub(crate) fn events_interrupt() -> io::Result<EventsInterrupt> {
     Ok(EventsInterrupt(previous))
 }
 
-impl EventsInterrupt {
-    pub(crate) fn restore(self) {
+impl Drop for EventsInterrupt {
+    fn drop(&mut self) {
         // SAFETY: no supported safe restoration API; the opaque token contains
         // only a valid previous handler returned by successful signal installation.
         unsafe { libc::signal(libc::SIGINT, self.0) };
