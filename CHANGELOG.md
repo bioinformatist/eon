@@ -10,6 +10,10 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- When you close panes or tabs in quick succession, the last-tab warning
+  now appears even if an earlier close is still in progress. If that close
+  fails and another pane or tab would remain, the warning closes by itself
+  (`eon-2fs97`).
 - When a window fails to answer a probe, `eon events` and `eon pane wait`
   exit 4 and omit `"type":"refusal"` from the JSON error. While Eon looks for
   the window, three cases can still give a refusal: a default window that

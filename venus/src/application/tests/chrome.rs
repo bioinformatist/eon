@@ -193,6 +193,7 @@ fn close_prompt_asks_for_a_final_close() {
     let close_tab =
         |id: &str| WorkspaceAction::Workspace(CommonAction::CloseTab { tab: id.into() });
     let close_pane = |id: &str| WorkspaceAction::ClosePane { pane: id.into() };
+    let final_close_tab = |s: &Snapshot, a: &WorkspaceAction| final_close_tab(s, a, &[]);
 
     let one = snapshot(vec![tab("t1", &["p1"])]);
     assert_eq!(final_close_tab(&one, &close_tab("t1")), Some("t1".into()));
@@ -275,6 +276,10 @@ fn close_prompt_asks_for_a_final_close() {
             if tab == "t1" && *action == close_pane("p1")
     ));
     assert!(pane_prompt.names_live_target(&two));
+    two.tabs[0].columns.clear();
+    two.tabs[0].selected_pane = None;
+    show_test_popup(&mut two);
+    assert_eq!(final_close_tab(&two, &close_pane("p2")), None);
     assert!(!prompt(close_pane("p1")).names_live_target(&snapshot(vec![tab("t1", &["p2"])])));
     assert!(!prompt(close_tab("t1")).names_live_target(&snapshot(vec![tab("t2", &["p2"])])));
 

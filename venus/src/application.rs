@@ -17,7 +17,7 @@ use crate::{Result, launch::LaunchArguments};
 use crate::{WindowCommand, external_command};
 use eon_workspace_protocol::v52::{
     Action as WorkspaceAction, CloseConsent, CloseEnd, CloseScope, FocusReport, InvokeIntent,
-    PopupEntry, PopupTarget, Response as WorkspaceResponse, Sidebar, Snapshot,
+    PopupEntry, PopupTarget, Response as WorkspaceResponse, Sidebar, Snapshot, TargetId,
     WorkspaceAction as CommonAction,
 };
 use orbit_protocol::{
@@ -1902,6 +1902,8 @@ struct Application {
     // The newest action's answer or loss ends the wait. Intervening input cancels the close.
     close_barrier: Option<(u64, bool)>,
     held_close: Option<NativeShortcutAction>,
+    // A stale acceptance has no snapshot. Keep its IDs without a ticket until a worker snapshot.
+    closing_targets: Vec<(Option<u64>, String)>,
     /// A Stack's Close awaiting Runtime's answer, which opens its prompt (VEN-C8).
     pending_close: Option<PendingClose>,
     pending_picker: Option<PendingPicker>,
@@ -2072,6 +2074,7 @@ impl Application {
             selection_ticket: None,
             close_barrier: None,
             held_close: None,
+            closing_targets: Vec::new(),
             pending_close: None,
             pending_picker: None,
             turns: 0,
@@ -3036,31 +3039,36 @@ impl Application {
                 }
             }
             PromptTarget::QuitOtherWindow(action) => self.stop_other_window(action),
-            // The one place a consent is built: an accepted Enter, for exactly the answer shown.
+            // The one place a consent is given: an accepted Enter, for exactly the answer shown.
             PromptTarget::CloseColumn { scope, .. } => {
                 // First, since a focus change forgets a pending request.
                 self.set_workspace_focus(WorkspaceFocus::Terminal);
-                self.request_stack_close(scope.pane.clone(), Some(consent_of(&scope)));
+                self.request_stack_close(scope.pane.clone(), Some(&scope));
             }
         }
     }
 
     /// Sends a Stack's column close and awaits Runtime's answer: with no consent it stops
     /// nothing, and its `Confirm` opens the prompt.
-    fn request_stack_close(&mut self, pane: String, consent: Option<CloseConsent>) {
+    fn request_stack_close(&mut self, pane: String, scope: Option<&CloseScope>) {
+        let consent = scope.map(consent_of);
         if !stack_close_admitted(&self.presentation, consent.as_ref()) {
             bench_trace("input_rejected", "unpublished-request-geometry");
             return;
         }
-        let consented = consent.is_some();
         if let Some(ticket) = self.queue_workspace_ticket(WorkspaceAction::CloseColumn {
             pane: pane.clone(),
             consent,
         }) {
+            for terminal in scope.into_iter().flat_map(|s| &s.terminals) {
+                if let TargetId::Pane(id) = &terminal.target.id {
+                    self.closing_targets.push((Some(ticket), id.clone()));
+                }
+            }
             self.pending_close = Some(PendingClose {
                 pane,
                 ticket,
-                consented,
+                consented: scope.is_some(),
                 answer: None,
             });
         }
@@ -4558,6 +4566,25 @@ impl Application {
         let quit = self
             .quit
             .on_workspace(self.workspace_model.snapshot(), &event);
+        let before = self.closing_targets.len();
+        self.closing_targets.retain_mut(|(t, _)| match event {
+            WorkspaceEvent::Answered {
+                ticket, accepted, ..
+            } if *t == Some(ticket) => {
+                *t = None;
+                accepted
+            }
+            WorkspaceEvent::AnswersLostThrough(n) => t.is_none_or(|v| v > n),
+            _ => !snapshot || t.is_some(),
+        });
+        if !snapshot
+            && before != self.closing_targets.len()
+            && let Some(PromptTarget::CloseTab { action, .. }) =
+                self.close_prompt.as_ref().map(|p| &p.target)
+            && self.final_tab(action).is_none()
+        {
+            self.change_dialog(|app| app.close_prompt = None);
+        }
         if let WorkspaceEvent::AnswersLostThrough(through) = event {
             self.fail_popup_close(|ticket| ticket.is_none_or(|t| t <= through));
             self.pending_picker
@@ -4932,12 +4959,14 @@ impl Application {
         self.request_workspace_action(action)
     }
 
+    fn final_tab(&self, action: &WorkspaceAction) -> Option<String> {
+        let snapshot = self.workspace_model.snapshot()?;
+        final_close_tab(snapshot, action, &self.closing_targets)
+    }
+
     fn request_workspace_action(&mut self, action: WorkspaceAction) -> bool {
         if self.warning_close_last_tab
-            && let Some(tab) = self
-                .workspace_model
-                .snapshot()
-                .and_then(|snapshot| final_close_tab(snapshot, &action))
+            && let Some(tab) = self.final_tab(&action)
         {
             self.change_dialog(|app| {
                 app.close_prompt = Some(ClosePrompt::new(PromptTarget::CloseTab { tab, action }))
@@ -4957,6 +4986,12 @@ impl Application {
         use WorkspaceAction as A;
         self.forget_pending();
         let action = action.into();
+        let target = match &action {
+            Outgoing::Action(
+                A::Workspace(CommonAction::CloseTab { tab: id }) | A::ClosePane { pane: id },
+            ) if self.warning_close_last_tab => Some(id.clone()),
+            _ => None,
+        };
         let selects = matches!(
             &action,
             Outgoing::Action(
@@ -4982,6 +5017,9 @@ impl Application {
         bench_trace("workspace_queue", "attempt");
         match transport.send(action) {
             Ok(ticket) => {
+                if let Some(id) = target {
+                    self.closing_targets.push((Some(ticket), id));
+                }
                 if selects {
                     self.selection_ticket = Some(ticket);
                 }
@@ -8733,26 +8771,27 @@ fn held_heading_request(
     heading_request(snapshot, action).filter(|request| request == pressed)
 }
 
-/// The tab a final close names: the shown workspace's only tab, closed whole or through its
-/// last pane. Without a surviving popup it removes the workspace or ends the window
-/// (EON-C33). Runtime refuses a native pane close under a shown popup.
+/// The tab that would be last after earlier closes take effect.
 fn final_close_tab(
     snapshot: &eon_workspace_protocol::v52::Snapshot,
     action: &WorkspaceAction,
+    targets: &[(Option<u64>, String)],
 ) -> Option<String> {
-    let [tab] = snapshot.tabs.as_slice() else {
-        return None;
-    };
-    let last = match action {
+    let closing = |id: &str| targets.iter().any(|(_, target)| target == id);
+    let tab = snapshot.tabs.iter().find(|tab| match action {
         WorkspaceAction::Workspace(CommonAction::CloseTab { tab: id }) => *id == tab.id,
         WorkspaceAction::ClosePane { pane } => {
-            let mut panes = tab.panes();
             tab.selected_popup.is_none()
-                && panes.next().is_some_and(|only| only.id == *pane)
-                && panes.next().is_none()
+                && tab.panes().any(|p| p.id == *pane)
+                && tab.panes().all(|p| p.id == *pane || closing(&p.id))
         }
         _ => false,
-    };
+    })?;
+    let last = snapshot.tabs.iter().all(|other| {
+        other.id == tab.id
+            || closing(&other.id)
+            || !other.columns.is_empty() && other.panes().all(|p| closing(&p.id))
+    });
     last.then(|| tab.id.clone())
 }
 

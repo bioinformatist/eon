@@ -2985,9 +2985,13 @@ fn complete_dialog(host: &mut Host) {
 }
 
 fn dialog_enter(app: &mut Application) {
+    press_key(app, KeyCode::Enter);
+}
+
+fn press_key(app: &mut Application, code: KeyCode) {
     for state in [ElementState::Pressed, ElementState::Released] {
         assert!(app.handle_shortcut_key(&ShortcutKey {
-            physical_key: PhysicalKey::Code(KeyCode::Enter),
+            physical_key: PhysicalKey::Code(code),
             state,
             repeat: false,
         }));
@@ -7820,7 +7824,7 @@ fn close_shortcuts_wait_for_the_selection_answer() {
             }
         } else {
             let (columns, panes) = match case {
-                "access" => (1, 3),
+                "access" | "direction" => (1, 3),
                 "last pane" => (2, 1),
                 _ => (1, 2),
             };
@@ -7968,7 +7972,9 @@ fn close_shortcuts_wait_for_the_selection_answer() {
             assert_eq!(next(), None, "{case}");
         }
         if case == "quit" {
+            let waiting = (app.selection_ticket, app.close_barrier);
             app.handle_window_event(WindowEvent::CloseRequested);
+            assert_eq!((app.selection_ticket, app.close_barrier), waiting);
             assert_eq!(app.quit, QuitProgress::Pending);
         }
         app.handle_workspace(if matches!(case, "lost" | "lost first") {
@@ -8004,6 +8010,9 @@ fn close_shortcuts_wait_for_the_selection_answer() {
                 reply.tabs[0].columns[0].expanded = "p3".into();
             }
             app.handle_workspace(snapshot_event(reply));
+            if failed_selection && retry {
+                assert_eq!(next(), None, "{case}");
+            }
             app.handle_workspace(answer(ticket + 1, true));
         }
         let tab_close = Workspace(CloseTab { tab });
@@ -8039,6 +8048,196 @@ fn close_shortcuts_wait_for_the_selection_answer() {
         }
     }
     assert!(failures.is_empty(), "wrong close behavior: {failures:?}");
+}
+
+#[test]
+fn a_quick_close_asks_before_ending_the_last_pane_or_tab() {
+    use super::super::tests::chrome::close_scope;
+    use KeyCode::{Escape, KeyW};
+    use ModifiersState as M;
+    use WorkspaceAction::{CloseColumn, ClosePane, Workspace};
+    let press = |app: &mut Application, modifiers, code| {
+        app.input.set_modifiers(modifiers);
+        press_key(app, code);
+    };
+    let pane = |id: &str| ClosePane { pane: id.into() };
+    let tab = |id: &str| Workspace(CommonAction::CloseTab { tab: id.into() });
+    let answer = |ticket, accepted| WorkspaceEvent::Answered {
+        ticket,
+        accepted,
+        popup: None,
+    };
+    let mut failures = Vec::new();
+    let answers = [
+        "refused",
+        "lost",
+        "accepted",
+        "repeat",
+        "repeat held",
+        "stale",
+    ];
+    let mixed = ["tab first", "pane first", "covered"];
+    let sequences = ["same", "off", "three", "probe", "consent"];
+    for case in answers.into_iter().chain(mixed).chain(sequences) {
+        let mut rig = HeadingRig::new(busy_host(|| {}));
+        let (transport, queued) = WorkspaceTransport::capture();
+        rig.rt.state.app.workspace_transport = Some(transport);
+        rig.rt.state.window_event(WindowEvent::Focused(true));
+        let stack = matches!(case, "probe" | "consent");
+        if matches!(case, "tab first" | "pane first") {
+            show_tab(&mut rig, 2, "t2", 4);
+        } else {
+            let mut snapshot = match case {
+                "covered" => heading_snapshot(1, 1, true, false),
+                "three" => heading_snapshot(3, 1, false, false),
+                "consent" => heading_snapshot(2, 2, false, false),
+                _ => heading_snapshot(2, 1, false, false),
+            };
+            if case == "consent" {
+                snapshot.tabs[0].columns[1].panes.pop();
+            }
+            rig.rt.state.app.handle_workspace(snapshot_event(snapshot));
+            rig.frames(4);
+        }
+        let app = &mut rig.rt.state.app;
+        app.warning_close_last_tab = case != "off";
+        let mut snapshot = app.workspace_model.snapshot().unwrap().clone();
+        let next = || queued.try_recv().ok().map(|(action, _)| action);
+        let button = |app: &mut Application| app.pane_button("p1", PaneHeaderAction::Close, true);
+        match case {
+            "same" => press(app, M::ALT, KeyW),
+            "covered" => {
+                press(app, M::ALT, KeyW);
+                assert_eq!(next(), Some(Outgoing::Action(pane("p1"))));
+                assert_eq!(next(), None);
+                assert!(app.close_prompt.is_none());
+                continue;
+            }
+            "tab first" => assert!(app.request_workspace_action(tab("t1")), "{case}"),
+            "pane first" => assert!(app.request_workspace_action(pane("p1")), "{case}"),
+            "probe" => app.request_stack_close("p1".into(), None),
+            "consent" => {
+                let mut scope = close_scope("p1");
+                scope.terminals.extend(close_scope("p2").terminals);
+                app.send_close(ClosePrompt::new(PromptTarget::CloseColumn {
+                    scope,
+                    changed: false,
+                }));
+            }
+            _ => button(app),
+        }
+        let Ok((Outgoing::Action(first), Some(ticket))) = queued.try_recv() else {
+            failures.push(format!("{case}: missing first request or ticket"));
+            continue;
+        };
+        app.handle_workspace(snapshot_event(snapshot.clone()));
+        match first {
+            CloseColumn { consent, .. } if stack => {
+                assert_eq!(consent.is_some(), case == "consent")
+            }
+            _ if case == "tab first" => assert_eq!(first, tab("t1")),
+            _ if case == "same" => assert_eq!(first, pane("p2")),
+            _ => assert!(!stack && first == pane("p1")),
+        }
+        if case == "three" {
+            app.pane_button("p2", PaneHeaderAction::Close, true);
+            assert_eq!(next(), Some(Outgoing::Action(pane("p2"))));
+            app.handle_workspace(WorkspaceEvent::AnswersLostThrough(ticket));
+        }
+        if matches!(case, "repeat" | "repeat held" | "three") {
+            button(app);
+            assert_eq!(next(), Some(Outgoing::Action(pane("p1"))));
+        } else if case == "stale" {
+            app.handle_workspace(answer(ticket, true));
+        }
+        let (modifiers, target) = match case {
+            "pane first" => (M::ALT | M::SHIFT, tab("t2")),
+            "consent" | "three" => (M::ALT, pane("p3")),
+            _ => (M::ALT, pane("p2")),
+        };
+        press(app, modifiers, KeyW);
+        if matches!(case, "same" | "off" | "probe") {
+            if next() != Some(Outgoing::Action(target)) || app.close_prompt.is_some() {
+                failures.push(format!("{case}: expected immediate close"));
+            }
+        } else if let Some(early) = next() {
+            failures.push(format!("{case}: sent before asking {early:?}"));
+        } else {
+            let asked = |app: &Application| {
+                matches!(app.close_prompt.as_ref().map(|p| &p.target),
+                Some(PromptTarget::CloseTab { action, .. }) if *action == target)
+            };
+            assert!(asked(app), "{case}");
+            match case {
+                "refused" | "lost" | "consent" => {
+                    if stack {
+                        let changed = Response::Confirm(close_scope("p1"));
+                        app.handle_workspace(WorkspaceEvent::Response(changed));
+                    }
+                    app.handle_workspace(if case == "lost" {
+                        WorkspaceEvent::AnswersLostThrough(ticket)
+                    } else {
+                        answer(ticket, false)
+                    });
+                    assert!(app.close_prompt.is_none(), "{case}");
+                    assert_eq!(next(), None, "{case}");
+                    if stack {
+                        for survivor in snapshot.tabs[0].columns[0].panes.clone() {
+                            let column = &mut snapshot.tabs[0].columns[0];
+                            column.expanded = survivor.id.clone();
+                            column.panes = vec![survivor];
+                            app.handle_workspace(snapshot_event(snapshot.clone()));
+                            press(app, M::ALT, KeyW);
+                            assert_eq!(next(), Some(Outgoing::Action(pane("p3"))));
+                        }
+                    } else {
+                        press(app, M::ALT, KeyW);
+                        assert_eq!(next(), Some(Outgoing::Action(target)));
+                        assert!(app.close_prompt.is_none());
+                    }
+                }
+                "accepted" | "repeat" | "repeat held" => {
+                    if case != "repeat held" {
+                        snapshot.tabs[0].columns.remove(0);
+                        app.handle_workspace(snapshot_event(snapshot));
+                    }
+                    app.handle_workspace(answer(ticket, true));
+                    if case != "accepted" {
+                        app.handle_workspace(answer(ticket + 1, false));
+                    }
+                    if !asked(app) {
+                        failures.push(format!("{case}: question lost"));
+                        continue;
+                    }
+                    assert_eq!(next(), None, "{case}");
+                    app.input.set_modifiers(M::empty());
+                    rig.frames(3);
+                    dialog_enter(&mut rig.rt.state.app);
+                    assert_eq!(next(), Some(Outgoing::Action(target)));
+                }
+                "stale" => {
+                    press(app, M::empty(), Escape);
+                    app.handle_workspace(WorkspaceEvent::PopupHidden(snapshot.clone()));
+                    press(app, M::ALT, KeyW);
+                    assert!(asked(app));
+                    // Keep both IDs visible to distinguish retirement from a missing target.
+                    app.handle_workspace(snapshot_event(snapshot));
+                    if !asked(app) {
+                        failures.push(format!("{case}: question lost on snapshot"));
+                        continue;
+                    }
+                    app.handle_workspace(answer(ticket, true));
+                    assert!(asked(app), "{case}");
+                    press(app, M::empty(), Escape);
+                    press(app, M::ALT, KeyW);
+                    assert_eq!(next(), Some(Outgoing::Action(target)));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(next(), None, "{case}");
+    }
+    assert!(failures.is_empty(), "{}", failures.join(", "));
 }
 
 #[test]

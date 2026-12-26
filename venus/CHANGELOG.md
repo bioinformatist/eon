@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- VEN-C8: the final-close warning accounts for earlier closes
+  before their results appear in the workspace snapshot. A refusal or lost
+  answer dismisses the warning if the close is no longer final
+  (`eon-2fs97`, approved by eon-desk 2026-12-26).
 - VEN-C5 skips the leading run of URI characters when Orbit marks the first
   visible row as the continuation of an earlier row, even across further soft
   wraps. OSC 8 links still work (`eon-jlhxq`, approved by eon-desk 2026-12-26).

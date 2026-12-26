@@ -1048,9 +1048,13 @@ automated proof. Later proof records retain their own exact scope.
     the accepted snapshot. When the answer they wait for is a refusal or is lost,
     or the person does something else first, no close is sent.
     A pane's Close button sends the
-    same close naming its `pN`, with the same final-close prompt. Both may
-    target the final tab and
-    its last pane. Such a final close, whatever the session count, when the
+    same close naming its `pN`, with the same final-close prompt.
+    The prompt also shows at once when the close would be the final one
+    after Venus's own closes whose result its snapshot does not show yet.
+    If one of those is refused or its answer is lost, and the close in the
+    prompt is no longer final, the prompt closes itself and nothing more
+    is sent. Both closes may target the final tab and its last pane.
+    Such a final close, whatever the session count, when the
     `--warning-close-last-tab` launch argument is true (its default), first
     shows the EON-C8 prompt, which Venus owns: Enter sends the held close
     directly by its named target, without first focusing its tab. If another
