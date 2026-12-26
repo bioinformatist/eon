@@ -169,6 +169,7 @@ pub(crate) struct Orbit {
     /// The command process group that counts as `Foreground::Child` (equals `pid`
     /// unless `--resume-stops` runs a job-control parent above the command).
     pub(crate) foreground_pid: u32,
+    pub(crate) job_ack: Option<File>,
     /// The direct child until it is reaped.
     pub(crate) child: Option<Child>,
     pub(crate) terminal: Terminal<'static, 'static>,
@@ -292,12 +293,14 @@ impl Orbit {
         // ORB-C16's internal switch is on: frames carry Kitty placements.
         let extractor = FrameExtractor::new(true)?;
         let hold = Timer::default();
-        let (master, child, foreground_pid) = spawn_pty_child(command, cols, rows, resume_stops)?;
+        let (master, child, foreground_pid, job_ack) =
+            spawn_pty_child(command, cols, rows, resume_stops)?;
         let pid = child.id();
         Ok(Self {
             master,
             pid,
             foreground_pid,
+            job_ack,
             child: Some(child),
             terminal,
             extractor,
@@ -964,7 +967,7 @@ fn spawn_pty_child(
     cols: u16,
     rows: u16,
     resume_stops: bool,
-) -> io::Result<(File, Child, u32)> {
+) -> io::Result<(File, Child, u32, Option<File>)> {
     let (program, arguments) = command.split_first().ok_or_else(|| errno(libc::EINVAL))?;
     let (master, slave) = platform::open_pty(cols, rows)?;
     let (stdin, stdout) = (slave.try_clone()?, slave.try_clone()?);
@@ -978,18 +981,19 @@ fn spawn_pty_child(
             .env("COLORTERM", "truecolor");
         cmd
     };
-    let (child, foreground_pid) = if resume_stops {
+    let (child, foreground_pid, job_ack) = if resume_stops {
         let mut cmd = Command::new(std::env::current_exe()?);
         cmd.args(["--job-parent", "--"]).args(command);
-        platform::spawn_job_parent(prep(cmd), parent)?
+        let (child, pid, ack) = platform::spawn_job_parent(prep(cmd), parent)?;
+        (child, pid, Some(ack))
     } else {
         let mut cmd = Command::new(program);
         cmd.args(arguments);
         let child = platform::spawn_child(prep(cmd), parent)?;
         let pid = child.id();
-        (child, pid)
+        (child, pid, None)
     };
-    Ok((master, child, foreground_pid))
+    Ok((master, child, foreground_pid, job_ack))
 }
 
 /// The child's exit code as Orbit reports it, in Exited and as

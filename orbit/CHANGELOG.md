@@ -6,6 +6,10 @@ remain canonical in `docs/CONTRACTS.md`, dependency decisions in
 
 ## Unreleased
 
+- Closing a pane with `--resume-stops` now reaches a command that joined its
+  parent’s process group. If Orbit cannot confirm that the kill signal was sent,
+  it reports a failure within seconds. The command may still be running
+  (`eon-yugcp`).
 - New library crate `eon-orbit-client` 0.2.0 launches and attaches to
   `eon-orbit` sessions from an outside Rust app, using only `std` and the
   protocol crate. It comes with a plain example, a Ratatui one and an

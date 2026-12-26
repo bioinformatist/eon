@@ -1926,7 +1926,17 @@ fn contain_orbit(orbit: &mut Orbit) -> io::Result<bool> {
         let fg = |g, _| signal_group(g, s);
         signal_targets(pid, o.foreground_group(), sig, wake, fg)
     };
-    contain_with(orbit, reap, send)
+    let reaped = contain_with(orbit, reap, send)?;
+    if !reaped
+        && let Some(reader) = &orbit.job_ack
+        && !platform::escalation_acknowledged(reader)?
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "job parent did not confirm SIGKILL",
+        ));
+    }
+    Ok(reaped)
 }
 
 /// Carries out Bend's management stop under ORB-C12 and latches `stop_failed` on error.

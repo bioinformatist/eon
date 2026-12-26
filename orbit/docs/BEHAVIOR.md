@@ -319,6 +319,24 @@ releases it and sees the Stop complete with SIGKILL; in a second run, SIGTERM
 during the wait ends Orbit with 143 and no record. Files and process
 metadata never authorize anything.
 
+With `--resume-stops`, Stop and SIGTERM to Orbit still reach a command that
+joins its parent’s foreground group. The parent retries SIGHUP and SIGTERM
+by PID if the group is missing or refuses the signal. For SIGKILL it always
+signals the owned PID too, even when another process keeps the old group
+alive. [`relay_acknowledges_only_a_delivered_escalation`](../src/platform.rs)
+checks the retries and the case where only the group accepts SIGKILL.
+
+If the parent remains unreaped after two seconds without confirming SIGKILL
+or the command’s death, Orbit reports a host failure. Stop takes about five
+seconds in this case because cleanup tries once more. Orbit exits with status
+1 and leaves no record. The command may keep running. SIGTERM to Orbit with
+the same failure also ends with status 1 instead of the usual 143 for an
+unreaped child. The [job-control check](../tests/real_pty/job_control.rs)
+covers both close paths for a moved command and Stop with a blocked relay.
+The [Linux held-child check](../tests/real_pty/unreaped_stop.rs) verifies that
+a confirmed escalation keeps Stop pending until release or a termination
+signal with and without a job parent.
+
 A ProgramStatus request (ORB-C15) reaches Bend as the fact `ProgramStatus`,
 which carries a foreground sample, so a return to the child's group drops the
 `working` and `blocked` records in the same exchange, before the answer

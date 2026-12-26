@@ -13,6 +13,9 @@ pub fn run() {
     stop_behind_subjob(true, false);
     stop_behind_subjob(true, true);
     shell_job_control_ctrl_z_bg_fg_unchanged();
+    relay_stop(true, false);
+    relay_stop(false, false);
+    relay_stop(false, true);
 }
 
 fn send_until(client: &mut Peer, message: &ClientMessage, want: &str) {
@@ -26,6 +29,137 @@ fn send_until(client: &mut Peer, message: &ClientMessage, want: &str) {
             }
             other => panic!("expected Accepted or {want:?}, got {}", brief(&other)),
         }
+    }
+}
+
+#[expect(unsafe_code, reason = "mask USR1 only in the server child before exec")]
+pub fn block_escalation(command: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: only async-signal-safe operations with a local initialized signal set.
+    unsafe {
+        command.pre_exec(|| {
+            let mut mask = std::mem::zeroed();
+            if libc::sigemptyset(&mut mask) != 0
+                || libc::sigaddset(&mut mask, libc::SIGUSR1) != 0
+                || libc::sigprocmask(libc::SIG_BLOCK, &mask, std::ptr::null_mut()) != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+}
+
+#[expect(
+    unsafe_code,
+    reason = "set and inspect the isolated command's job control state"
+)]
+pub fn relay_command(path: &Path) {
+    let blocked = std::env::var_os("ORBIT_TEST_BLOCK_USR1").is_some();
+    // SAFETY: dispositions and groups belong to this helper. pthread_sigmask
+    // fills the local set before sigismember reads it.
+    unsafe {
+        let mut mask = std::mem::zeroed();
+        assert_eq!(
+            libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &mut mask),
+            0
+        );
+        assert_eq!(libc::sigismember(&mask, libc::SIGUSR1), i32::from(blocked));
+        let parent = libc::getppid();
+        for sig in [libc::SIGHUP, libc::SIGUSR1, libc::SIGTTOU] {
+            assert_ne!(libc::signal(sig, libc::SIG_IGN), libc::SIG_ERR);
+        }
+        assert_eq!(libc::getpgrp(), libc::getpid());
+        if !blocked {
+            assert_eq!(libc::setpgid(0, parent), 0);
+        }
+        assert_eq!(libc::tcsetpgrp(0, parent), 0);
+        assert_eq!(libc::tcgetpgrp(0), parent);
+    }
+    std::fs::write(path, format!("{}\n", std::process::id())).unwrap();
+    sleep(30.0);
+}
+
+struct CommandGuard(i32, u64);
+
+impl CommandGuard {
+    fn alive(&self) -> bool {
+        proc_info(self.0 as u32).is_some_and(|p| p.start == self.1 && !p.ended)
+    }
+}
+
+impl Drop for CommandGuard {
+    fn drop(&mut self) {
+        if self.alive() {
+            let _ = try_signal(self.0, libc::SIGKILL);
+        }
+    }
+}
+
+fn relay_stop(blocked: bool, terminate: bool) {
+    let dir = TempDir::new();
+    let pid_file = dir.join("relay.pid");
+    let exe = std::env::current_exe().unwrap();
+    let mut env = vec![("ORBIT_TEST_RELAY_PID", pid_file.as_path())];
+    if blocked {
+        env.push(("ORBIT_TEST_BLOCK_USR1", pid_file.as_path()));
+    }
+    let mut server = Server::launch(
+        &dir,
+        &[
+            exe.as_os_str(),
+            "--ignored".as_ref(),
+            "--exact".as_ref(),
+            "orbit_relay_helper".as_ref(),
+        ],
+        &env,
+        &[&pid_file],
+        &[
+            "--management-v11",
+            "terminal-1",
+            "run-jc",
+            "jc",
+            "--resume-stops",
+        ],
+    );
+    let pid = read_pid(&pid_file);
+    let info = proc_info(pid as u32).unwrap();
+    let command = CommandGuard(pid, info.start);
+    assert_eq!(info.parent, server.child as u32);
+    assert_eq!(info.group, if blocked { pid } else { server.child } as u32);
+    let record = suffixed(&server.path, ".record");
+    wait_for(&record);
+    if terminate {
+        signal(server.pid(), libc::SIGTERM);
+        let result = server.communicate(STOP_ANSWER);
+        assert!(!command.alive(), "command survived SIGTERM");
+        result.assert_silent(0);
+        return;
+    }
+    let mut lease = leased(&record);
+    lease.set_timeout(STOP_ANSWER);
+    let reply = lease.send(&management::ClientMessage::Stop);
+    if blocked {
+        assert_eq!(reply, Reply::Closed, "USR1 blocked through both spawns");
+        let result = server.communicate(STOP_ANSWER);
+        assert_eq!(result.code(), Some(1));
+        assert!(!record.exists());
+        let error = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            error.contains("job parent did not confirm SIGKILL"),
+            "{error}"
+        );
+        assert!(command.alive());
+    } else {
+        let Reply::Message(management::ServerMessage::Stopped(stopped)) = reply else {
+            panic!(
+                "command in parent's group: {reply:?}, alive={}",
+                command.alive()
+            );
+        };
+        assert_eq!(stopped.outcome, ProcessOutcome::Signal(libc::SIGKILL));
+        assert!(!command.alive());
+        server.communicate(STOP_ANSWER).assert_silent(0);
     }
 }
 

@@ -165,3 +165,11 @@ fn orbit_client_embed_helper() {
 fn orbit_attach_example_helper() {
     client_embed::attach_example_helper();
 }
+
+#[test]
+#[ignore = "the command launched by the job-control relay checks"]
+fn orbit_relay_helper() {
+    if let Some(path) = std::env::var_os("ORBIT_TEST_RELAY_PID") {
+        job_control::relay_command(std::path::Path::new(&path));
+    }
+}

@@ -1059,6 +1059,11 @@ superseded preview (ORB-C8).
       [`orbit-stopped-client-exit`](../tests/real_pty/stopped_client_exit.rs),
       [`orbit-unreaped-stop`](../tests/real_pty/unreaped_stop.rs) and
       [`orbit-job-control`](../tests/real_pty/job_control.rs)
+    - On x86_64 Linux, `eon-yugcp` adds [orbit-job-control](../tests/real_pty/job_control.rs)
+      coverage for bounded failure when escalation is blocked and for Stop and
+      SIGTERM after a command joins its parent’s foreground group.
+      [orbit-unreaped-stop](../tests/real_pty/unreaped_stop.rs) checks pending Stop
+      until release and bounded SIGTERM with and without `--resume-stops`.
     - Laws [`bounded_stop_preserves_pid`](../LAWS.bend),
       [`pre_reap_events_preserve_stopped`](../LAWS.bend) and
       [`lifecycle_follows_its_contracts`](../LAWS.bend) (`orbit-laws`).

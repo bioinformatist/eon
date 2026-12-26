@@ -167,8 +167,9 @@ pub(crate) fn spawn_child(command: Command, parent: pid_t) -> io::Result<Child> 
     spawn_child_with(command, parent, None)
 }
 
-pub(crate) fn spawn_job_parent(command: Command, parent: pid_t) -> io::Result<(Child, u32)> {
+pub(crate) fn spawn_job_parent(command: Command, parent: pid_t) -> io::Result<(Child, u32, File)> {
     let (mut reader, writer) = pipe(false)?;
+    set_fd_flags(&writer, OFlags::NONBLOCK)?;
     let mut child = spawn_child_with(command, parent, Some(&writer))?;
     drop(writer);
     let mut bytes = [0u8; 4];
@@ -176,7 +177,7 @@ pub(crate) fn spawn_job_parent(command: Command, parent: pid_t) -> io::Result<(C
         .read_exact(&mut bytes)
         .map(|()| i32::from_ne_bytes(bytes))
     {
-        Ok(pid) if pid > 0 => return Ok((child, pid as u32)),
+        Ok(pid) if pid > 0 => return Ok((child, pid as u32, reader)),
         Ok(neg) if neg < 0 => -neg,
         _ => {
             let _ = child.kill();
@@ -491,6 +492,7 @@ fn configure_child(
 
 const JOB_RETIRED: i32 = i32::MIN;
 static JOB_CHILD: AtomicI32 = AtomicI32::new(0);
+static JOB_ACK: OnceLock<File> = OnceLock::new();
 const JOB_STOPS: [c_int; 3] = [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU];
 const JOB_FWDS: [c_int; 3] = [libc::SIGHUP, libc::SIGTERM, libc::SIGUSR1];
 
@@ -500,15 +502,45 @@ extern "C" fn forward_signal(sig: c_int) {
         libc::SIGTERM => libc::SIGTERM,
         _ => libc::SIGHUP,
     };
-    let pid = JOB_CHILD.load(Ordering::Acquire);
-    if pid > 0 {
-        let saved = errno::errno();
-        // SAFETY: kill is async-signal-safe and pid is a positive group ID.
-        unsafe { libc::kill(-pid, out) };
-        errno::set_errno(saved);
-    } else if pid != JOB_RETIRED && pid != -libc::SIGKILL {
-        JOB_CHILD.store(-out, Ordering::Release);
+    let mut pid = JOB_CHILD.load(Ordering::Acquire);
+    // A nested SIGUSR1 takes precedence over a pending hangup.
+    while pid <= 0 && pid != JOB_RETIRED && pid != -libc::SIGKILL {
+        match JOB_CHILD.compare_exchange(pid, -out, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return,
+            Err(current) => pid = current,
+        }
     }
+    if pid > 0 {
+        relay(pid, out);
+    }
+}
+
+fn relay(pid: c_int, out: c_int) {
+    // SAFETY: kill is async-signal-safe. JOB_CHILD retires before waitpid can release the PID.
+    relay_with(pid, out, JOB_ACK.get(), |target| unsafe {
+        libc::kill(target, out)
+    });
+}
+
+fn relay_with(pid: c_int, out: c_int, ack: Option<&File>, mut kill: impl FnMut(c_int) -> c_int) {
+    let saved = errno::errno();
+    let missing = kill(-pid) != 0 && matches!(errno::errno().0, libc::ESRCH | libc::EPERM);
+    // The command can leave its group while other members keep it alive.
+    if out == libc::SIGKILL || missing {
+        let delivered = kill(pid) == 0 || errno::errno().0 == libc::ESRCH;
+        if out == libc::SIGKILL
+            && delivered
+            && let Some(writer) = ack
+        {
+            let _ = rustix::io::write(writer, b"k");
+        }
+    }
+    errno::set_errno(saved);
+}
+
+pub(crate) fn escalation_acknowledged(reader: &File) -> io::Result<bool> {
+    // Leave the byte in place for a second containment after a termination signal.
+    Ok(rustix::io::ioctl_fionread(reader)? != 0)
 }
 
 fn take_sync_pipe() -> io::Result<File> {
@@ -578,15 +610,12 @@ pub(crate) fn run_job_parent(arguments: &[OsString]) -> io::Result<u32> {
         }
     };
     let pid = positive_pid(child.id() as pid_t).ok_or_else(|| errno(libc::EIO))?;
-    let pending = JOB_CHILD.swap(pid.as_raw_pid(), Ordering::AcqRel);
-    if pending < 0
-        && pending != JOB_RETIRED
-        && let Some(sig) = Signal::from_named_raw(-pending)
-    {
-        let _ = process::kill_process_group(pid, sig);
-    }
     let _ = sync.write_all(&pid.as_raw_pid().to_ne_bytes());
-    drop(sync);
+    let _ = JOB_ACK.set(sync);
+    let pending = JOB_CHILD.swap(pid.as_raw_pid(), Ordering::AcqRel);
+    if pending < 0 && pending != JOB_RETIRED {
+        relay(pid.as_raw_pid(), -pending);
+    }
     loop {
         match process::waitid(WaitId::Pid(pid), Wio::EXITED | Wio::STOPPED | Wio::NOWAIT) {
             Err(rustix::io::Errno::INTR) => {}
@@ -602,6 +631,9 @@ pub(crate) fn run_job_parent(arguments: &[OsString]) -> io::Result<u32> {
                 retire_and_reap(&JOB_CHILD, || {
                     process::waitpid(Some(pid), WaitOptions::empty()).map(|_| ())
                 });
+                if let Some(writer) = JOB_ACK.get() {
+                    let _ = rustix::io::write(writer, b"k");
+                }
                 if let Some(code) = status.exit_status() {
                     return Ok(code as u32);
                 }
@@ -779,6 +811,34 @@ mod descriptor_tests {
         assert_eq!((reader.as_raw_fd(), writer.as_raw_fd()), descriptors);
         assert_eq!(read.unwrap(), 1);
         assert_eq!(&byte, b"x");
+    }
+
+    #[test]
+    fn relay_acknowledges_only_a_delivered_escalation() {
+        use libc::{EPERM, ESRCH, SIGHUP, SIGKILL, SIGTERM};
+        for (sig, group, child, retry, ack) in [
+            (SIGHUP, ESRCH, 0, true, false),
+            (SIGTERM, EPERM, 0, true, false),
+            (SIGHUP, 0, 0, false, false),
+            (SIGKILL, 0, 0, true, true),
+            (SIGKILL, 0, EPERM, true, false),
+            (SIGKILL, ESRCH, EPERM, true, false),
+            (SIGKILL, EPERM, ESRCH, true, true),
+        ] {
+            let (reader, writer) = pipe(true).unwrap();
+            let mut targets = Vec::new();
+            let observed = observe_errno(|| {
+                relay_with(42, sig, Some(&writer), |pid| {
+                    targets.push(pid);
+                    let error = if pid < 0 { group } else { child };
+                    errno::set_errno(errno::Errno(error));
+                    -i32::from(error != 0)
+                });
+            });
+            assert_eq!(observed, libc::EDOM);
+            assert_eq!(targets, if retry { vec![-42, 42] } else { vec![-42] });
+            assert_eq!(escalation_acknowledged(&reader).unwrap(), ack);
+        }
     }
 
     #[test]

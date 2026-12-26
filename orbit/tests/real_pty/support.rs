@@ -868,7 +868,11 @@ struct Process {
 
 impl Process {
     fn spawn(line: &[OsString], env: &[(&str, &Path)]) -> Self {
-        let mut child = Command::new(&line[0])
+        let mut command = Command::new(&line[0]);
+        if env.iter().any(|(key, _)| *key == "ORBIT_TEST_BLOCK_USR1") {
+            crate::job_control::block_escalation(&mut command);
+        }
+        let mut child = command
             .args(&line[1..])
             .envs(env.iter().map(|(name, value)| (name, value)))
             .stdout(Stdio::piped())

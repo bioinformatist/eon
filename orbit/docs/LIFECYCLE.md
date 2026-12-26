@@ -72,13 +72,19 @@ Silicon macOS with user process permissions and no service-manager requirement.
 SIGINT, SIGTERM, and SIGHUP send SIGHUP to the initial PTY process group and the
 terminal's current foreground group; authorized management Stop uses the same
 path on both targets. Orbit gives the child up to 500 ms to exit. If it
-remains unreaped, Orbit sends SIGKILL to its still-stable initial group and
+remains unreaped, Orbit escalates through the job parent described below or
+otherwise sends SIGKILL to its still-stable initial group. In both cases it
 re-reads the terminal's foreground group before escalating it. If the child
 exits during the grace period, Orbit sends no later signal to the cached
 foreground-group number. After a signal, Orbit requires the direct child to be
 reaped within two seconds before reporting success. After a management Stop, a
-child not reaped by then keeps the run and its live record until it is reaped,
-and the Stop then succeeds with its outcome. A child that had already exited before
+child not reaped by then normally keeps the run and its live record until
+reaping completes Stop with the child's outcome. With `--resume-stops`, this
+wait requires confirmation that the parent sent SIGKILL to the command or
+that the command is gone. Without confirmation, Stop fails after a second
+bounded cleanup attempt (about five seconds total). Orbit exits with status
+1 and no record, and the command may survive. SIGTERM to Orbit in this case
+also ends with status 1 instead of 143. A child that already exited before
 shutdown is reaped without signaling its recyclable numeric identity.
 
 This is terminal cleanup, not whole-process-tree ownership. A deliberately
@@ -95,10 +101,15 @@ states the bounds and the checks that cover them.
 
 When launched with `--resume-stops`, Orbit runs a minimal session-leader
 job-control parent as its direct PTY child (`eon-orbit --job-parent -- COMMAND`).
-The parent ignores `SIGTSTP`, `SIGTTIN`, and `SIGTTOU`, forwards `SIGHUP`,
-`SIGTERM`, and Orbit's shutdown-escalation `SIGUSR1` (as `SIGKILL`) to the
-command's process group while retiring the forwarding target via
-`waitid(WNOWAIT)` before reaping, places the
+The parent forwards `SIGHUP` and `SIGTERM` to the command's group and retries
+by PID on `ESRCH` or `EPERM`. For Orbit's escalation signal `SIGUSR1`, the
+parent sends `SIGKILL` to the group and then always to the command by PID.
+It writes one byte to the startup pipe if the PID call succeeds or returns
+`ESRCH`. On exit observed with `waitid(WNOWAIT)`, the parent retires the
+target before reaping the command and writes the same byte after reaping.
+Orbit leaves the byte queued so later cleanup sees the confirmation too.
+
+The parent ignores `SIGTSTP`, `SIGTTIN`, and `SIGTTOU`, places the
 command in its own non-orphaned foreground process group with default signal
 dispositions, reports the command's PID back so `ORB-C15` continues reporting
 `Foreground::Child` and walking below the command, resumes the command's group
