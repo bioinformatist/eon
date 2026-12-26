@@ -1064,6 +1064,21 @@ Attached, and a partial request. Three interactive clients then attach in
 sequence; the check preserves the child PID and detached title, and confirms a
 later full close frees a client that had half-closed after input.
 
+A failed presentation socket setup, read or write ends only that connection.
+This includes a macOS disconnect that returns `EPROTOTYPE` during a write.
+A temporary `ENOBUFS` or `ENOMEM` on a write can therefore disconnect a healthy
+window, which can reattach to the surviving terminal.
+
+The socket tests inject failures in a real PTY run. `failed_window_setup`,
+`failed_hello_read`, `lost_attached`, `lost_frame` and `lost_probe` check that a
+new client sees the child's screen and the child exits with its chosen status.
+`lost_probe` also checks the resize queued before a half-close. `lost_exited`
+checks the exit status and socket removal. `aborted_window_accept` covers the
+existing recovery from `ECONNABORTED`. The request and picture tests inject
+read and resource write errors separately. The external three-attach,
+kitty-reattach and request-half-close checks guard against regressions.
+An external client cannot select the host syscall or force its exact errno.
+
 While an interactive client is attached, Bend also accepts a later metadata
 observer and chooses whether to admit that role or return canonical Busy to an
 overlapping interactive client. Rust keeps one pending role negotiation
@@ -2235,9 +2250,9 @@ identity. The host's own start identity in the live record comes from
 `proc_pidinfo`. Only Linux gets `PR_SET_PDEATHSIG`, and elsewhere the worker
 exits when its fact pipe closes, while closing the PTY hangs up the child.
 macOS reports POLLHUP for a client's half-close as well as for its
-full close, so the host tells them apart with a zero-length send, which fails
-only once the client can no longer read, and checks a half-closed client
-every 100 ms. The OS branches behind these go through the host's platform
+full close, so the host probes with a zero-length send on hangup and checks a
+half-closed client every 100 ms. A probe failure other than `EINTR` or `EAGAIN`
+ends the attachment. The OS branches behind these go through the host's platform
 seam, [src/platform.rs](../src/platform.rs), or the shared `eon-process` leaf
 it delegates peer credentials and process-start identities to. The
 [platform-specific mechanics entry](CRATES.md#platform-specific-pty-and-local-runtime-mechanics)

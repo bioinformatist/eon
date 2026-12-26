@@ -198,9 +198,7 @@ impl Owner {
         match self.listener.accept()? {
             Some(stream) => {
                 // A failed setup must not leave Bend negotiating with a vanished peer.
-                let uid = stream
-                    .set_nonblocking(true)
-                    .and_then(|()| platform::peer_uid(&stream));
+                let uid = platform::peer_uid(&stream);
                 #[cfg(test)]
                 let uid =
                     tests::inject(self.connection.as_ref().map_or("uid", |_| "busy")).and(uid);
@@ -953,14 +951,14 @@ pub(crate) mod tests {
     thread_local! {
         /// How often this thread tried to accept on either listener.
         pub(crate) static ACCEPTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-        static FAULT: std::cell::Cell<Option<(&'static str, i32)>> = const { std::cell::Cell::new(None) };
+        pub(crate) static FAULT: std::cell::Cell<Option<(&'static str, i32)>> = const { std::cell::Cell::new(None) };
         pub(super) static BEFORE_OPEN: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
         pub(super) static BEFORE_LOCK: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
         static RACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static PUBLISHED: std::cell::Cell<Option<io::Result<RecordGuard>>> = const { std::cell::Cell::new(None) };
     }
 
-    pub(super) fn inject(site: &str) -> io::Result<()> {
+    pub(crate) fn inject(site: &str) -> io::Result<()> {
         if let Some((target, error)) = FAULT.get()
             && target == site
         {
@@ -1036,11 +1034,21 @@ pub(crate) mod tests {
     }
 
     fn peer_fault(site: &'static str, error: i32) {
+        run_fault(site, error, true, |dir| replace_peer(dir, site == "busy"));
+    }
+
+    pub(crate) fn run_fault(
+        site: &'static str,
+        error: i32,
+        managed: bool,
+        client: impl FnOnce(&Path) -> io::Result<()> + Send,
+    ) {
         use std::ffi::OsString;
         eon_test_support::require_test_sandbox();
         let _guard = crate::test_support::FORK_AND_SOCKET_TEST.lock().unwrap();
         let dir = TestDir::new();
-        let child = r#": > "$1"
+        let child = r#"printf Z
+: > "$1"
             i=0
             until [ -f "$2" ]; do
                 i=$((i+1))
@@ -1049,17 +1057,21 @@ pub(crate) mod tests {
             done
             exit 37"#;
         let mut args: Vec<OsString> = vec!["serve".into(), dir.join("s").into()];
-        args.extend(["--management-v11", "terminal-2", "run-2", "component-2"].map(OsString::from));
+        if managed {
+            let flags = ["--management-v11", "terminal-2", "run-2", "component-2"];
+            args.extend(flags.map(OsString::from));
+        }
         args.extend(["--", "sh", "-c", child, "sh"].map(OsString::from));
         args.extend(["ready", "release"].map(|name| dir.join(name).into_os_string()));
         std::thread::scope(|scope| {
-            let client = scope.spawn(|| replace_peer(&dir, site == "busy"));
+            let client = scope.spawn(|| client(&dir));
             FAULT.set(Some((site, error)));
             let result = crate::host::run(Path::new(env!("ORBIT_BUILT_WORKER")), &args);
             assert_eq!(FAULT.take(), None, "{result:?}");
             assert!(result.is_ok(), "{result:?}");
             client.join().unwrap().unwrap();
             assert_eq!(result.unwrap(), 37);
+            assert!(!dir.join("s").try_exists().unwrap());
         });
     }
 

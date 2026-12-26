@@ -18,7 +18,7 @@ use crate::{
     pty::{Orbit, PtyRead, status_code},
     socket::{
         ClientEvent, ClientState, Listener, ObserverInput, ObserverSend, Peer, Refusal, Role,
-        Selection as PendingSelection, TurnedAway, Wheel, peer_disconnected,
+        Selection as PendingSelection, TurnedAway, Wheel,
     },
     visible,
 };
@@ -1036,14 +1036,7 @@ impl Host {
         let message = if self.peer_deadline.as_mut().is_some_and(Timer::expired) {
             Some(FirstMessage::Unsupported)
         } else {
-            match peer.recv_role() {
-                Ok(message) => message,
-                // While a client is attached, any failed peer just goes.
-                Err(error) if self.client.is_some() || peer_disconnected(&error) => {
-                    Some(FirstMessage::Unsupported)
-                }
-                Err(error) => return Err(error),
-            }
+            peer.recv_role()?
         };
         let Some(message) = message else {
             return Ok(None);
@@ -1057,7 +1050,6 @@ impl Host {
     fn accept(&mut self) -> io::Result<Option<Fact>> {
         match self.listener.accept()? {
             Some(stream) => {
-                stream.set_nonblocking(true)?;
                 if self.peer.is_some() {
                     self.crowded = Some(stream);
                     return Ok(Some(Fact::Crowded));
@@ -2347,6 +2339,7 @@ mod tests {
     use crate::boundary::{
         FirstMessage, Foreground, ManagementEvent, Selected, SelectionKind, TickState,
     };
+    use crate::socket::peer_disconnected;
     use crate::test_support::{FORK_AND_SOCKET_TEST, TestDir};
 
     #[test]
@@ -2398,6 +2391,21 @@ mod tests {
         let mut host = Host::open(bounds, serve, &run).unwrap();
         assert!(host.orbit.child.take().unwrap().wait().unwrap().success());
         host
+    }
+
+    #[test]
+    fn a_second_negotiation_is_a_host_error_even_while_attached() {
+        let _guard = FORK_AND_SOCKET_TEST.lock().unwrap();
+        let dir = TestDir::new();
+        let mut host = open_test_host(&dir, 1024);
+        let (stream, mut other) = UnixStream::pair().unwrap();
+        let hello = session::encode_client_message(&ClientMessage::Hello).unwrap();
+        other.write_all(&hello).unwrap();
+        host.client = Some(Peer::new(other));
+        host.peer = Some(Peer::new(stream));
+        assert!(host.negotiate().unwrap().is_some());
+        let error = crate::test_support::code(host.negotiate());
+        assert_eq!(error, Some(libc::EALREADY));
     }
 
     #[test]

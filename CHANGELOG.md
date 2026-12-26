@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Terminals now survive window connection setup and read failures on Linux
+  and macOS, and window disconnects during writes on macOS (`eon-zsmg4`).
 - Closing a pane now stops a command that joined its parent’s process group.
   If the parent cannot pass on the stop signal, closing the pane reports a
   failure within seconds instead of waiting indefinitely (`eon-yugcp`).

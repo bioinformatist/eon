@@ -71,6 +71,7 @@ impl TurnedAway {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn peer_disconnected(error: &io::Error) -> bool {
     matches!(
         error.raw_os_error(),
@@ -138,7 +139,12 @@ impl Listener {
         #[cfg(test)]
         let accepted = crate::management::tests::accepted(accepted);
         match accepted {
-            Ok((stream, _)) => Ok(Some(stream)),
+            Ok((stream, _)) => {
+                let setup = stream.set_nonblocking(true);
+                #[cfg(test)]
+                let setup = crate::management::tests::inject("setup").and(setup);
+                Ok(setup.is_ok().then_some(stream))
+            }
             Err(error) => match error.raw_os_error() {
                 Some(libc::EMFILE | libc::ENFILE | libc::ENOBUFS | libc::ENOMEM) => {
                     self.retry.set(Some(ACCEPT_RETRY_MS));
@@ -558,10 +564,10 @@ impl OutputQueue {
 
     /// Writes until the queue empties or the peer would block; false when the
     /// peer has gone.
-    fn flush(&mut self, mut write: impl FnMut(&[u8]) -> io::Result<usize>) -> io::Result<bool> {
+    fn flush(&mut self, mut write: impl FnMut(&[u8]) -> io::Result<usize>) -> bool {
         while let Some((message, class, serial)) = self.messages.front() {
             match write(&message[self.offset..]) {
-                Ok(0) => return Ok(false),
+                Ok(0) => return false,
                 Ok(written) => {
                     self.offset += written;
                     self.bytes -= written;
@@ -575,12 +581,11 @@ impl OutputQueue {
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(true),
-                Err(error) if peer_disconnected(&error) => return Ok(false),
-                Err(error) => return Err(error),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return true,
+                Err(_) => return false,
             }
         }
-        Ok(true)
+        true
     }
 }
 
@@ -748,8 +753,7 @@ impl ResourceLane {
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
-                Err(error) if peer_disconnected(&error) => return Ok(Written::Gone),
-                Err(error) => return Err(error),
+                Err(_) => return Ok(Written::Gone),
             }
         }
         Ok(Written::Waiting)
@@ -768,7 +772,7 @@ fn flush_lanes(
 ) -> io::Result<bool> {
     loop {
         if resources.offset == 0 {
-            if !output.flush(&mut write)? {
+            if !output.flush(&mut write) {
                 return Ok(false);
             }
             if !output.is_empty() || frame_waits {
@@ -829,6 +833,7 @@ enum Received {
     Message,
     /// The client closed its write side between messages.
     Closed,
+    Gone,
     Blocked,
 }
 
@@ -948,12 +953,10 @@ impl Peer {
     pub(crate) fn test_drain_output(&mut self) -> Vec<ServerMessage> {
         let mut messages = Vec::new();
         assert_eq!(self.output.offset, 0);
-        self.output
-            .flush(|bytes| {
-                messages.push(session::decode_server_message(bytes).unwrap());
-                Ok(bytes.len())
-            })
-            .unwrap();
+        assert!(self.output.flush(|bytes| {
+            messages.push(session::decode_server_message(bytes).unwrap());
+            Ok(bytes.len())
+        }));
         messages
     }
 
@@ -961,21 +964,22 @@ impl Peer {
         let Self {
             stream, pending, ..
         } = self;
-        pending.flush(|bytes| stream.write(bytes))
+        pending.flush(|bytes| {
+            #[cfg(test)]
+            crate::management::tests::inject("attached")?;
+            stream.write(bytes)
+        })
     }
 
     /// Writes the observer's queued messages without waiting; the rest stays
     /// queued until its socket has room. A gone observer is an error.
     pub(crate) fn flush_observer(&mut self) -> io::Result<()> {
         let Self { stream, output, .. } = self;
-        let flushed = output.flush(|bytes| stream.write(bytes));
-        if !matches!(flushed, Ok(true)) {
+        if output.flush(|bytes| stream.write(bytes)) {
+            Ok(())
+        } else {
             self.session = Session::Failed;
-        }
-        match flushed {
-            Ok(true) => Ok(()),
-            Ok(false) => Err(errno(libc::EPIPE)),
-            Err(error) => Err(error),
+            Err(errno(libc::EPIPE))
         }
     }
 
@@ -993,15 +997,19 @@ impl Peer {
         };
         while request.len() < session::HEADER_BYTES {
             let mut bytes = [0; session::HEADER_BYTES];
-            match self
+            let read = self
                 .stream
-                .read(&mut bytes[..session::HEADER_BYTES - request.len()])
-            {
-                Ok(0) => return Err(errno(libc::EPIPE)),
-                Ok(len) => request.extend_from_slice(&bytes[..len]),
+                .read(&mut bytes[..session::HEADER_BYTES - request.len()]);
+            #[cfg(test)]
+            let read = crate::management::tests::inject("hello").and(read);
+            match read {
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-                Err(error) => return Err(error),
+                Ok(0) | Err(_) => {
+                    self.session = Session::Disconnected;
+                    return Ok(Some(FirstMessage::Unsupported));
+                }
+                Ok(len) => request.extend_from_slice(&bytes[..len]),
             }
         }
 
@@ -1054,7 +1062,7 @@ impl Peer {
         }
         let step = match self.flush() {
             Ok(step) => step,
-            Err(error) if role == Role::Interactive && peer_disconnected(&error) => {
+            Err(_) if role == Role::Interactive => {
                 self.session = Session::Disconnected;
                 return Ok(Step::Done);
             }
@@ -1154,7 +1162,15 @@ impl Peer {
             &mut self.output,
             &mut self.resources,
             self.deferred_frame.is_some(),
-            |bytes| self.stream.write(bytes),
+            |bytes| {
+                #[cfg(test)]
+                match session::decode_server_message(bytes) {
+                    Ok(ServerMessage::Frame(_)) => crate::management::tests::inject("frame")?,
+                    Ok(ServerMessage::Exited { .. }) => crate::management::tests::inject("exit")?,
+                    _ => {}
+                }
+                self.stream.write(bytes)
+            },
         ) {
             Ok(true) => Ok(()),
             Ok(false) => {
@@ -1222,15 +1238,18 @@ impl Peer {
             let mut bytes = [0; 8192];
             let remaining = target - self.incoming.len();
             let read_len = remaining.min(bytes.len());
-            match self.stream.read(&mut bytes[..read_len]) {
+            let read = self.stream.read(&mut bytes[..read_len]);
+            #[cfg(test)]
+            let read = crate::management::tests::inject("request").and(read);
+            match read {
                 Ok(0) if self.incoming.is_empty() => return Ok(Received::Closed),
-                Ok(0) => return Err(errno(libc::EPIPE)),
+                Ok(0) => return Ok(Received::Gone),
                 Ok(len) => self.incoming.extend_from_slice(&bytes[..len]),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     return Ok(Received::Blocked);
                 }
-                Err(error) => return Err(error),
+                Err(_) => return Ok(Received::Gone),
             }
         }
         let request = match session::decode_client_message(&self.incoming) {
@@ -1273,8 +1292,7 @@ impl Peer {
         // A failed reply must not discard input already queued before a full close.
         match self.recv_request() {
             Ok(Received::Message) => Ok(ClientState::Request),
-            Ok(Received::Closed | Received::Blocked) => Ok(ClientState::Closed),
-            Err(error) if peer_disconnected(&error) => Ok(ClientState::Closed),
+            Ok(Received::Closed | Received::Gone | Received::Blocked) => Ok(ClientState::Closed),
             Err(error) => Err(error),
         }
     }
@@ -1305,7 +1323,7 @@ impl Peer {
             Ok(Received::Message) => return Ok(Some(ClientEvent::Request)),
             Ok(Received::Blocked) => return Ok(None),
             Ok(Received::Closed) => self.closed_fully(),
-            Err(error) if peer_disconnected(&error) => true,
+            Ok(Received::Gone) => true,
             Err(error) => return Err(error),
         };
         self.read_closed = true;
@@ -1327,9 +1345,12 @@ impl Peer {
 
     /// Whether a client whose write side closed has closed its read side too.
     /// macOS reports POLLHUP for either, so a zero-length send asks the
-    /// socket: it fails only once the peer can no longer read.
+    /// socket. A hard failure ends the attachment as on any other write.
     pub(crate) fn closed_fully(&self) -> bool {
-        platform::send_nothing(&self.stream).is_err_and(|error| peer_disconnected(&error))
+        let probe = platform::send_nothing(&self.stream);
+        #[cfg(test)]
+        let probe = crate::management::tests::inject("probe").and(probe);
+        probe.is_err_and(|e| !matches!(e.raw_os_error(), Some(libc::EINTR | libc::EAGAIN)))
     }
 
     /// Whether the client closed its write side; it may still read.
@@ -1511,13 +1532,14 @@ impl Peer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::management::tests::FAULT;
     use crate::test_support::*;
     use std::net::Shutdown;
 
     fn read_server_message(stream: &mut UnixStream) -> ServerMessage {
         // macOS refuses a timeout on a socket whose peer already closed; the
         // answer is buffered by then.
-        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(1)));
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
         let mut header = [0; session::HEADER_BYTES];
         stream.read_exact(&mut header).unwrap();
         let length = session::server_message_len(&header).unwrap().unwrap();
@@ -1527,6 +1549,111 @@ mod tests {
             .read_exact(&mut bytes[session::HEADER_BYTES..])
             .unwrap();
         session::decode_server_message(&bytes).unwrap()
+    }
+
+    fn window_fault(site: &'static str, error: i32) {
+        crate::management::tests::run_fault(site, error, false, |dir| {
+            let bound = std::time::Duration::from_secs(5);
+            eon_test_support::poll_until("child", bound, |_| {
+                dir.join("ready").exists().then_some(()).ok_or("starting")
+            })?;
+            let hello = session::encode_client_message(&ClientMessage::Hello).unwrap();
+            let connect = || -> io::Result<UnixStream> {
+                let s = UnixStream::connect(dir.join("s"))?;
+                for set in [UnixStream::set_read_timeout, UnixStream::set_write_timeout] {
+                    socket::bound_io(&s, set(&s, Some(bound)))?;
+                }
+                Ok(s)
+            };
+            let screen = |s: &mut UnixStream| loop {
+                let ServerMessage::Frame(frame) = read_server_message(s) else {
+                    panic!("missing screen");
+                };
+                if frame.rows[0].cells[0].text == "Z" {
+                    break frame.dimensions.cols;
+                }
+            };
+            let mut first = connect()?;
+            let sent = first.write_all(&hello);
+            if matches!(site, "frame" | "probe" | "exit") {
+                assert_eq!(read_server_message(&mut first), ServerMessage::Attached);
+            }
+            let release = || fs::write(dir.join("release"), []);
+            if site == "exit" {
+                screen(&mut first);
+                release()?;
+            }
+            if site == "probe" {
+                screen(&mut first);
+                let resize = ClientMessage::Resize(test_size());
+                first.write_all(&session::encode_client_message(&resize).unwrap())?;
+                first.shutdown(Shutdown::Write)?;
+                assert_eq!(read_server_message(&mut first), ServerMessage::Accepted);
+                // The failed probe can cut the resize frame short on a small socket buffer.
+                let _ = io::copy(&mut first, &mut io::sink());
+            }
+            match sent.and_then(|()| first.read(&mut [0])) {
+                Ok(0) => {}
+                Err(e) if peer_disconnected(&e) || e.raw_os_error() == Some(libc::EPROTOTYPE) => {}
+                other => panic!("{site}: expected peer loss, got {other:?}"),
+            }
+            if site == "exit" {
+                return Ok(());
+            }
+            let mut next = connect()?;
+            next.write_all(&hello)?;
+            assert_eq!(read_server_message(&mut next), ServerMessage::Attached);
+            let cols = screen(&mut next);
+            if site == "probe" {
+                assert_eq!(cols, test_size().cols);
+            }
+            release()
+        });
+    }
+
+    macro_rules! window_test {
+        ($name:ident, $site:literal, $error:ident) => {
+            #[test]
+            fn $name() {
+                window_fault($site, libc::$error);
+            }
+        };
+    }
+    window_test!(aborted_window_accept, "accept", ECONNABORTED);
+    window_test!(failed_window_setup, "setup", EIO);
+    window_test!(failed_hello_read, "hello", EIO);
+    window_test!(lost_attached, "attached", EPROTOTYPE);
+    window_test!(lost_frame, "frame", EPROTOTYPE);
+    window_test!(lost_probe, "probe", EPROTOTYPE);
+    window_test!(lost_exited, "exit", EPROTOTYPE);
+
+    #[test]
+    fn failed_request_read_closes_the_client() {
+        let (stream, _other) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut peer = Peer::new(stream);
+        peer.session = Session::Attached(Role::Interactive);
+        let fail = || FAULT.set(Some(("request", libc::EIO)));
+        fail();
+        let event = peer.on_ready(platform::POLLIN).unwrap();
+        assert_eq!(FAULT.take(), None);
+        assert_eq!(event, Some(ClientEvent::Closed { full: true }));
+        peer.session = Session::DrainingInput;
+        fail();
+        assert_eq!(peer.prepare_wait().unwrap(), ClientState::Closed);
+        assert_eq!(FAULT.take(), None);
+    }
+
+    #[test]
+    fn a_failed_picture_write_ends_the_transfer() {
+        let mut lane = ResourceLane {
+            bound: 1 << 20,
+            ..Default::default()
+        };
+        let (announce, pixels) = resource(1, 2, 2);
+        lane.start(announce, pixels).unwrap();
+        let lost = lane.write_front(|_| Err(errno(libc::EPROTOTYPE)));
+        assert!(matches!(lost.unwrap(), Written::Gone));
     }
 
     fn open_metadata_observer() -> (Peer, UnixStream) {
@@ -1593,15 +1720,8 @@ mod tests {
         assert_eq!((ready, pending.bytes.len()), (Step::Done, 0));
     }
 
-    #[test]
-    fn attached_socket_keeps_canonical_requests_typed() {
-        // A child forked meanwhile would hold the peer open past its close.
-        let _guard = FORK_AND_SOCKET_TEST.lock().unwrap();
-        let (stream, mut peer) = UnixStream::pair().unwrap();
-        stream.set_nonblocking(true).unwrap();
-        let mut socket = Peer::new(stream);
-        socket.session = Session::Attached(Role::Interactive);
-        let size = session::SurfaceSize {
+    fn test_size() -> session::SurfaceSize {
+        session::SurfaceSize {
             cols: 100,
             rows: 30,
             screen_width: 1000,
@@ -1612,7 +1732,18 @@ mod tests {
             padding_bottom: 0,
             padding_left: 0,
             padding_right: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn attached_socket_keeps_canonical_requests_typed() {
+        // A child forked meanwhile would hold the peer open past its close.
+        let _guard = FORK_AND_SOCKET_TEST.lock().unwrap();
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let mut socket = Peer::new(stream);
+        socket.session = Session::Attached(Role::Interactive);
+        let size = test_size();
         peer.write_all(&session::encode_client_message(&ClientMessage::Resize(size)).unwrap())
             .unwrap();
         assert!(matches!(socket.recv_request().unwrap(), Received::Message));
@@ -1644,6 +1775,11 @@ mod tests {
         );
         assert_eq!(socket.wait_events(), 0);
         assert!(socket.half_closed() && !socket.closed_fully());
+        for error in [libc::EAGAIN, libc::EINTR] {
+            FAULT.set(Some(("probe", error)));
+            assert!(!socket.closed_fully());
+            assert_eq!(FAULT.take(), None);
+        }
         assert_eq!(socket.on_ready(platform::POLLHUP).unwrap(), None);
         drop(peer);
         assert!(socket.closed_fully());
@@ -1712,7 +1848,7 @@ mod tests {
         assert_eq!((queue.messages[1].0[0], queue.bytes), (1, 15));
 
         let mut writes = [Ok(4), Ok(4), Ok(1), Err(io::ErrorKind::WouldBlock.into())].into_iter();
-        assert!(queue.flush(|_| writes.next().unwrap()).unwrap());
+        assert!(queue.flush(|_| writes.next().unwrap()));
         assert_eq!((queue.offset, queue.bytes), (1, 6));
         // A started frame stays; the newer one queues behind it.
         assert!(queue.push(vec![7; 6], MessageClass::Frame, 18));
@@ -1728,7 +1864,7 @@ mod tests {
         let mut queue = OutputQueue::default();
         assert!(queue.push(vec![1, 2], drag, usize::MAX));
         let mut writes = [Ok(1), Err(io::ErrorKind::WouldBlock.into())].into_iter();
-        assert!(queue.flush(|_| writes.next().unwrap()).unwrap());
+        assert!(queue.flush(|_| writes.next().unwrap()));
         for (byte, class) in [
             (3, Ordered),
             (4, drag),
@@ -1749,12 +1885,10 @@ mod tests {
         assert!(queue.push(vec![13], Frame, usize::MAX));
         let drain = |queue: &mut OutputQueue| {
             let mut sent = Vec::new();
-            queue
-                .flush(|bytes| {
-                    sent.extend_from_slice(bytes);
-                    Ok(bytes.len())
-                })
-                .unwrap();
+            assert!(queue.flush(|bytes| {
+                sent.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }));
             assert_eq!(queue.bytes, 0);
             sent
         };
@@ -1772,14 +1906,14 @@ mod tests {
         let largest = MAX_FRAME_BYTES + session::HEADER_BYTES;
         assert!(queue.push(vec![0; largest], Frame, bound));
         let mut writes = [Ok(1), Err(io::ErrorKind::WouldBlock.into())].into_iter();
-        assert!(queue.flush(|_| writes.next().unwrap()).unwrap());
+        assert!(queue.flush(|_| writes.next().unwrap()));
         assert!(queue.push(vec![1; largest], Frame, bound));
         assert!(queue.can_push_host_selection(bound, true));
         assert!(queue.can_push_host_selection(required + largest - 1, true));
         assert!(!queue.can_push_host_selection(required + largest - 2, true));
         queue.supersede_frames();
         assert_eq!((queue.offset, queue.bytes), (1, largest - 1));
-        assert!(queue.flush(|bytes| Ok(bytes.len())).unwrap());
+        assert!(queue.flush(|bytes| Ok(bytes.len())));
 
         assert!(queue.push(vec![1], drag, usize::MAX));
         assert!(queue.push(vec![2], Ordered, usize::MAX));
@@ -1825,9 +1959,9 @@ mod tests {
         assert!(queue.push(vec![2; 8], MessageClass::ScrollOutcome, 12));
         assert!(queue.push(vec![3; 4], MessageClass::Preview, 12));
         let mut writes = [Ok(8), Ok(1), Err(io::ErrorKind::WouldBlock.into())].into_iter();
-        assert!(queue.flush(|_| writes.next().unwrap()).unwrap());
+        assert!(queue.flush(|_| writes.next().unwrap()));
         assert!(queue.preview_protected());
-        assert!(queue.flush(|bytes| Ok(bytes.len())).unwrap());
+        assert!(queue.flush(|bytes| Ok(bytes.len())));
         assert!(!queue.preview_protected());
     }
 
@@ -1841,7 +1975,7 @@ mod tests {
         let frame = vec![0; MAX_FRAME_BYTES + session::HEADER_BYTES];
         assert!(queue.push(frame, MessageClass::Frame, bound));
         let mut writes = [Ok(1), Err(io::Error::from(io::ErrorKind::WouldBlock))].into_iter();
-        assert!(queue.flush(|_| writes.next().unwrap()).unwrap());
+        assert!(queue.flush(|_| writes.next().unwrap()));
         assert_eq!(queue.offset, 1);
         assert!(queue.can_push_scroll_outcome(bound));
         let outcome = vec![0; session::MAX_PAYLOAD_BYTES + session::HEADER_BYTES];
