@@ -188,6 +188,28 @@ unselected, Orbit 6 / 1, Venus 20 / 10). It renews only the three workspace
 `2bb9b5e7` for Orbit, and `9dd73fd6` → `17a13711` for Venus. This records no
 new license decision.
 
+### Rune clipboard write pin bump `5fc241b9` (eon-j3u8t, eon-veccx)
+
+For `eon-j3u8t` and `eon-veccx` over `fb7b5467`, `Cargo.toml`,
+`venus/Cargo.toml`, `Cargo.lock`, `flake.nix`, and `nix/notices/inputs.nix`
+move the pinned `Yazelix/eon-rune` revision from `156ec07c` to `5fc241b9`
+(protected branch `eon-pin-j3u8t`, tree `28bbe404`,
+`outputHashes."rune-0.0.1" = sha256-7UOvX2Xp6dJDINn32WXB0FjKb7NkxzHJGohxRJPBo88=`).
+Three fork commits (`23469dab`, `ded4b87c`, `5fc241b9`) change only clipboard
+and overlay code, its tests, and three changelog entries: no fork manifest,
+lock or license file changes. `Cargo.lock` changes only the 15 `eon-rune`
+`source =` lines: no package is added or removed, and no version, checksum,
+edge, or feature changes. The root `LICENSE` is the same Git blob `66aed126`
+at both revisions, so the `inputs.nix` hash still names the new pin's file.
+`archive-notices propose-audit-renewal` against realized notice input
+`/nix/store/03pmk7k8dxrzddyq0qyqi4xaqk6fbmql-eon-archive-notice-input.json`
+exited 0. Its proposal parses JSON-equal to the updated
+`audit-exceptions.json`, with identical exception identities (Eon 12 host / 3
+unselected, Orbit 6 host, Venus 20 / 10). It renews only the three workspace
+`graph_sha256` context digests: `4cbdc4c6` → `f696600b` for Eon, `95606c96` →
+`4cc2570c` for Orbit, and `1ac13d1e` → `f87692ed` for Venus. This records no
+new license decision.
+
 ### `proptest` dev-dependency for wire codec laws (eon-s6deb)
 
 For `eon-s6deb` over `644593c8`, `orbit/Cargo.toml`,

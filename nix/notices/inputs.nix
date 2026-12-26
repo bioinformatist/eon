@@ -87,13 +87,13 @@ let
     ];
   # Rune's root notice covers MIT crates that ship no local copy of those terms.
   # The archive retains crate-local terms, including rune-tiny-skia-path's BSD-3-Clause.
-  runeSource = "git+https://github.com/Yazelix/eon-rune?rev=156ec07c4945fe575635c0c9fe0e28a6e0dd722c#156ec07c4945fe575635c0c9fe0e28a6e0dd722c";
+  runeSource = "git+https://github.com/Yazelix/eon-rune?rev=5fc241b98256a29efd9baba8801a94e197286ca6#5fc241b98256a29efd9baba8801a94e197286ca6";
   runeLicense = pkgs.fetchurl {
-    url = "https://raw.githubusercontent.com/Yazelix/eon-rune/156ec07c4945fe575635c0c9fe0e28a6e0dd722c/LICENSE";
+    url = "https://raw.githubusercontent.com/Yazelix/eon-rune/5fc241b98256a29efd9baba8801a94e197286ca6/LICENSE";
     hash = "sha256-sf5pr+L2/giE78iTbatpu986MZs4KKll7hME+9amACE=";
   };
   runeThirdPartyNotices = pkgs.fetchurl {
-    url = "https://raw.githubusercontent.com/Yazelix/eon-rune/156ec07c4945fe575635c0c9fe0e28a6e0dd722c/THIRD_PARTY_NOTICES.md";
+    url = "https://raw.githubusercontent.com/Yazelix/eon-rune/5fc241b98256a29efd9baba8801a94e197286ca6/THIRD_PARTY_NOTICES.md";
     hash = "sha256-fD68xOMwLVd2dgjZ5VqVrKPrsEYbPiC1+r9oINSeYos=";
   };
   venusProducer = {
@@ -411,8 +411,8 @@ import ./default.nix {
     }
     {
       id = "rune-chromium-cursors";
-      version = "156ec07c4945fe575635c0c9fe0e28a6e0dd722c";
-      source = "https://github.com/Yazelix/eon-rune@156ec07c4945fe575635c0c9fe0e28a6e0dd722c (crates/rune/src/input/cursor/pan_*.png, 11 Chromium-derived Linux pan cursor PNGs)";
+      version = "5fc241b98256a29efd9baba8801a94e197286ca6";
+      source = "https://github.com/Yazelix/eon-rune@5fc241b98256a29efd9baba8801a94e197286ca6 (crates/rune/src/input/cursor/pan_*.png, 11 Chromium-derived Linux pan cursor PNGs)";
       licenses = [ "BSD-3-Clause" ];
       notice_files = [ "${pkgs.runCommand "rune-chromium-cursors-notices" { } ''
         awk '/^## 3\. Chromium Windows Cursor Bitmaps/{on=1} on && /^## / && !/^## 3\. Chromium Windows Cursor Bitmaps/{exit} on{print}' \

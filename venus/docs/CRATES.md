@@ -478,9 +478,16 @@ dependency decision does not establish public-distribution proof.
   Releases through `v0.1.28` have no Rune feature.
   `gpu-recovery-proof` enables the isolated native fault-injection harness.
 - **Source:** `https://github.com/Yazelix/eon-rune` at
-  `156ec07c4945fe575635c0c9fe0e28a6e0dd722c` (tree
+  `5fc241b98256a29efd9baba8801a94e197286ca6` (tree
+  `28bbe404f0222572c4ab2122b32dbee7a120fb67`, protected branch
+  `eon-pin-j3u8t`): three clipboard commits on top of `156ec07c`. They
+  confirm a Wayland clipboard write made through a window, say why there is no
+  list of clipboard formats (`eon-j3u8t`), and keep an older waiting copy from
+  replacing a newer one (`eon-veccx`). They touch only compositors without
+  data-control, and Venus does not call these functions yet (`eon-xnv31`).
+  Manifests, lock and licenses of the fork are unchanged. `156ec07c` (tree
   `9db3abccc9ab062d9703abf27983180dc8dc535a`, protected branch
-  `eon-pin-yk31b-4-2`): built from the 12-commit rebase onto upstream
+  `eon-pin-yk31b-4-2`) was built from the 12-commit rebase onto upstream
   `anomalyco/rune` `d7e116763c93` (`032183c3`, `eon-yk31b.4.3`) by dropping
   three fork-only test harnesses (`#3` Wayland close witness, `#6` `rune-ref`
   qualification, `#17` `fork-sync/`), keeping `#1` (`test-shards`, because

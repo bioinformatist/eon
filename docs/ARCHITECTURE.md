@@ -598,11 +598,11 @@ unproved. EON-C15 excludes logout survival and remote authority.
 
 **Status: Stage 1 done; later stages planned (after v0.2.0 beta).**
 
-### Today (at Rune pin `156ec07c`)
+### Today (at Rune pin `5fc241b9`)
 
 Venus reaches `wgpu` two ways:
 
-1. Rune (`Yazelix/eon-rune` at `156ec07c`), which uses `wgpu 30` and its own
+1. Rune (`Yazelix/eon-rune` at `5fc241b9`), which uses `wgpu 30` and its own
    text stack. Venus names `wgpu` only as `rune::wgpu` (`pub use wgpu`, so
    compositors stay on Rune's version and features): Rune selects `vulkan` on
    Linux and `metal` on macOS, and Venus enables Rune's `test-gpu-noop`

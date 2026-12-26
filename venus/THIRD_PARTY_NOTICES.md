@@ -470,7 +470,7 @@ magick generic-agent-104.png -channel A -separate -depth 8 gray:generic-agent-10
 
 ## Chromium pan cursor bitmaps (embedded through Rune)
 
-`Yazelix/eon-rune` at commit `156ec07c4945fe575635c0c9fe0e28a6e0dd722c` embeds
+`Yazelix/eon-rune` at commit `5fc241b98256a29efd9baba8801a94e197286ca6` embeds
 11 Chromium-derived Linux autoscroll pan cursor PNGs from
 `crates/rune/src/input/cursor/` (`pan_east.png`, `pan_west.png`,
 `pan_north.png`, `pan_south.png`, `pan_north_east.png`, `pan_north_west.png`,
