@@ -10,6 +10,10 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon agent launch --pane` looks for its pane in the whole window when the
+  session no longer lists it. When it cannot confirm that the pane is gone,
+  `pane-close-failed` also says in which tab the pane is, or that Eon did not
+  say (`eon-move-to-workspace-k5uv.4`).
 - `eon agent retire` works while unrelated programs use io_uring or are just
   ending, and takes every agent name that `eon agent launch` takes. It refuses
   when a process of the same user still cannot be inspected after five looks,

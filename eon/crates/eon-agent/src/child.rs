@@ -42,13 +42,23 @@ pub fn run(
     stderr: bool,
     kill: fn(&mut Child),
 ) -> Result<(ExitStatus, Vec<u8>), (Why, bool)> {
-    run_with_clock(command, limit, stderr, kill, |_| Instant::now())
+    run_with_clock(command, limit, stderr, false, kill, |_| Instant::now())
+}
+
+/// As `run` over stdout, but returns at the first whole line and ends the child there, so the
+/// status says nothing then. Without a newline in what it returns, the child ended before one.
+pub fn first_line(
+    command: &mut Command,
+    limit: Duration,
+) -> Result<(ExitStatus, Vec<u8>), (Why, bool)> {
+    run_with_clock(command, limit, false, true, kill_group, |_| Instant::now())
 }
 
 fn run_with_clock(
     command: &mut Command,
     limit: Duration,
     stderr: bool,
+    line: bool,
     kill: fn(&mut Child),
     now: impl FnMut(&Child) -> Instant,
 ) -> Result<(ExitStatus, Vec<u8>), (Why, bool)> {
@@ -57,15 +67,17 @@ fn run_with_clock(
     command.stdout(piped(!stderr)).stderr(piped(stderr));
     let mut child = command.spawn().map_err(|e| (Why::Spawn(e), true))?;
     let pipe = (child.stdout.take().map(OwnedFd::from)).or(child.stderr.take().map(OwnedFd::from));
-    let gathered = gather(&child, pipe.map(File::from), limit, now);
+    let gathered = gather(&child, pipe.map(File::from), limit, line, now);
     kill(&mut child);
-    let why = match gathered.map(|bytes| child.wait().map(|status| (status, bytes))) {
-        Ok(Ok(done)) => return Ok(done),
-        Ok(Err(e)) => Why::Io(e),
+    // A child ended at its first line may still be exiting, so its reap is bounded too.
+    let gone = gather(&child, None, REAP, false, |_| Instant::now()).is_ok();
+    let why = match gathered.map(|bytes| gone.then(|| child.wait().map(|st| (st, bytes)))) {
+        Ok(Some(Ok(done))) => return Ok(done),
+        Ok(Some(Err(e))) => Why::Io(e),
+        Ok(None) => Why::Timeout,
         Err(why) => why,
     };
-    let gone = gather(&child, None, REAP, |_| Instant::now()).is_ok() && child.wait().is_ok();
-    Err((why, gone))
+    Err((why, gone && child.wait().is_ok()))
 }
 
 /// SIGKILLs `child`'s group, and `child` in case it left it, only while `child` is unreaped so
@@ -83,12 +95,14 @@ fn exited(child: &Child) -> io::Result<bool> {
     Ok(rustix::process::waitid(WaitId::Pid(Pid::from_child(child)), flags)?.is_some())
 }
 
-/// Reads `pipe` until `child` exits, then returns what it held within the deadline.
-/// The child stays unreaped. With no pipe, an observed exit still permits reaping after the deadline.
+/// Reads `pipe` until `child` exits, or with `line` until a whole line, then returns what it held
+/// within the deadline. The child stays unreaped. With no pipe, an observed exit still permits
+/// reaping after the deadline.
 fn gather(
     child: &Child,
     mut pipe: Option<File>,
     limit: Duration,
+    line: bool,
     mut now: impl FnMut(&Child) -> Instant,
 ) -> Result<Vec<u8>, Why> {
     let (until, mut bytes) = (now(child).checked_add(limit), Vec::new());
@@ -108,14 +122,15 @@ fn gather(
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => return Err(Why::Io(e)),
             }
-            if bytes.len() > MAX {
-                return Err(Why::TooLarge);
-            }
+        }
+        let whole = line && bytes.get(..MAX).unwrap_or(&bytes).contains(&b'\n');
+        if bytes.len() > MAX && !whole {
+            return Err(Why::TooLarge);
         }
         if (collecting || !done) && until.is_some_and(|until| now(child) >= until) {
             return Err(Why::Timeout);
         }
-        if done {
+        if done || whole {
             return Ok(bytes);
         }
         sleep(TICK);
@@ -135,6 +150,7 @@ mod tests {
             let result = run_with_clock(
                 Command::new("sh").args(["-c", "printf ready"]),
                 limit,
+                false,
                 false,
                 |child| {
                     assert!(exited(child).unwrap());
@@ -159,5 +175,25 @@ mod tests {
                 assert!(matches!(result, Err((Why::Timeout, true))), "{elapsed:?}");
             }
         }
+    }
+
+    #[test]
+    fn first_line_returns_early_and_collects_its_child() {
+        let sh = |script: &str, ms| {
+            let mut command = Command::new("sh");
+            command.args(["-c", script]);
+            first_line(&mut command, Duration::from_millis(ms))
+        };
+        // The shell names itself, then would run on far past the limit.
+        let (status, bytes) = sh("echo $$; exec sleep 600", 30_000).ok().unwrap();
+        assert!(!status.success());
+        let pid = String::from_utf8(bytes).unwrap().trim().parse().unwrap();
+        let gone = rustix::process::test_kill_process(Pid::from_raw(pid).unwrap());
+        assert_eq!(gone, Err(rustix::io::Errno::SRCH));
+        let (status, bytes) = sh("printf cut; exit 4", 30_000).ok().unwrap();
+        assert_eq!((status.code(), &bytes[..]), (Some(4), &b"cut"[..]));
+        assert!(sh("head -c 1048576 /dev/zero; echo", 30_000).is_err());
+        let late = sh("printf cut; exec sleep 600", 50);
+        assert!(matches!(late, Err((Why::Timeout, true))));
     }
 }

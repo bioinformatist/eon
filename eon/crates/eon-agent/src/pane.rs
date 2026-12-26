@@ -139,18 +139,61 @@ fn tab_dir(v: &Value) -> Option<PathBuf> {
     )))
 }
 
-fn find_pane<'a>(snap: &'a Value, id: &str) -> Option<&'a Value> {
-    let tabs = snap["tabs"].as_array()?.iter();
-    tabs.flat_map(|t| t["panes"].as_array().into_iter().flatten())
-        .find(|p| p["id"] == id)
+enum Place {
+    At(String, Value, bool), // Tab, pane as listed, and if only the window lists it.
+    Gone,
 }
 
-fn verdict(snap: &Value, id: &str) -> Result<Poll, String> {
-    let Some(pane) = find_pane(snap, id) else {
-        return Ok(Poll::Dead(format!(
-            "pane {id} exited before becoming ready"
-        )));
+fn find_pane(snap: &Value, id: &str, moved: bool) -> Option<Place> {
+    snap["tabs"].as_array()?.iter().find_map(|t| {
+        let pane = t["panes"].as_array()?.iter().find(|p| p["id"] == id)?;
+        Some(Place::At(t["id"].as_str()?.into(), pane.clone(), moved))
+    })
+}
+
+/// Asks the session for pane `id` and, when it does not list it, the whole window, because the
+/// pane may have moved. `None` says nothing about it. `left` limits each question.
+fn locate(
+    cli: &mut CliFn<'_>,
+    id: &str,
+    left: &dyn Fn() -> Option<Duration>,
+) -> Result<Option<Place>, CliErr> {
+    let Some(lim) = left() else { return Ok(None) };
+    let snap = call(cli, &sv(&["session", "--json"]), lim)?;
+    if let Some(here) = find_pane(&snap, id, false) {
+        return Ok(Some(here));
+    }
+    let Some(lim) = left().filter(|_| snap["tabs"].is_array()) else {
+        return Ok(None);
     };
+    let ask = sv(&["events", "--json", "--target", id]);
+    let (_, out) = cli(&ask, lim).map_err(|d| (1, None, d))?;
+    let Some(end) = out.iter().position(|b| *b == b'\n') else {
+        return Ok(None);
+    };
+    let line: Value =
+        serde_json::from_slice(&out[..end]).map_err(|e| (1, None, format!("bad eon JSON: {e}")))?;
+    let Some(code) = line["error"]["code"].as_str() else {
+        return Ok(find_pane(&line, id, true));
+    };
+    // The child was ended, so its exit follows from the code: a refusal's (EON-C39), or that of
+    // an error before any frame (EON-C10), whose `unknown-target` can mean another target.
+    let refused = line["type"] == "refusal";
+    let exit = match code {
+        "unknown-target" if refused => return Ok(Some(Place::Gone)),
+        "subscriber-limit" if refused => return Ok(None),
+        "ambiguous-window-id" | "target-gone" => 3,
+        c if c.starts_with("unknown-") || c.starts_with("stale-") => 3,
+        "ambiguous-session" | "ambiguous-window" => 1,
+        "command-failed" if !refused => 1,
+        "invalid-arguments" if !refused => 2,
+        _ => 4,
+    };
+    let detail = line["error"]["detail"].as_str().unwrap_or_default();
+    Err((exit, Some(code.into()), detail.into()))
+}
+
+fn verdict(pane: &Value, id: &str) -> Result<Poll, String> {
     if pane["live"].as_bool() != Some(true) {
         return Ok(Poll::Dead(format!("pane {id} is no longer live")));
     }
@@ -176,16 +219,24 @@ fn verdict(snap: &Value, id: &str) -> Result<Poll, String> {
 fn exec_eon(eon: &Path, args: &[String], lim: Duration) -> Result<(Option<u8>, Vec<u8>), String> {
     let mut cmd = Command::new(eon);
     cmd.args(args);
-    let (st, out) =
-        child::run(&mut cmd, lim, false, child::kill_group).map_err(|(why, gone)| {
-            let problem = match why {
-                child::Why::Spawn(e) => format!("{NO_START}: {e}"),
-                child::Why::Timeout => format!("eon {} timed out", args.first().map_or("", |s| s)),
-                child::Why::TooLarge => "eon output exceeds 1 MiB".into(),
-                child::Why::Io(e) => format!("cannot wait for eon: {e}"),
-            };
-            child::report(gone, &problem, "; ")
-        })?;
+    let sub = args.first().map_or("", |s| s);
+    let ran = match sub {
+        // A stream does not end by itself, and one without a line in time gave no answer.
+        "events" => match child::first_line(&mut cmd, lim) {
+            Err((child::Why::Timeout, true)) => return Ok((None, Vec::new())),
+            ran => ran,
+        },
+        _ => child::run(&mut cmd, lim, false, child::kill_group),
+    };
+    let (st, out) = ran.map_err(|(why, gone)| {
+        let problem = match why {
+            child::Why::Spawn(e) => format!("{NO_START}: {e}"),
+            child::Why::Timeout => format!("eon {sub} timed out"),
+            child::Why::TooLarge => "eon output exceeds 1 MiB".into(),
+            child::Why::Io(e) => format!("cannot wait for eon: {e}"),
+        };
+        child::report(gone, &problem, "; ")
+    })?;
     Ok((st.code().map(|c| c.clamp(0, 255) as u8), out))
 }
 
@@ -207,19 +258,16 @@ fn call(cli: &mut CliFn<'_>, args: &[String], lim: Duration) -> Result<Value, Cl
 
 fn confirm_gone(pane: &str, cli: &mut CliFn<'_>) -> Result<(), String> {
     let close = sv(&["pane", "close", pane, "--yes", "--json"]);
-    match call(cli, &close, CLI_LIMIT) {
-        Ok(_) => Ok(()),
-        Err((3, Some(ref c), _)) if c == "unknown-pane" => Ok(()),
-        Err(e) => {
-            if let Ok(snap) = call(cli, &sv(&["session", "--json"]), CLI_LIMIT)
-                && snap["tabs"].is_array()
-                && find_pane(&snap, pane).is_none_or(|p| p["live"].as_bool() != Some(true))
-            {
-                return Ok(());
-            }
-            Err(human(&e))
-        }
-    }
+    let Err(e) = call(cli, &close, CLI_LIMIT) else {
+        return Ok(());
+    };
+    // A moved pane gives `unknown-pane` too. Listed, only an explicit `false` says it ended.
+    let place = match locate(cli, pane, &|| Some(CLI_LIMIT)) {
+        Ok(Some(Place::At(tab, p, _))) if p["live"] != false => format!("it is in tab {tab}"),
+        Ok(Some(_)) => return Ok(()),
+        _ => "Eon did not say where it is".into(),
+    };
+    Err(format!("{}; {place}", human(&e)))
 }
 
 fn inner_argv(
@@ -407,7 +455,7 @@ fn run_with(o: &Options, host: &Host<'_>, mut io: Io<'_>) -> Result<(), Failure>
             &mut io,
         ));
     };
-    let (tab, pane, name) = (tab.to_owned(), pane.to_owned(), o.name.as_deref().unwrap());
+    let (mut tab, pane, name) = (tab.to_owned(), pane.to_owned(), o.name.as_deref().unwrap());
     let mut ren = sv(&["pane", "rename", "--json"]);
     if let Some(b) = &o.bead {
         ren.extend(sv(&["--tag", b]));
@@ -424,12 +472,18 @@ fn run_with(o: &Options, host: &Host<'_>, mut io: Io<'_>) -> Result<(), Failure>
         },
     };
     if let Err(e) = call(io.cli, &ren, CLI_LIMIT) {
-        let fb = if e.0 == 3 && e.1.as_deref() == Some("unknown-pane") {
-            Ok(format!("pane {pane} exited before rename"))
-        } else {
-            Err(e)
+        if e.0 != 3 || e.1.as_deref() != Some("unknown-pane") {
+            return Err(resolve(true, Err(e), &mut io));
+        }
+        // The rename decides the code (EON-C40), so a failed lookup only leaves the place open.
+        let outside = "was outside the caller's session at rename, last seen in tab";
+        let (open, why) = match locate(io.cli, &pane, &|| Some(CLI_LIMIT)) {
+            Ok(Some(Place::Gone)) => (false, "exited before rename".into()),
+            Ok(Some(Place::At(tab, _, true))) => (true, format!("{outside} {tab}")),
+            Ok(Some(Place::At(tab, ..))) => (true, format!("was not renamed and is in tab {tab}")),
+            _ => (true, "was not renamed. Eon did not say where it is".into()),
         };
-        return Err(resolve(fb.is_err(), fb, &mut io));
+        return Err(resolve(open, Ok(format!("pane {pane} {why}")), &mut io));
     }
 
     let lim = Duration::from_secs(cfg.pane.check_seconds);
@@ -455,15 +509,20 @@ fn run_with(o: &Options, host: &Host<'_>, mut io: Io<'_>) -> Result<(), Failure>
                 Err(m) => return Ok(Poll::Dead(format!("pane {pane}: {m}"))),
                 Ok(None) => {}
             }
-            let left = deadline.saturating_duration_since((io.now)());
-            let Some(b) = left.checked_sub(child::REAP).filter(|d| !d.is_zero()) else {
-                return Err((wait::HOLD, last.clone()));
+            let left = || {
+                let left = deadline.saturating_duration_since((io.now)());
+                let left = left.checked_sub(child::REAP).filter(|d| !d.is_zero());
+                left.map(|d| d.min(CLI_LIMIT))
             };
-            let snap = match call(io.cli, &sess, CLI_LIMIT.min(b)) {
-                Ok(s) => s,
+            let ended = format!("pane {pane} exited before becoming ready");
+            let seen;
+            (tab, seen) = match locate(io.cli, &pane, &left) {
+                Ok(Some(Place::At(tab, seen, _))) => (tab, seen),
+                Ok(Some(Place::Gone)) => return Ok(Poll::Dead(ended)),
+                Ok(None) => return Err((wait::HOLD, last.clone())),
                 Err(e) => return Ok(Poll::Cli(e)),
             };
-            match verdict(&snap, &pane) {
+            match verdict(&seen, &pane) {
                 Ok(done) => Ok(done),
                 Err(st) => {
                     last = format!("pane {pane} still {st}");
@@ -636,6 +695,8 @@ mod tests {
         poll_err: Option<(u8, &'static str)>,
         close_err: Option<(u8, &'static str)>,
         polls: Vec<Value>,
+        /// Answers of `eon events`, in turn.
+        events: Vec<CliOut>,
         outcome: Option<u8>,
         outcome_at: usize,
         opath: Option<PathBuf>,
@@ -656,6 +717,7 @@ mod tests {
                 poll_err: None,
                 close_err: None,
                 polls,
+                events: vec![refusal("unknown-target")],
                 outcome: None,
                 outcome_at: 2,
                 opath: None,
@@ -693,7 +755,12 @@ mod tests {
                     Some((e, c)) => errj(e, c, "fail"),
                 };
             }
-            let n = self.calls.len();
+            if a[0] == "events" {
+                assert_eq!(a, sp("events --json --target p9"));
+                self.events.rotate_left(1);
+                return self.events.last().unwrap().clone();
+            }
+            let n = self.calls.iter().filter(|c| c[0] != "events").count();
             match n {
                 1 => okj(self.tabs.clone()),
                 2 => {
@@ -731,6 +798,13 @@ mod tests {
                 }
             }
         }
+    }
+    /// The first line of `eon events`, whose child was then ended.
+    fn line(v: Value) -> CliOut {
+        Ok((None, format!("{v}\n").into_bytes()))
+    }
+    fn refusal(code: &str) -> CliOut {
+        line(json!({"type":"refusal","error":{"code":code,"detail":"why"}}))
     }
     fn jv(s: &str) -> Value {
         serde_json::from_str(s).unwrap()
@@ -1065,16 +1139,12 @@ mod tests {
         assert!(
             ef.1.contains("needs-input:") && ef.1.contains("approve") && !ef.1.contains('\x1b')
         );
-        for (panes, dead) in [
-            (json!([]), true),
-            (json!([pj("p9", false, Value::Null)]), true),
-            (
-                json!([pj("p9", true, json!({"state":"error","title":"x"}))]),
-                false,
-            ),
-            (json!([pj("p9", true, json!({"state":"finished"}))]), false),
+        for (pane, dead) in [
+            (pj("p9", false, Value::Null), true),
+            (pj("p9", true, json!({"state":"error","title":"x"})), false),
+            (pj("p9", true, json!({"state":"finished"})), false),
         ] {
-            let v = verdict(&s1("t2", &p[1], panes), "p9");
+            let v = verdict(&pane, "p9");
             assert!(if dead {
                 matches!(v, Ok(Poll::Dead(_)))
             } else {
@@ -1136,7 +1206,8 @@ mod tests {
         let mut mi = mk_m(Some(75), 2, json!({}));
         mi.close_err = busy;
         check("cl-bad-snap", mi, 1, "pane-close-failed", 1);
-        let mut mi = mk_m(Some(75), 2, empty.clone());
+        let ended = s1("t2", &p[1], json!([pj("p9", false, Value::Null)]));
+        let mut mi = mk_m(Some(75), 2, ended);
         mi.close_err = busy;
         check("cl-gone", mi, 75, "agent-unavailable", 1);
         let mut mi = mk_m(Some(75), 2, empty.clone());
@@ -1174,6 +1245,123 @@ mod tests {
             (75, true, 1)
         );
         assert!(ehm.iter().any(|l| l.contains("eon agent: b1 [cap]")));
+    }
+
+    type Ran = (u8, Value, usize, usize);
+    /// Answers with `polls` and `events`. Gives exit, output, window questions and closes.
+    fn moved(polls: Vec<Value>, events: Vec<CliOut>, set: fn(&mut Mock)) -> Ran {
+        let (_d, p) = mk_env(OK_B, false);
+        let mut m = Mock::new(&p[1], polls);
+        m.events = events;
+        set(&mut m);
+        let (res, out, _, _) = run_m(&p, "--pane --project eon --name c1 --json", &mut m);
+        let asked = m.calls.iter().filter(|c| c[0] == "events").count();
+        let exit = res.map_or_else(|e| e.0, |()| 0);
+        (exit, jv(&out[0]), asked, m.closes)
+    }
+    /// An answer that lists one pane in one tab.
+    fn at(tab: &str, pane: &str, state: &str) -> Value {
+        let panes = json!([pj(pane, true, json!({"state":state}))]);
+        s1(tab, Path::new("/r"), panes)
+    }
+    /// A cut line, a timeout as `exec_eon` gives it, and a full supervisor.
+    fn silent() -> [CliOut; 3] {
+        let cut = br#"{"type":"snapshot","tabs":[]"#.to_vec();
+        let full = refusal("subscriber-limit");
+        [Ok((Some(4), cut)), Ok((None, Vec::new())), full]
+    }
+
+    #[test]
+    fn a_move_of_the_pane_or_its_launcher_is_followed_until_it_works() {
+        // The pane moves to t5, or the launcher to t7, away from the pane in t2.
+        for (own, tab, states) in [
+            ("t2", "t5", &["background", "working"][..]),
+            ("t7", "t2", &["working"]),
+        ] {
+            let polls = vec![at("t2", "p9", "background"), at(own, "p4", "working")];
+            let events = states.iter().map(|st| line(at(tab, "p9", st))).collect();
+            let (exit, v, asked, _) = moved(polls, events, |_| {});
+            let want = (0, Some(tab), states.len());
+            assert_eq!((exit, v["tab"].as_str(), asked), want, "{v}");
+        }
+    }
+
+    #[test]
+    fn a_moved_pane_that_ends_is_reported_as_ended() {
+        let there = line(at("t5", "p9", "background"));
+        let events = vec![there, refusal("unknown-target")];
+        let (exit, v, asked, closes) = moved(vec![at("t2", "p4", "working")], events, |_| {});
+        assert_eq!((exit, asked, closes), (1, 2, 0), "{v}");
+        assert!(v.to_string().contains("p9 exited before"), "{v}");
+    }
+
+    #[test]
+    fn cleanup_reports_a_pane_that_moved_or_cannot_be_found() {
+        let mut cases = silent().map(|s| (s, "did not say")).to_vec();
+        cases.push((line(at("t5", "p9", "background")), "tab t5"));
+        let unclear = json!([{"id":"p9","live":null}]);
+        cases.push((line(s1("t6", Path::new("/r"), unclear)), "tab t6"));
+        for (events, text) in cases {
+            let (exit, v, asked, closes) = moved(vec![at("t2", "p4", "x")], vec![events], |m| {
+                (m.outcome, m.close_err) = (Some(75), Some((3, "unknown-pane")));
+            });
+            assert_eq!((exit, asked, closes), (1, 1, 1), "{v}");
+            assert_eq!(v["error"]["code"], "pane-close-failed");
+            assert!(v.to_string().contains(text), "{v}");
+        }
+    }
+
+    #[test]
+    fn a_pane_that_moves_before_its_name_is_set_says_so() {
+        for (own, answer, text) in [
+            ("p4", line(at("t5", "p9", "x")), "last seen in tab t5"),
+            ("p4", refusal("unknown-caller"), "did not say where"),
+            ("p4", Ok((None, Vec::new())), "did not say where"),
+            ("p9", refusal("not-asked"), "not renamed and is in tab t2"),
+        ] {
+            let (exit, v, _, closes) = moved(vec![at("t2", own, "x")], vec![answer], |m| {
+                m.rename_err = Some((3, "unknown-pane"));
+            });
+            assert_eq!((exit, closes), (1, 0), "{v}");
+            assert_eq!(v["error"]["code"], "agent-not-working");
+            assert!(v.to_string().contains(text), "{v}");
+        }
+    }
+
+    #[test]
+    fn a_failed_window_lookup_is_forwarded_and_silence_is_asked_again() {
+        // Refusals, then errors before any frame, where `unknown-target` is not about the pane.
+        for (exit, code, early) in [
+            (3, "unknown-caller", false),
+            (3, "target-gone", false),
+            (1, "ambiguous-window", false),
+            (4, "invalid-arguments", false),
+            (4, "command-failed", false),
+            (4, "supervisor-unavailable", false),
+            (4, "supervisor-unavailable", true),
+            (3, "unknown-target", true),
+            (2, "invalid-arguments", true),
+            (1, "command-failed", true),
+        ] {
+            let first = json!({"error":{"code":code,"detail":"why"}});
+            let first = if early { line(first) } else { refusal(code) };
+            let got = moved(vec![at("t2", "p4", "x")], vec![first], |_| {});
+            assert_eq!((got.0, got.2, got.3), (exit, 1, 0), "{}", got.1);
+            assert_eq!(got.1["error"]["code"], code);
+        }
+        for quiet in silent() {
+            let (exit, v, asked, closes) = moved(vec![at("t2", "p4", "x")], vec![quiet], |_| {});
+            assert_eq!((exit, closes, asked > 2), (1, 0, true), "{v}");
+            assert!(v.to_string().contains("did not reach working"), "{v}");
+        }
+    }
+
+    #[test]
+    fn events_end_at_their_first_line_and_a_timeout_is_no_answer() {
+        // `yes events` prints endless lines, soon more than the cap on what is read.
+        let ask = |lim| exec_eon(Path::new("yes"), &sv(&["events"]), lim);
+        assert!(ask(CLI_LIMIT).unwrap().1.starts_with(b"events\n"));
+        assert_eq!(ask(Duration::ZERO), Ok((None, Vec::new())));
     }
 
     #[test]
