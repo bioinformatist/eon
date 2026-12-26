@@ -1050,8 +1050,9 @@ and the third is accepted before final output and Exited reach the half-closed
 client. The request half-close check holds child output after enabled Focus and
 Resize until the client closes its write side. An accepted PTY write or Resize
 keeps that client attached for later child output; a full close detaches.
-An attached client's complete requests queued before a full close are applied
-even when a preceding reply detects the disconnect. The same request-half-close check sends
+When a reply to an attached client fails, Orbit still applies the requests that
+the client queued before, until it reaches one of two limits or until something
+ends the attachment earlier. The rest is dropped then. The same request-half-close check sends
 ReturnToLive followed by focus-out without waiting for replies, closes both
 socket directions, and checks that the child receives CSI O only with focus
 reporting enabled; another attachment then reaches the surviving session.
@@ -1059,6 +1060,24 @@ The socket unit test `failed_interactive_send_keeps_queued_input_before_full_clo
 checks that a failed reply preserves an attached client's queued input;
 `disconnect_before_attached_never_reads_pipelined_input` keeps clients that never
 reached Attached outside that drain path.
+The host drains requests before polling other sources. Its limits are the
+bytes that waited when the reply failed and five seconds after that reply,
+whichever comes first, and a request that runs at that moment is finished. A
+refused request, input that the PTY queue cannot hold, a termination signal or
+the program's exit ends it earlier. These earlier ends are only read in the
+code, no check brings one about during a drain. The host counts the bytes just
+after the failed reply. The count is an upper limit, not an exact line between
+old and new input. A client that shuts down its reading side and keeps writing
+therefore loses its attachment, and the program's output and management requests
+go on. If the host cannot count the waiting bytes, it reads no more and detaches
+the client. That case is only read in the code, no check makes the count fail.
+The unit tests `a_lost_clients_drain_ends_at_the_input_that_waited` and
+`a_lost_clients_drain_ends_at_its_time_limit` check the two ends, and the
+lifecycle test `a_client_that_stops_reading_but_keeps_writing_is_detached`
+floods a managed Orbit with focus events. On macOS a write to such a client succeeds and its
+bytes are dropped, so no reply fails and the client stays attached until it
+closes. This is read in the kernel source and not run on a Mac, and the
+lifecycle test expects the detach on Linux only.
 The reconnect check proves the server survives a partial Hello, a close before
 Attached, and a partial request. Three interactive clients then attach in
 sequence; the check preserves the child PID and detached title, and confirms a

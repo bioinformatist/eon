@@ -801,6 +801,10 @@ pub(crate) struct Peer {
     /// An attached interactive client's resource messages (ORB-C16).
     pub(crate) resources: ResourceLane,
     session: Session,
+    /// The bytes of a lost client's input that waited when its reply failed.
+    input_left: usize,
+    /// Ends that input's drain however much of it is left.
+    drain_limit: Timer,
     incoming: Vec<u8>,
     pub(crate) request: Option<ClientMessage>,
     /// A request that failed to decode, held for Bend to answer.
@@ -921,6 +925,8 @@ impl Peer {
             held_preview: None,
             resources: ResourceLane::default(),
             session: Session::default(),
+            input_left: 0,
+            drain_limit: Timer::default(),
             incoming: Vec::new(),
             request: None,
             refused: None,
@@ -1175,9 +1181,14 @@ impl Peer {
             Ok(true) => Ok(()),
             Ok(false) => {
                 self.session = match self.session {
-                    Session::Attached(Role::Interactive) | Session::DrainingInput => {
+                    Session::Attached(Role::Interactive) => {
+                        self.drain_limit.set(Some(5000));
+                        // Without a count nothing more is read, and the client is let go.
+                        self.input_left = rustix::io::ioctl_fionread(&self.stream)
+                            .map_or(0, |waiting| usize::try_from(waiting).unwrap_or(usize::MAX));
                         Session::DrainingInput
                     }
+                    Session::DrainingInput => Session::DrainingInput,
                     _ => Session::Disconnected,
                 };
                 Ok(())
@@ -1237,14 +1248,24 @@ impl Peer {
             }
             let mut bytes = [0; 8192];
             let remaining = target - self.incoming.len();
-            let read_len = remaining.min(bytes.len());
+            let mut read_len = remaining.min(bytes.len());
+            if matches!(self.session, Session::DrainingInput) {
+                // Reads are capped by the count taken after the failed reply.
+                read_len = read_len.min(self.input_left);
+                if read_len == 0 {
+                    return Ok(Received::Closed);
+                }
+            }
             let read = self.stream.read(&mut bytes[..read_len]);
             #[cfg(test)]
             let read = crate::management::tests::inject("request").and(read);
             match read {
                 Ok(0) if self.incoming.is_empty() => return Ok(Received::Closed),
                 Ok(0) => return Ok(Received::Gone),
-                Ok(len) => self.incoming.extend_from_slice(&bytes[..len]),
+                Ok(len) => {
+                    self.incoming.extend_from_slice(&bytes[..len]);
+                    self.input_left = self.input_left.saturating_sub(len);
+                }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     return Ok(Received::Blocked);
@@ -1273,8 +1294,8 @@ impl Peer {
     }
 
     /// Writes queued output and reports an ended or pressured attachment before waiting.
-    /// A previously attached interactive client's failed reply leaves its buffered input
-    /// readable, one request per turn, before the full close is reported.
+    /// A previously attached interactive client's failed reply leaves the input that waited
+    /// then readable before the full close is reported, for five seconds at most.
     pub(crate) fn prepare_wait(&mut self) -> io::Result<ClientState> {
         if self.request.is_some() {
             return Err(errno(libc::EBUSY));
@@ -1288,6 +1309,9 @@ impl Peer {
         }
         if !matches!(self.session, Session::DrainingInput) {
             return Ok(ClientState::Open);
+        }
+        if self.drain_limit.expired() {
+            self.input_left = 0;
         }
         // A failed reply must not discard input already queued before a full close.
         match self.recv_request() {
@@ -1639,6 +1663,7 @@ mod tests {
         assert_eq!(FAULT.take(), None);
         assert_eq!(event, Some(ClientEvent::Closed { full: true }));
         peer.session = Session::DrainingInput;
+        peer.input_left = 1;
         fail();
         assert_eq!(peer.prepare_wait().unwrap(), ClientState::Closed);
         assert_eq!(FAULT.take(), None);
@@ -1829,6 +1854,50 @@ mod tests {
         socket.send_server(|| Err(errno(libc::EIO))).unwrap();
         assert_eq!(socket.prepare_wait().unwrap(), ClientState::Request);
         assert_eq!(socket.request.take(), Some(lost));
+        assert_eq!(socket.prepare_wait().unwrap(), ClientState::Closed);
+    }
+
+    #[test]
+    fn a_lost_clients_drain_ends_at_the_input_that_waited() {
+        let _guard = FORK_AND_SOCKET_TEST.lock().unwrap();
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let lost = ClientMessage::Focus(session::FocusEvent::Lost);
+        let input = session::encode_client_message(&lost).unwrap();
+        peer.write_all(&input.repeat(3)).unwrap();
+        let mut socket = Peer::new(stream);
+        socket.session = Session::Attached(Role::Interactive);
+        socket.output_bound = 1 << 20;
+        // Ends this side's writes on every platform, while the peer writes on.
+        socket.stream.shutdown(Shutdown::Write).unwrap();
+        socket.send_server(|| Ok(ServerMessage::Accepted)).unwrap();
+        for _ in 0..3 {
+            peer.write_all(&input).unwrap();
+            assert_eq!(socket.prepare_wait().unwrap(), ClientState::Request);
+            assert_eq!(socket.request.take(), Some(lost.clone()));
+        }
+        assert_eq!(socket.prepare_wait().unwrap(), ClientState::Closed);
+    }
+
+    #[test]
+    fn a_lost_clients_drain_ends_at_its_time_limit() {
+        let _guard = FORK_AND_SOCKET_TEST.lock().unwrap();
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        let lost = ClientMessage::Focus(session::FocusEvent::Lost);
+        peer.write_all(&session::encode_client_message(&lost).unwrap().repeat(3))
+            .unwrap();
+        drop(peer);
+        let mut socket = Peer::new(stream);
+        socket.session = Session::Attached(Role::Interactive);
+        socket.output_bound = 1 << 20;
+        socket.send_server(|| Ok(ServerMessage::Accepted)).unwrap();
+        assert!(socket.drain_limit.deadline().is_some());
+        assert_eq!(socket.prepare_wait().unwrap(), ClientState::Request);
+        assert_eq!(socket.request.take(), Some(lost));
+        // The limit passes while two messages still wait.
+        socket.drain_limit.set(Some(0));
+        assert_eq!(socket.prepare_wait().unwrap(), ClientState::Closed);
         assert_eq!(socket.prepare_wait().unwrap(), ClientState::Closed);
     }
 

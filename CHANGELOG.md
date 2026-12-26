@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- On Linux, a window or client that stops reading but keeps sending can no longer
+  freeze its terminal. The terminal disconnects it within about five seconds
+  (`eon-t163a`).
 - Terminals now survive window connection setup and read failures on Linux
   and macOS, and window disconnects during writes on macOS (`eon-zsmg4`).
 - Closing a pane now stops a command that joined its parent’s process group.

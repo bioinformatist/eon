@@ -1586,6 +1586,93 @@ fn pty_pressure_disconnect_ignores_stale_client_readiness() -> TestResult {
     Ok(())
 }
 
+/// A client that no longer reads but never stops writing holds up neither the
+/// program's output nor a management request, and on Linux it is let go.
+#[test]
+fn a_client_that_stops_reading_but_keeps_writing_is_detached() -> TestResult {
+    let dir = TestDir::new("write-only-client")?;
+    let socket = dir.0.join("orbit.sock");
+    let record_path = dir.0.join("orbit.sock.record");
+    let work = dir.0.join("work");
+    let done = dir.0.join("done");
+    let _server = Server(
+        server_command()
+            .arg(&socket)
+            .args([
+                "--management-v11",
+                "terminal-1",
+                "run-1",
+                "component-1",
+                "--",
+                "/bin/sh",
+                "-c",
+                "while [ ! -e \"$ORBIT_WORK\" ]; do sleep 0.01; done; \
+                 printf '%s' \"$ORBIT_OUTPUT\"; printf done > \"$ORBIT_DONE\"; \
+                 while :; do sleep 1; done",
+            ])
+            .env("ORBIT_WORK", &work)
+            .env("ORBIT_DONE", &done)
+            // More than a PTY holds, so the program ends it only if Orbit reads.
+            .env("ORBIT_OUTPUT", "x".repeat(64 << 10))
+            .spawn()?,
+    );
+    let ManagementRecord::Live(identity) = wait_management_record(&record_path)? else {
+        return Err("expected a live management record".into());
+    };
+    let (response, mut manager) = acquire_management(&record_path, &identity)?;
+    assert_eq!(response, ManagementServerMessage::Lease(identity));
+    allow_this_process(&mut manager)?;
+
+    let client = Client::attach(&socket)?;
+    let mut writer = client.reader.into_inner();
+    writer.shutdown(Shutdown::Read)?;
+    // The program asks for no focus reports, so this input never fills the PTY queue.
+    let input = encode_client_message(&ClientMessage::Focus(FocusEvent::Gained))?.repeat(8 << 10);
+    let (sender, events) = mpsc::channel();
+    // Reports each write. Not joined: without a detach it writes until the test ends.
+    thread::spawn(move || {
+        loop {
+            let error = writer.write_all(&input).err().map(|error| error.kind());
+            if sender.send((error, Instant::now())).is_err() || error.is_some() {
+                break;
+            }
+        }
+    });
+    let first = events.recv_timeout(HANG)?;
+    fs::write(&work, b"continue")?;
+
+    let deadline = Instant::now() + HANG;
+    let output_went_on = poll_file(&done, deadline, || fs::read(&done).map(Some)).is_ok();
+    manager.reader.get_ref().set_read_timeout(Some(HANG))?;
+    let management_answered = allow_this_process(&mut manager).is_ok();
+    let answered = Instant::now();
+    // macOS takes a write to a client that shut down its reading side and drops
+    // it, so no reply fails there: the client stays attached and writes on.
+    let linux = cfg!(target_os = "linux");
+    let last = std::iter::once(first)
+        .chain(std::iter::from_fn(|| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            events.recv_timeout(left).ok()
+        }))
+        .take_while(|(_, at)| *at <= deadline)
+        .find(|(error, at)| error.is_some() || (!linux && *at > answered))
+        .map(|(error, _)| error);
+    let client_settled = match last {
+        Some(Some(io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset)) => linux,
+        Some(None) => !linux,
+        _ => false,
+    };
+    assert_eq!(
+        (output_went_on, management_answered, client_settled),
+        (true, true, true),
+        "(output went on, management answered, client detached or on macOS still writing)"
+    );
+    if linux {
+        Client::attach(&socket)?;
+    }
+    Ok(())
+}
+
 #[test]
 #[cfg(target_os = "linux")]
 fn transient_pty_eio_recovers_when_the_live_child_reopens_the_terminal() -> TestResult {
