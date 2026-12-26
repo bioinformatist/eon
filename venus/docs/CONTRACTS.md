@@ -1033,7 +1033,12 @@ automated proof. Later proof records retain their own exact scope.
     Venus applies Ctrl+Alt+M's 40-terminal-column refusal. Alt+Shift+W sends one
     non-repeating close naming the snapshot's active stable `tN`; when bound
     (VEN-C20), Alt+W sends one EONW v11 close naming the active tab's selected `pN` and is consumed
-    without an action when the tab has none. A pane's Close button sends the
+    without an action when the tab has none. While a selection change that Venus
+    sent is unanswered, `Alt+W` and `Alt+Shift+W` wait for its answer, and for the
+    answer to the newest workspace action sent after it, and name the target of
+    the accepted snapshot. When the answer they wait for is a refusal or is lost,
+    or the person does something else first, no close is sent.
+    A pane's Close button sends the
     same close naming its `pN`, with the same final-close prompt. Both may
     target the final tab and
     its last pane. Such a final close, whatever the session count, when the

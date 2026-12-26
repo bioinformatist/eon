@@ -7772,6 +7772,276 @@ fn show_tab(rig: &mut HeadingRig, count: usize, shown: &str, frames: usize) {
 }
 
 #[test]
+fn close_shortcuts_wait_for_the_selection_answer() {
+    use CommonAction::{CloseTab, CreateTab, Focus, FocusId, Inspect};
+    use ElementState::{Pressed, Released};
+    use KeyCode::{AltLeft, Digit2, KeyA, KeyG, KeyH, KeyJ, KeyT, KeyW};
+    use ModifiersState as M;
+    use WorkspaceAction::{ClosePane, Workspace};
+
+    let key = |app: &mut Application, code, state, repeat| {
+        app.handle_shortcut_key(&ShortcutKey {
+            physical_key: PhysicalKey::Code(code),
+            state,
+            repeat,
+        })
+    };
+    let press = |app: &mut Application, modifiers, code| {
+        app.input.set_modifiers(modifiers);
+        assert!(key(app, code, Pressed, false));
+        assert!(key(app, code, Released, false));
+    };
+    let shift = M::ALT | M::SHIFT;
+    let mut failures = Vec::new();
+    let selections = ["click", "direction", "tab", "create", "other", "quit"];
+    let interruptions = ["refused", "lost", "stale", "cancel", "access", "hidden"];
+    let closes = ["twice", "prompt", "no warning", "last tab", "last pane"];
+    let common = |action| Outgoing::Action(Workspace(action));
+    let ordering = ["inbox", "refused first", "lost first", "older", "middle"];
+    for (case, retry) in selections
+        .into_iter()
+        .chain(interruptions)
+        .chain(closes)
+        .chain(ordering)
+        .map(|case| (case, false))
+        .chain([("refused first", true), ("lost first", true)])
+    {
+        let mut rig = HeadingRig::new(busy_host(|| {}));
+        let (transport, queued) = WorkspaceTransport::capture();
+        rig.rt.state.app.workspace_transport = Some(transport);
+        rig.rt.state.window_event(WindowEvent::Focused(true));
+        let tabs = matches!(case, "tab" | "create" | "last tab" | "quit");
+        let failed_selection = matches!(case, "refused first" | "lost first");
+        if tabs {
+            show_tab(&mut rig, 2, "t1", 4);
+            if matches!(case, "tab" | "quit") {
+                rig.rt.state.app.workspace_focus =
+                    WorkspaceFocus::Header(WorkspaceHeaderControl::CloseTab);
+            }
+        } else {
+            let (columns, panes) = match case {
+                "access" => (1, 3),
+                "last pane" => (2, 1),
+                _ => (1, 2),
+            };
+            let initial = heading_snapshot(columns, panes, false, false);
+            rig.rt.state.app.handle_workspace(snapshot_event(initial));
+            rig.frames(4);
+        }
+        let next = || queued.try_recv().ok().map(|(action, _)| action);
+        let pane = |id: &str| Outgoing::Action(ClosePane { pane: id.into() });
+        let immediate = |app: &mut Application, id| {
+            app.input.set_modifiers(M::ALT);
+            assert!(key(app, KeyW, Pressed, false));
+            assert!(app.queue_workspace(Workspace(Inspect)));
+            assert_eq!(next(), Some(pane(id)), "{case}");
+            assert_eq!(next(), Some(common(Inspect)));
+            assert!(key(app, KeyW, Released, false));
+        };
+        let app = &mut rig.rt.state.app;
+        if case == "direction" {
+            immediate(app, "p1");
+            immediate(app, "p1");
+        }
+        if matches!(case, "other" | "older") {
+            let previous = if case == "other" {
+                Inspect
+            } else {
+                FocusId("p1".into())
+            };
+            assert!(app.queue_workspace(Workspace(previous.clone())));
+            assert_eq!(next(), Some(common(previous)));
+        }
+        let selection = if case == "click" {
+            let target = HeadingTarget::Pane("p2".into());
+            let (x, y) = centre(control(&rig.bound(), &target).rect);
+            rig.rt.state.app.cursor = PhysicalPosition::new(x.into(), y.into());
+            left(&mut rig.rt.state, Pressed);
+            left(&mut rig.rt.state, Released);
+            Workspace(FocusId("p2".into()))
+        } else if case == "inbox" {
+            app.set_attention_inbox(true);
+            rig.frames(2);
+            let app = &mut rig.rt.state.app;
+            let tab = "t1".to_owned();
+            let target = "p2".to_owned();
+            app.activate_inbox_row(tab.clone(), target.clone());
+            WorkspaceAction::FocusAttention { tab, target }
+        } else if failed_selection {
+            press(app, M::ALT, KeyG);
+            WorkspaceAction::NextAttention
+        } else {
+            let (modifiers, code, action) = match case {
+                "tab" | "last tab" | "quit" => (M::ALT, Digit2, FocusId("t2".into())),
+                "create" => (shift, KeyT, CreateTab),
+                _ => (M::ALT, KeyJ, Focus(WorkspaceDirection::Down)),
+            };
+            press(&mut rig.rt.state.app, modifiers, code);
+            Workspace(action)
+        };
+        let (sent, ticket) = queued.try_recv().unwrap();
+        assert_eq!(sent, Outgoing::Action(selection), "{case}");
+        let ticket = ticket.unwrap();
+        let app = &mut rig.rt.state.app;
+        app.warning_close_last_tab = case != "no warning";
+        let removal = matches!(case, "last tab" | "last pane");
+        if failed_selection || case == "middle" {
+            press(app, shift, KeyH);
+            assert_eq!(
+                next(),
+                Some(Outgoing::Action(WorkspaceAction::ToggleSidebar))
+            );
+        }
+        if case == "middle" {
+            assert!(app.queue_workspace(Workspace(Inspect)));
+            assert_eq!(next(), Some(common(Inspect)));
+        }
+        if case == "last tab" {
+            app.activate_workspace_header(WorkspaceHeaderControl::CloseTab);
+            assert_eq!(next(), Some(common(CloseTab { tab: "t1".into() })));
+        } else if case == "last pane" {
+            app.pane_button("p1", PaneHeaderAction::Close, true);
+            assert_eq!(next(), Some(pane("p1")));
+        }
+        let close_tab = tabs || matches!(case, "prompt" | "no warning" | "twice");
+        app.input
+            .set_modifiers(if close_tab { shift } else { M::ALT });
+        assert!(key(app, KeyW, Pressed, false));
+        assert!(key(app, KeyW, Pressed, true));
+        assert!(key(app, KeyW, Released, false));
+        key(app, AltLeft, Pressed, false);
+        key(app, AltLeft, Released, false);
+        if case == "twice" {
+            press(app, M::ALT, KeyW);
+        }
+        let sent = next();
+        if sent.is_some() || app.close_prompt.is_some() {
+            failures.push(case);
+            continue;
+        }
+        if case == "cancel" {
+            app.input.set_modifiers(M::empty());
+            assert!(!key(app, KeyA, Pressed, false));
+        }
+        let mut reply = app.workspace_model.snapshot().unwrap().clone();
+        let answer = |ticket, accepted| WorkspaceEvent::Answered {
+            ticket,
+            accepted,
+            popup: None,
+        };
+        if case == "access" {
+            app.accessibility_action(AccessibilityTarget::Pane("p3".into()), true);
+            assert_eq!(next(), Some(common(FocusId("p3".into()))));
+        } else if case == "hidden" {
+            app.handle_window_event(WindowEvent::Occluded(true));
+        } else if case == "older" {
+            app.handle_workspace(answer(ticket - 1, false));
+        } else if matches!(case, "refused" | "other") {
+            app.handle_workspace(snapshot_event(reply.clone()));
+            if case == "other" {
+                app.handle_workspace(answer(ticket - 1, true));
+                assert_eq!(next(), None);
+            }
+        }
+        if case == "create" {
+            let mut third = heading_snapshot(3, 1, false, false).tabs.remove(0);
+            third.columns.drain(..2);
+            third.id = "t3".into();
+            reply.tabs.push(third);
+            reply.workspaces[0].tab_count = 3;
+            reply.active_tab = "t3".into();
+        } else if tabs {
+            reply.active_tab = "t2".into();
+            if case == "quit" {
+                let mut idle = busy_window_snapshot(vec![]);
+                idle.busy.as_mut().unwrap().terminals.clear();
+                reply.busy = idle.busy;
+                reply.running = idle.running;
+            }
+        } else if !failed_selection && case != "last pane" {
+            reply.tabs[0].selected_pane = Some("p2".into());
+            reply.tabs[0].columns[0].expanded = "p2".into();
+        }
+        let tab = reply.active_tab.clone();
+        if !failed_selection && !matches!(case, "refused" | "stale" | "lost") {
+            app.handle_workspace(snapshot_event(reply.clone()));
+            assert_eq!(next(), None, "{case}");
+        }
+        if case == "quit" {
+            app.handle_window_event(WindowEvent::CloseRequested);
+            assert_eq!(app.quit, QuitProgress::Pending);
+        }
+        app.handle_workspace(if matches!(case, "lost" | "lost first") {
+            WorkspaceEvent::AnswersLostThrough(ticket)
+        } else {
+            answer(ticket, !matches!(case, "refused" | "refused first"))
+        });
+        if case == "middle" {
+            assert_eq!(next(), None);
+            app.handle_workspace(answer(ticket + 1, false));
+            app.handle_workspace(snapshot_event(reply.clone()));
+            assert_eq!(next(), None);
+            app.handle_workspace(answer(ticket + 2, true));
+        }
+        if removal || case == "access" || failed_selection {
+            if next().is_some() || app.close_prompt.is_some() {
+                failures.push(case);
+                continue;
+            }
+            if tabs {
+                reply.tabs.remove(0);
+                reply.workspaces[0].tab_count = 1;
+            } else if removal {
+                reply.tabs[0].columns.remove(0);
+            } else if failed_selection {
+                if retry {
+                    press(app, M::ALT, KeyW);
+                    assert_eq!(next(), None);
+                }
+                reply.sidebar = Sidebar::Open;
+            } else {
+                reply.tabs[0].selected_pane = Some("p3".into());
+                reply.tabs[0].columns[0].expanded = "p3".into();
+            }
+            app.handle_workspace(snapshot_event(reply));
+            app.handle_workspace(answer(ticket + 1, true));
+        }
+        let tab_close = Workspace(CloseTab { tab });
+        if retry {
+            assert_eq!(next(), Some(pane("p1")), "{case}");
+        } else if interruptions.contains(&case) || failed_selection || case == "quit" {
+            if next().is_some() || app.close_prompt.is_some() {
+                failures.push(case);
+            }
+        } else if case == "prompt" || removal {
+            let expected = if tabs || !removal {
+                tab_close
+            } else {
+                ClosePane { pane: "p2".into() }
+            };
+            assert!(matches!(&app.close_prompt.as_ref().unwrap().target,
+                PromptTarget::CloseTab { action, .. } if *action == expected));
+        } else {
+            let expected = if close_tab && case != "twice" {
+                Outgoing::Action(tab_close)
+            } else {
+                pane("p2")
+            };
+            if next() != Some(expected) {
+                failures.push(case);
+            }
+        }
+        assert_eq!(next(), None, "{case}");
+        match case {
+            "direction" => immediate(app, "p2"),
+            "refused" | "lost" | "stale" => immediate(app, "p1"),
+            _ => {}
+        }
+    }
+    assert!(failures.is_empty(), "wrong close behavior: {failures:?}");
+}
+
+#[test]
 fn stale_accessible_close_tab_never_closes_the_tab_shown_in_its_place() {
     use accesskit::Action::Click;
     let mut rig = HeadingRig::new(busy_host(|| {}));

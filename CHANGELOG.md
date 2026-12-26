@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Pressing Alt+W or Alt+Shift+W just after choosing another pane or tab now
+  waits for the selection to take effect, so it no longer closes the pane
+  or tab you left (`eon-p6ssa`).
 - Switching to another tab or session clears the keyboard focus on the Close tab
   button, so Enter or Space no longer closes the tab that just appeared
   (`eon-dud7p`).

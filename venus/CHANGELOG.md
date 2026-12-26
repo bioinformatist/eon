@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- VEN-C8: Alt+W and Alt+Shift+W wait for a pending selection change and any
+  later workspace action before choosing what to close (`eon-p6ssa`,
+  approved by eon-desk 2026-12-26).
 - VEN-C30, VEN-C32: activating a sidebar or inbox row closes a transient popup that
   covers its target, which stops that popup's terminal (`eon-ejb2e`, approved by
   eon-desk 2026-12-25).

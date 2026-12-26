@@ -1897,6 +1897,11 @@ struct Application {
     /// A sidebar or Inbox jump awaiting its result, which focus follows (VEN-C30, VEN-C32).
     attention_jump: Option<AttentionJump>,
     pending_pane: Option<PendingPaneAction>,
+    // Refusal or loss of the latest selection cancels the close even if a later action succeeds.
+    selection_ticket: Option<u64>,
+    // The newest action's answer or loss ends the wait. Intervening input cancels the close.
+    close_barrier: Option<(u64, bool)>,
+    held_close: Option<NativeShortcutAction>,
     /// A Stack's Close awaiting Runtime's answer, which opens its prompt (VEN-C8).
     pending_close: Option<PendingClose>,
     pending_picker: Option<PendingPicker>,
@@ -2064,6 +2069,9 @@ impl Application {
             sidebar_scroll: 0.0,
             attention_jump: None,
             pending_pane: None,
+            selection_ticket: None,
+            close_barrier: None,
+            held_close: None,
             pending_close: None,
             pending_picker: None,
             turns: 0,
@@ -2872,6 +2880,7 @@ impl Application {
 
     /// An intervening interaction retires actions waiting on Runtime.
     fn forget_pending(&mut self) {
+        self.held_close = None;
         self.pending_pane = None;
         self.pending_close = None;
         self.pending_picker = None;
@@ -2912,6 +2921,7 @@ impl Application {
 
     /// A compositor close request, or Command+Q on macOS (EON-C8, VEN-C8).
     fn request_close(&mut self) {
+        self.held_close = None;
         match close_request(
             self.workspace_model.snapshot(),
             self.workspace_model.unavailable(),
@@ -3118,8 +3128,11 @@ impl Application {
     fn handle_shortcut_key(&mut self, event: &ShortcutKey) -> bool {
         let fresh =
             shortcut_is_ready(event.state, event.repeat) && !modifier_key(event.physical_key);
-        if fresh && let Some(PopupClose::Waiting(_, entry)) = &mut self.presentation.popup_close {
-            *entry = None;
+        if fresh {
+            self.held_close = None;
+            if let Some(PopupClose::Waiting(_, entry)) = &mut self.presentation.popup_close {
+                *entry = None;
+            }
         }
         if fresh
             && !self.dialog_open()
@@ -3137,8 +3150,10 @@ impl Application {
             .flatten();
         let pending_picker = if event.state == ElementState::Pressed {
             let pending = self.pending_picker.take();
+            let close = self.held_close.take();
             self.forget_pending();
             if !fresh {
+                self.held_close = close;
                 self.pending_picker = pending;
                 None
             } else {
@@ -3675,7 +3690,10 @@ impl Application {
         if self.workspace_focus == focus && !settling {
             return;
         }
+        // Applying the selection snapshot can itself move keyboard focus before the answer.
+        let close = self.held_close.take();
         self.forget_pending();
+        self.held_close = close;
         let was_focused = self.terminal_has_focus();
         if clear_jump {
             self.attention_jump = None;
@@ -4496,6 +4514,15 @@ impl Application {
 
     fn handle_workspace_at(&mut self, event: WorkspaceEvent, now: Instant) {
         bench_trace("workspace_apply", "");
+        // An accepted ticket can outlive a suppressed snapshot. Pair across event drains.
+        let snapshot = matches!(
+            event,
+            WorkspaceEvent::Response(WorkspaceResponse::Snapshot(_))
+        );
+        let paired = self
+            .close_barrier
+            .as_mut()
+            .is_some_and(|(_, seen)| std::mem::replace(seen, snapshot));
         let Some(event) = diagnose(event, |detail| report(detail)) else {
             return;
         };
@@ -4536,6 +4563,13 @@ impl Application {
             self.pending_picker
                 .take_if(|p| p.ticket.is_some_and(|t| t <= through));
             self.pending_pane.take_if(|p| p.ticket <= through);
+            if self.selection_ticket.is_some_and(|t| t <= through) {
+                self.selection_ticket = None;
+                self.held_close = None;
+            }
+            if self.close_barrier.take_if(|(t, _)| *t <= through).is_some() {
+                self.held_close = None;
+            }
             let renewed = self.workspace_model.renew_notice();
             let lost = self
                 .attention_jump
@@ -4563,6 +4597,30 @@ impl Application {
             }
             self.answer_picker(ticket, popup);
             self.settle_pane_action(Some((ticket, accepted)));
+            if self.selection_ticket == Some(ticket) {
+                self.selection_ticket = None;
+                if !accepted {
+                    self.held_close = None;
+                }
+            }
+            if self.close_barrier.take_if(|(t, _)| *t == ticket).is_some()
+                && let Some(close) = self.held_close.take()
+                && accepted
+                && paired
+                && self.workspace_key_admitted(false)
+                && let Some(s) = self.workspace_model.snapshot().filter(|s| !s.input_locked)
+                && let Some(tab) = s.tabs.iter().find(|tab| tab.id == s.active_tab)
+            {
+                if close == NativeShortcutAction::CloseTab {
+                    self.request_workspace_action(WorkspaceAction::Workspace(
+                        CommonAction::CloseTab {
+                            tab: tab.id.clone(),
+                        },
+                    ));
+                } else if let Some(pane) = tab.selected_pane.clone() {
+                    self.request_workspace_action(WorkspaceAction::ClosePane { pane });
+                }
+            }
             // A refused action's notice is new even when it repeats a poll's or an earlier one.
             // Runtime's question about a Stack close refuses nothing: it opens the prompt.
             let renewed = ask.is_none() && !accepted && self.workspace_model.renew_notice();
@@ -4895,8 +4953,21 @@ impl Application {
 
     /// Queues `action`, returning the ticket its answer carries.
     fn queue_workspace_ticket(&mut self, action: impl Into<Outgoing>) -> Option<u64> {
+        use CommonAction::{CreateTab, Focus, FocusId, SwitchWorkspace};
+        use WorkspaceAction as A;
         self.forget_pending();
         let action = action.into();
+        let selects = matches!(
+            &action,
+            Outgoing::Action(
+                A::Workspace(Focus(_) | FocusId(_) | SwitchWorkspace { .. } | CreateTab)
+                    | A::CreatePane { focus: true, .. }
+                    | A::CreateColumn
+                    | A::FocusAttention { .. }
+                    | A::NextAttention
+                    | A::PreviousAttention
+            )
+        );
         let active = self.workspace_model.snapshot().and_then(active_popup);
         let closing = active.is_some_and(|p| match &action {
             Outgoing::Action(WorkspaceAction::DismissPopup(target)) => target.instance == p.id,
@@ -4911,6 +4982,13 @@ impl Application {
         bench_trace("workspace_queue", "attempt");
         match transport.send(action) {
             Ok(ticket) => {
+                if selects {
+                    self.selection_ticket = Some(ticket);
+                }
+                // A later removal can make the held close the final one.
+                if selects || self.close_barrier.is_some() {
+                    self.close_barrier = Some((ticket, false));
+                }
                 if closing {
                     self.closing_popup.get_or_insert_default().ticket = Some(ticket);
                 }
@@ -5297,6 +5375,13 @@ impl Application {
                     }
                 } else if returns_to_terminal {
                     self.set_workspace_focus(WorkspaceFocus::Terminal);
+                } else if !event.repeat
+                    && self.close_barrier.is_some()
+                    && (closes_pane
+                        || fixed.is_some_and(|s| s.action == NativeShortcutAction::CloseTab))
+                    && self.workspace_key_admitted(false)
+                {
+                    self.held_close = fixed.map(|s| s.action);
                 } else if let Some(action) = action
                     .filter(|action| sends_workspace_shortcut(action, event.state, event.repeat))
                 {
@@ -7080,6 +7165,7 @@ impl Application {
             self.pending_pane = None;
         }
         if local_input(&event) || matches!(event, WindowEvent::Focused(_)) {
+            self.held_close = None;
             self.pending_picker = None;
             self.presentation.popup_close = None;
         }

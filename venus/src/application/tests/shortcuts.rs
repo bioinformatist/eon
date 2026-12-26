@@ -114,7 +114,9 @@ fn workspace_shortcuts_dispatch_before_repaint() {
     let common = WorkspaceAction::Workspace;
     let marker = common(CommonAction::Inspect);
     let mut check_actions = |app: &mut Application, expected: &[WorkspaceAction]| {
-        assert!(app.queue_workspace(marker.clone()));
+        // The test barrier must not replace the last selection ticket.
+        let transport = app.workspace_transport.as_ref().unwrap();
+        transport.send(marker.clone()).unwrap();
         for expected in expected.iter().chain([&marker]) {
             let (mut stream, action) = eon.exchange();
             assert_eq!(&action, expected);
@@ -158,6 +160,8 @@ fn workspace_shortcuts_dispatch_before_repaint() {
         expected.push(focus(direction));
     }
     check_actions(&mut app, &expected);
+    // The Inspect has passed every focus request. Settle them before the prompt checks.
+    app.apply_workspace_events(app.drain_workspace_events());
     app.workspace_focus = WorkspaceFocus::Terminal;
     app.warning_close_last_tab = true;
     let mut dialogs = stack_snapshot(&[&["p1"]]);
