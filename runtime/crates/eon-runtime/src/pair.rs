@@ -951,7 +951,7 @@ pub(crate) fn share_dds<'a>(command: &'a mut Command, beside: &Path) -> &'a mut 
 /// `ya exec` addressed to the exact pair whose terminal listens at `endpoint`.
 fn ya_exec(ya: &Path, endpoint: &Path) -> Command {
     let mut command = Command::new(ya);
-    share_dds(&mut command, endpoint)
+    super::launch_environment::remove_wayland_socket(share_dds(&mut command, endpoint))
         .env("YAZI_ID", client_id(endpoint).to_string())
         .arg("exec");
     command
@@ -1290,6 +1290,35 @@ mod tests {
         fs::set_permissions(&ya, fs::Permissions::from_mode(0o755)).unwrap();
         let target = RevealPath::validate(root.to_str().unwrap()).unwrap();
         (ya, target, StartPump::default())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn files_commands_drop_wayland_socket() {
+        const TOKEN: &str = "EON_TEST_YA_TOKEN";
+        let (root, file, log, _) = fixture("target");
+        let Some(token) = std::env::var_os(TOKEN) else {
+            let token = root.join("done");
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "pair::tests::files_commands_drop_wayland_socket"])
+                .env(TOKEN, &token)
+                .env("WAYLAND_SOCKET", "42")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert_eq!(fs::read(token).unwrap(), b"done");
+            return;
+        };
+        assert_eq!(std::env::var("WAYLAND_SOCKET").unwrap(), "42");
+        let (mut session, _peer) = test_session(&root);
+        let (ya, directory, mut pump) = fake_ya(&root);
+        fs::write(&ya, "#!/bin/sh\ntest -z \"${WAYLAND_SOCKET+x}\"\n").unwrap();
+        fs::write(&file, "").unwrap();
+        let file = RevealPath::validate(file.to_str().unwrap()).unwrap();
+        let reveal = reveal(&mut session, &file, true, &ya, &mut pump, &log);
+        let moved = move_to(&session, &directory, &ya, &mut pump);
+        assert_eq!((reveal, moved), (Ok(()), Ok(())));
+        fs::write(token, "done").unwrap();
     }
 
     fn fixture(name: &str) -> (TempDir, PathBuf, Arc<DiagnosticLog>, Instant) {
