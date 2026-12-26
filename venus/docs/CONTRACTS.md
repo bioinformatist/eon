@@ -155,6 +155,8 @@ automated proof. Later proof records retain their own exact scope.
   (`localhost`, `127.0.0.1`, `[::1]`) are detected and targeted as `http://`,
   controlled by `[terminal] detect_local_hosts`.
   Amended on 2026-12-01 (approved by eon-desk, item 3) by `eon-grp8v`: Open modifier on Linux and macOS.
+  Amended on 2026-12-26 (approved by eon-desk) by `eon-jlhxq` to skip the
+  leading run of URI characters on a continued top row during plain-text detection.
 - **Consumer/trigger:** A Venus user hovers an Orbit-authored OSC 8 link or a
   plain-text HTTP/HTTPS URL or loopback host and port in visible terminal text,
   or explicitly activates one.
@@ -212,7 +214,11 @@ automated proof. Later proof records retain their own exact scope.
   handler. One launch runs at a time with a ten-second dispatcher deadline.
 - **Consumes:** Orbit `ORB-C6` through canonical ORBF/ORBS.
 - **Boundary:** No detection of other schemes, other bare hosts, file paths, or
-  a URL whose start is above the visible rows; no file/custom-scheme opening,
+  a URL whose start is or may be above the visible rows: when Orbit marks the
+  first visible row as the continuation of an earlier row, the run of URI
+  characters that starts in its first cell, through any visible rows it wraps
+  onto, gives no plain-text target;
+  no file/custom-scheme opening,
   URI rewrite beyond the `http://` prefix of a loopback target, browser
   embedding, new link-policy dependency beyond the accepted Rune host, or
   protocol change. Host GIO and a
@@ -239,6 +245,9 @@ automated proof. Later proof records retain their own exact scope.
     suite; one isolated installed hover and Ctrl+click observation of
     `/nix/store/kj4lkcww8vdxrfbzyqg1zxnqmcwkvngz-eon-0.1.1` on headless Sway,
     x86_64 Linux, recorded in `eon-nlcy`.
+  - **Top-edge detection evidence (`eon-jlhxq`):**
+    `continued_top_row_skips_only_the_leading_uri_run` and
+    `clipped_uri_run_crosses_rows_and_preserves_explicit_links` in the Venus suite.
   - **Steady-under-output evidence (`eon-1u9e`):** the link steps of the
     ignored `live_output_keeps_application_input_admitted_before_repaint` on a
     private headless Sway; one isolated installed observation of

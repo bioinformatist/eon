@@ -6149,6 +6149,7 @@ impl Scene {
     /// Only targets the opener accepts are detected, and an explicit link on
     /// any of a target's cells wins over the whole target.
     fn detected_links(&self, line: RangeInclusive<usize>, local_hosts: bool) -> Vec<Hyperlink<'_>> {
+        let clipped = *line.start() == 0 && self.content[0].wrap_continuation;
         // One byte per narrow cell; a cell no URI can contain becomes a space.
         let mut text = Vec::new();
         let mut cells = Vec::new();
@@ -6171,7 +6172,12 @@ impl Scene {
             }
         }
         let mut links = Vec::new();
-        let mut next = 0;
+        // Even a visible scheme can be part of a URL that started above the pane.
+        let mut next = if clipped {
+            text.iter().take_while(|&&byte| is_uri_byte(byte)).count()
+        } else {
+            0
+        };
         while let Some((start, host)) = (next..text.len()).find_map(|i| {
             if uri_starts_at(&text, i) {
                 Some((i, None))

@@ -118,6 +118,56 @@ fn plain_text_links_join_soft_wrapped_rows_only() {
 }
 
 #[test]
+fn continued_top_row_skips_only_the_leading_uri_run() {
+    let mut scene = text_scene(
+        28,
+        &[
+            ("localhost:3000 https://e.org", false),
+            ("localhost:3000", false),
+        ],
+    );
+    let local = "http://localhost:3000";
+    let later = "https://e.org";
+    assert_eq!(
+        link_spans(&scene),
+        [
+            (0, 0, 14, local.into()),
+            (0, 15, 13, later.into()),
+            (1, 0, 14, local.into()),
+        ]
+    );
+    assert_eq!(scene.hyperlink_at(0, 0, true).unwrap().uri, local);
+    assert_eq!(scene.hyperlink_at(1, 0, true).unwrap().uri, local);
+
+    scene.content[0].wrap_continuation = true;
+    assert_eq!(
+        link_spans(&scene),
+        [(0, 15, 13, later.into()), (1, 0, 14, local.into())]
+    );
+    assert!(scene.hyperlink_at(0, 0, true).is_none());
+    assert_eq!(scene.hyperlink_at(0, 15, true).unwrap().uri, later);
+    assert_eq!(scene.hyperlink_at(1, 0, true).unwrap().uri, local);
+
+    let mut spaced = text_scene(14, &[(" https://e.org", false)]);
+    spaced.content[0].wrap_continuation = true;
+    assert_eq!(link_spans(&spaced), [(0, 1, 13, later.into())]);
+    assert_eq!(spaced.hyperlink_at(0, 1, true).unwrap().uri, later);
+}
+
+#[test]
+fn clipped_uri_run_crosses_rows_and_preserves_explicit_links() {
+    let mut scene = text_scene(14, &[("abcdefghijklmn", true), ("/https://e.org", false)]);
+    scene.content[0].wrap_continuation = true;
+    let explicit = "https://explicit.invalid/";
+    scene.content[0].cells[0].hyperlink = explicit.into();
+
+    let links: Vec<_> = scene.hyperlinks(false).map(|link| link.uri).collect();
+    assert_eq!(links, [explicit]);
+    assert_eq!(scene.hyperlink_at(0, 0, false).unwrap().uri, explicit);
+    assert!(scene.hyperlink_at(1, 1, false).is_none());
+}
+
+#[test]
 fn explicit_links_and_non_uri_cells_bound_plain_text_links() {
     let mut scene = text_scene(40, &[("a https://e.org/x b https://f.org/y", false)]);
     scene.content[0].cells[16].hyperlink = "https://explicit.invalid/".into();

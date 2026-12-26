@@ -10,6 +10,11 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Eon no longer links the tail of an address wrapped across the top of a pane.
+  This can hide a complete link there too. If the line starts in scrollback,
+  scroll up to see it. A program rewriting the top row can leave an old wrap
+  mark that hides a link at the start of the row. Scrolling up may not help then
+  (`eon-jlhxq`).
 - Pressing Alt+W or Alt+Shift+W just after choosing another pane or tab now
   waits for the selection to take effect, so it no longer closes the pane
   or tab you left (`eon-p6ssa`).

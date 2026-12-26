@@ -19,7 +19,9 @@ port, `localhost:3000`, `127.0.0.1:8080` or `[::1]:5173`, optionally followed
 by a path, is detected too, and its target is `http://` followed by the text;
 Eon's `[terminal] detect_local_hosts = false` (`--detect-local-hosts false`)
 turns that off. Other schemes, other bare hosts, and file paths are not
-detected. A URL that a program
+detected. A plain-text link can be hidden where a line wraps into the top row.
+If the start of the line is still in scrollback, scroll up to see it.
+A URL that a program
 breaks onto a new line itself, instead of letting the terminal wrap it, is
 detected only up to that line end, so check the preview before opening it. The
 accessibility tree exposes each current visible target as an Open link followed
