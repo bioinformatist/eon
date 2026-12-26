@@ -8,8 +8,8 @@ use serde_json::{Value as Json, json};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs;
-use std::io::{ErrorKind, Write};
-use std::os::unix::fs::DirBuilderExt;
+use std::io::{ErrorKind, Read, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 
@@ -278,7 +278,8 @@ pub(crate) fn map(nova: &Table, defaults: &Defaults) -> Mapping {
         .into_iter()
         .flatten()
     {
-        let base = format!("popups.{id}");
+        let name = key_part(id);
+        let base = format!("popups.{name}");
         let Some(popup) = popup.as_table() else {
             consumed.insert(base.clone());
             mapping.leave(base, "not a valid Nova value");
@@ -287,10 +288,7 @@ pub(crate) fn map(nova: &Table, defaults: &Defaults) -> Mapping {
         for field in ["command", "args", "title", "keybinding", "keep_alive"] {
             consumed.insert(format!("{base}.{field}"));
         }
-        let valid_id = id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-        if id.is_empty() || !valid_id {
+        if name != *id {
             mapping.leave(&base, format!("`{id}` is no Nova popup id"));
             continue;
         }
@@ -398,11 +396,21 @@ fn widgets(mapping: &mut Mapping, widgets: &Value) -> Option<Value> {
     (!names.is_empty()).then(|| [&names[..], &["clock", "version"]].concat().into())
 }
 
+fn key_part(key: &str) -> String {
+    let bare = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+    if !key.is_empty() && key.bytes().all(bare) {
+        key.to_owned()
+    } else {
+        json!(key).to_string().replace('\x7f', "\\u007f")
+    }
+}
+
 /// Every setting not yet consumed; an empty table holds none.
 fn paths(table: &Table, prefix: &str, consumed: &HashSet<String>, out: &mut Vec<String>) {
     for (key, value) in table {
+        let key = key_part(key);
         let path = if prefix.is_empty() {
-            key.clone()
+            key
         } else {
             format!("{prefix}.{key}")
         };
@@ -495,6 +503,28 @@ fn source_path(from: Option<PathBuf>) -> Result<PathBuf, Failure> {
         .map_err(|e| missing(format!("cannot resolve {}: {e}", path.display())))
 }
 
+fn read_source(path: &Path) -> std::io::Result<Vec<u8>> {
+    const LIMIT: u64 = 4 * 1024 * 1024;
+    let not_regular = || std::io::Error::other("not a regular file");
+    // Even opening a FIFO can wake a writer. Recheck the handle in case the path changed.
+    if !fs::metadata(path)?.is_file() {
+        return Err(not_regular());
+    }
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(not_regular());
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > LIMIT {
+        return Err(std::io::Error::other("exceeds the 4 MiB limit"));
+    }
+    Ok(bytes)
+}
+
 fn import(
     report: &mut Report,
     from: Option<PathBuf>,
@@ -507,7 +537,7 @@ fn import(
     let destination = report.destination.insert(root.join("config.toml")).clone();
     let nova_root = source.parent().unwrap_or(Path::new("/"));
     let unreadable = fail("unreadable-nova-configuration");
-    let text = match fs::read(&source) {
+    let text = match read_source(&source) {
         Ok(bytes) => String::from_utf8(bytes)
             .map_err(|_| unreadable(format!("{} is not UTF-8", source.display())))?,
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -617,9 +647,9 @@ fn publish(
 impl Report {
     fn json(&self, error: Option<&Failure>) -> Json {
         let ok = error.is_none();
-        let lossy = |path: &Option<PathBuf>| {
-            path.as_ref()
-                .map(|path| path.to_string_lossy().into_owned())
+        let path_json = |path: &Path| match path.to_str() {
+            Some(text) => json!(text),
+            None => json!(path.as_os_str().as_encoded_bytes()),
         };
         let list = |items: Vec<Json>| if ok { items } else { Vec::new() };
         let Mapping {
@@ -627,15 +657,15 @@ impl Report {
         } = &self.mapping;
         json!({
             "schema_version": 1,
-            "source_path": lossy(&self.source),
-            "destination_path": lossy(&self.destination),
+            "source_path": self.source.as_deref().map(path_json),
+            "destination_path": self.destination.as_deref().map(path_json),
             "mode": self.mode.filter(|_| ok),
             "mapped": list(mapped.iter().map(|leaf| {
                 json!({"nova": leaf.nova, "eon": leaf.eon, "value": leaf.value, "note": leaf.note})
             }).collect()),
             "unmapped": list(unmapped.iter().map(|(nova, reason)| json!({"nova": nova, "reason": reason})).collect()),
             "sidecars": list(self.sidecars.iter().map(|path| {
-                json!({"path": path.to_string_lossy(), "notice": NATIVE})
+                json!({"path": path_json(path), "notice": NATIVE})
             }).collect()),
             "toml": self.toml.as_ref().filter(|_| ok),
             "warnings": list(self.warnings.iter().map(|warning| json!(warning)).collect()),
@@ -689,6 +719,185 @@ impl Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literal_keys_stay_distinct_from_nested_settings() {
+        let mapping = import(
+            r#"
+"shell.program" = "fish"
+"" = true
+"\u001B\u007F" = true
+shell.program = "bash"
+"agent.args" = []
+agent = { command = "codex", args = ["a"] }
+"forest.side" = 1
+forest.side = 2
+"bar.widgets" = []
+bar.widgets = ["cpu", "session"]
+"bar.widgets[1]" = true
+"popups.top.command" = 3
+popups.top = { command = "top", keybinding = "Ctrl Alt Shift u" }
+popups."a.b".command = "x"
+"empty.key" = {}
+[["a b".'a"b']]
+foo = 1
+"#,
+        );
+        assert_eq!(mapping.accepted["shell"]["command"], argv("eon-bash", &[]));
+        assert_eq!(reason(&mapping, "forest.side"), FOREST);
+        assert!(reason(&mapping, "bar.widgets[1]").contains("session"));
+        assert!(reason(&mapping, r#"popups."a.b""#).contains("popup id"));
+        let unknown = |key| assert!(reason(&mapping, key).contains("not a Nova setting"));
+        let keys = r#""" "\u001b\u007f" "shell.program" "agent.args" "forest.side"
+                      "bar.widgets" "bar.widgets[1]" "popups.top.command""#;
+        for key in keys.split_whitespace() {
+            unknown(key);
+        }
+        unknown(r#""a b"."a\"b""#);
+        assert_eq!(mapping.unmapped.len(), 12, "{:?}", mapping.unmapped);
+    }
+
+    #[test]
+    fn managed_shell_uses_eon_integration() {
+        let mapping = import("shell.program = 'nu'");
+        assert_eq!(mapping.accepted["shell"]["command"], argv("eon-nu", &[]));
+    }
+
+    #[test]
+    fn custom_editor_survives_import() {
+        let mapping = import("editor.command = 'nvim'");
+        assert_eq!(mapping.accepted["editor"]["command"], argv("nvim", &[]));
+    }
+
+    #[test]
+    fn publish_keeps_the_other_writers_file() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        fs::write(&path, "winner").unwrap();
+        let mode = publish(root.path(), &path, "ours", &mut Vec::new()).ok();
+        assert_eq!(fs::read_to_string(path).unwrap(), "winner");
+        assert_eq!(mode, Some("print-only-exists"));
+    }
+
+    fn cli(root: &Path, source: &Path, status: i32) -> Json {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+        let test = "nova::tests::import_without_source_requests_json";
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .envs(["HOME", "XDG_CONFIG_HOME", "YAZELIX_CONFIG_HOME"].map(|k| (k, root)))
+            .env("EON_CONFIG_HOME", root)
+            .env("EON_TEST_NOVA_SOURCE", source)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while child.try_wait().unwrap().is_none() {
+            if start.elapsed() > Duration::from_secs(30) {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("import blocked on {}", source.display());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(status), "{output:?}");
+        assert!(output.stderr.is_empty(), "{output:?}");
+        let mut lines = output.stdout.split(|&b| b == b'\n');
+        let json = |line| serde_json::from_slice(line).ok();
+        lines.find_map(json).unwrap()
+    }
+
+    #[test]
+    fn import_without_source_requests_json() {
+        if let Some(source) = std::env::var_os("EON_TEST_NOVA_SOURCE") {
+            let mut args = vec!["--json".into()];
+            if !source.is_empty() {
+                args.insert(0, "nova".into());
+                if source != "nova" {
+                    args.extend(["--dry-run".into(), "--from".into(), source]);
+                }
+            }
+            let inputs = crate::product::inputs(Err(String::new()));
+            println!();
+            std::process::exit(run(&args, &inputs).into());
+        }
+        let root = tempfile::tempdir().unwrap();
+        let error = &cli(root.path(), Path::new(""), 2)["error"];
+        assert_eq!(error["code"], "invalid-arguments");
+        let absent = root.path().join("absent");
+        let report = cli(&absent, Path::new("nova"), 1);
+        assert_eq!(report["source_path"], json!(absent.join("config.toml")));
+        assert_eq!(report["error"]["code"], "missing-nova-configuration");
+    }
+
+    #[test]
+    fn special_sources_never_block_or_map() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::{fs::symlink, net::UnixListener};
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let fifo = root.join("fifo");
+        let name = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        #[expect(unsafe_code, reason = "create a FIFO without a helper program")]
+        // SAFETY: name is a live NUL-terminated path.
+        let status = unsafe { libc::mkfifo(name.as_ptr(), 0o600) };
+        assert_eq!(status, 0);
+        let socket = root.join("s");
+        let _listener = UnixListener::bind(&socket).unwrap();
+        let link = root.join("link");
+        for path in [fifo.as_path(), &socket, root, Path::new("/dev/null")] {
+            symlink(path, &link).unwrap();
+            for source in [path, &link] {
+                let report = cli(root, source, 1);
+                let error = &report["error"];
+                assert_eq!(error["code"], "unreadable-nova-configuration");
+                let detail = error["detail"].as_str().unwrap();
+                assert!(detail.contains("not a regular file"));
+            }
+            fs::remove_file(&link).unwrap();
+        }
+        // Without the precheck an unprivileged open would return PermissionDenied.
+        fs::set_permissions(&fifo, fs::Permissions::from_mode(0o000)).unwrap();
+        let error = read_source(&fifo).unwrap_err();
+        assert_eq!(error.to_string(), "not a regular file");
+    }
+
+    #[test]
+    fn source_read_stops_at_the_limit() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("source");
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        let mut text = "#".repeat(4 * 1024 * 1024);
+        fs::write(&file, &text).unwrap();
+        assert_eq!(cli(root.path(), &link, 0)["mode"], "dry-run");
+        text.push('#');
+        fs::write(&file, text).unwrap();
+        let report = cli(root.path(), &file, 1);
+        assert_eq!(report["error"]["code"], "unreadable-nova-configuration");
+        let detail = report["error"]["detail"].as_str().unwrap();
+        assert!(detail.contains("limit"));
+    }
+
+    #[test]
+    fn json_paths_keep_non_utf8_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let path = |bytes: &[u8]| PathBuf::from(std::ffi::OsStr::from_bytes(bytes));
+        let report = Report {
+            source: Some(path(b"/\xff")),
+            destination: Some(path(b"/\xfe")),
+            sidecars: vec![path(b"/\xfd"), "/ok".into()],
+            ..Report::default()
+        }
+        .json(None);
+        assert_eq!(report["source_path"], json!([47, 255]));
+        assert_eq!(report["destination_path"], json!([47, 254]));
+        assert_eq!(report["sidecars"][0]["path"], json!([47, 253]));
+        assert_eq!(report["sidecars"][1]["path"], "/ok");
+        assert!(Report::default().json(None)["source_path"].is_null());
+    }
 
     fn import(source: &str) -> Mapping {
         let defaults = crate::product::inputs(Err(String::new())).defaults;
@@ -846,7 +1055,7 @@ mod tests {
             .iter()
             .find(|l| l.nova == "popups.sessions.command");
         assert_eq!(sessions.unwrap().eon, "popups.user-sessions.command");
-        assert!(reason(&mapping, "popups.").contains("no Nova popup id"));
+        assert!(reason(&mapping, r#"popups."""#).contains("no Nova popup id"));
     }
 
     #[test]

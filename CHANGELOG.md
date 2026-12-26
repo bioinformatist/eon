@@ -10,6 +10,12 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon import nova` reports a quoted name such as `"shell.program"` even beside
+  the nested `shell.program`, and writes names that need quotes as TOML does.
+  It reads only regular files up to 4 MiB, so a named pipe no longer hangs it.
+  Save piped input to a file first (`eon-tpr3e`).
+- `eon import nova --json` preserves source, destination and sidecar paths
+  that contain invalid UTF-8 as arrays of byte values (`eon-n4yp7`).
 - The GPU widget keeps the active NVIDIA card's last reading while another
   card sleeps. When the other card wakes, a query that's already due can
   run immediately (`eon-kaf8h`).

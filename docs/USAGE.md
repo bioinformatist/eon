@@ -2463,7 +2463,8 @@ lists every Nova setting it leaves out with a one-line reason, such as
 (`helix`, `yazi`, `zellij`, `nu`, `rio`, `starship.toml`) without opening them.
 Nova on its defaults, with no `config.toml`, has nothing to import.
 `--json` returns the same as data; EON-C9 in `docs/CONTRACTS.md` lists the
-fields.
+fields. It gives each `source_path`, `destination_path` and sidecar `path` as a
+string when the path is valid UTF-8, and otherwise as an array of byte values.
 
 ## Troubleshooting and reporting
 
