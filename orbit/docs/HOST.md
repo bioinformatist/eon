@@ -81,12 +81,16 @@ quoting both lines.
 
 Client input and libghostty's replies to the child's terminal queries (cursor
 position, device attributes, mode reports) wait for the PTY in one queue,
-bounded at one maximum paste plus 16 bytes. The host
-writes it whenever its loop turns and watches the PTY for room while bytes
-remain, so a child that stops reading its input never stops the host from
-reading its output. Input the queue cannot hold is refused whole (`Applied Full`);
-a reply that does not fit fails the session rather than
-send part of an answer.
+in arrival order. Client input can fill up to one maximum paste plus 16 bytes.
+Only replies can use the additional 128 KiB. Empty input always fits.
+The host refuses other input that does not fit as a whole (`Applied Full`).
+
+Even without a window, the host ends a batch after a read if bytes are waiting
+to be written. It tries to write on each turn and watches for room while
+continuing to read output. A child that asks faster than it reads the answers
+can still exhaust the queue. A reply that does not fit fails the
+session to avoid sending a partial answer. After reaping the child, the host
+processes its final output without queuing replies and discards pending input.
 
 ## The boundary
 

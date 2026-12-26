@@ -39,9 +39,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// Client input and terminal replies wait here for the PTY, bounded at
-/// one maximum paste plus a bracketed-paste frame.
+/// Client input may fill one maximum paste plus room for its brackets.
 const MAX_PTY_WRITE_BYTES: usize = session::MAX_PASTE_BYTES + 16;
+/// Sixteen times one 8192-byte read covers a full block of OSC 7501 probes
+/// (9 bytes in, 80 out). This fixed bound cannot cover every reply expansion.
+const PTY_REPLY_RESERVE: usize = 128 * 1024;
 
 const DEFAULT_FOREGROUND: RgbColor = RgbColor {
     r: 255,
@@ -63,14 +65,22 @@ const MAX_SHUTDOWN_PTY_READS: usize = 64;
 pub(crate) struct PtyWrites(Rc<RefCell<VecDeque<u8>>>);
 
 impl PtyWrites {
-    /// Whether `len` more bytes fit the queue.
+    /// Empty input still fits when replies occupy the reserve.
     pub(crate) fn fits(&self, len: usize) -> bool {
-        self.0.borrow().len().saturating_add(len) <= MAX_PTY_WRITE_BYTES
+        len <= self.room(MAX_PTY_WRITE_BYTES)
+    }
+
+    fn room(&self, limit: usize) -> usize {
+        limit.saturating_sub(self.0.borrow().len())
     }
 
     /// Queues bytes whole, or reports that they do not fit.
     pub(crate) fn push(&self, bytes: &[u8]) -> bool {
-        if !self.fits(bytes.len()) {
+        self.push_up_to(bytes, MAX_PTY_WRITE_BYTES)
+    }
+
+    fn push_up_to(&self, bytes: &[u8], limit: usize) -> bool {
+        if bytes.len() > self.room(limit) {
             return false;
         }
         self.0.borrow_mut().extend(bytes);
@@ -81,6 +91,13 @@ impl PtyWrites {
     pub(crate) fn discard(&self) {
         drop(self.0.take());
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReplyState {
+    Accepting,
+    Overflow,
+    Discarding,
 }
 
 /// The bound on clipboard writes captured in one PTY turn.
@@ -168,9 +185,7 @@ pub(crate) struct Orbit {
     reaped: Option<ExitStatus>,
     /// Bytes for the PTY, written as it drains so the host never waits on it.
     pub(crate) writes: PtyWrites,
-    /// A terminal reply did not fit the queue; the session fails
-    /// rather than drop part of an answer.
-    reply_overflow: Rc<Cell<bool>>,
+    reply_state: Rc<Cell<ReplyState>>,
     /// The clipboard writes of the current PTY turn.
     pub(crate) clipboard: Rc<RefCell<ClipboardWrites>>,
     /// libghostty's gesture and the frozen copy.
@@ -234,12 +249,14 @@ impl Orbit {
         }
         // Orbit alone answers the child's terminal queries (ORB-C2).
         let writes = PtyWrites::default();
-        let reply_overflow = Rc::new(Cell::new(false));
-        let (replies, overflow) = (writes.clone(), Rc::clone(&reply_overflow));
+        let reply_state = Rc::new(Cell::new(ReplyState::Accepting));
+        let (replies, state) = (writes.clone(), Rc::clone(&reply_state));
         terminal
             .on_pty_write(move |_, bytes| {
-                if !replies.push(bytes) {
-                    overflow.set(true);
+                if state.get() == ReplyState::Accepting
+                    && !replies.push_up_to(bytes, MAX_PTY_WRITE_BYTES + PTY_REPLY_RESERVE)
+                {
+                    state.set(ReplyState::Overflow);
                 }
             })
             .map_err(|_| errno(libc::EIO))?;
@@ -301,7 +318,7 @@ impl Orbit {
             },
             reaped: None,
             writes,
-            reply_overflow,
+            reply_state,
             clipboard,
             pointer: Pointer::default(),
             status_turn,
@@ -376,7 +393,7 @@ impl Orbit {
                     if let Some(tracked_before) = watched {
                         self.pointer.after_output(&self.terminal, tracked_before)?;
                     }
-                    if self.reply_overflow.get() {
+                    if self.reply_state.get() == ReplyState::Overflow {
                         return Err(errno(libc::ENOBUFS));
                     }
                     return Ok(PtyRead::Bytes(len));
@@ -408,6 +425,11 @@ impl Orbit {
                 Err(_) => break,
             }
         }
+    }
+
+    /// The reaped child cannot read answers to queries in its final output.
+    pub(crate) fn discard_replies(&self) {
+        self.reply_state.set(ReplyState::Discarding);
     }
 
     /// Whether queued bytes wait for the PTY to drain.

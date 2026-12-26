@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- A large paste into a busy program no longer ends the terminal when the program
+  asks for a color or a status at the same moment (`eon-vdiok`).
+
 ## v0.2.1 (2026-12-26)
 
 ### Upgrading from v0.2.0

@@ -528,13 +528,14 @@ fn read_pty_turn<S>(
     source: &mut S,
     limit: usize,
     foreground: impl Fn(&S) -> Foreground,
+    writes_pending: impl Fn(&S) -> bool,
     mut read_into: impl FnMut(&mut S, &mut [u8]) -> io::Result<PtyRead>,
 ) -> io::Result<(Option<Foreground>, bool)> {
     let sample = foreground(source);
     let mut data = [0; 8192];
     let mut output = None;
     for _ in 0..limit {
-        if output.is_some() && foreground(source) != sample {
+        if output.is_some() && (writes_pending(source) || foreground(source) != sample) {
             break;
         }
         match read_into(source, &mut data)? {
@@ -677,12 +678,17 @@ impl Host {
     /// 512 KiB, before asking Bend, since each fact costs a round trip
     /// through the worker. The foreground group is sampled before each read,
     /// and a change ends the turn, so the turn's sample held for all of its
-    /// output (ORB-C15).
+    /// output (ORB-C15). Bytes waiting for the PTY also end the turn early.
     fn read_pty(&mut self) -> io::Result<Option<Fact>> {
         self.orbit.start_turn();
         let turns = if self.client.is_some() { 1 } else { 64 };
-        let (foreground, closed) =
-            read_pty_turn(&mut self.orbit, turns, Orbit::foreground, Orbit::read_into)?;
+        let (foreground, closed) = read_pty_turn(
+            &mut self.orbit,
+            turns,
+            Orbit::foreground,
+            Orbit::writes_pending,
+            Orbit::read_into,
+        )?;
         let output = foreground.map(|foreground| Fact::Output {
             foreground,
             marks: self.orbit.status_marks(),
@@ -735,6 +741,7 @@ impl Host {
         self.orbit.start_turn();
         let mut drained = false;
         if self.pty_open {
+            self.orbit.discard_replies();
             let mut data = [0; 8192];
             for _ in 0..MAX_EXIT_PTY_READS {
                 match self.orbit.read_into(&mut data)? {
@@ -995,7 +1002,16 @@ impl Host {
                 Ok((self.probe.expired() && client.closed_fully())
                     .then_some(Fact::Closed { full: true }))
             }
-            Source::Pty => self.read_pty(),
+            Source::Pty => {
+                // Room may have opened during poll. Use it before queuing more replies.
+                if revents[index] & platform::POLLOUT != 0 {
+                    self.orbit.flush_writes()?;
+                    if revents[index] == platform::POLLOUT {
+                        return Ok(None);
+                    }
+                }
+                self.read_pty()
+            }
             Source::Hold => Ok(self.orbit.hold.expired().then_some(Fact::Expired)),
             Source::Observer => Ok(self.flush_observer()),
             Source::Listener => self.accept(),
@@ -3123,6 +3139,144 @@ mod tests {
         );
     }
 
+    // File-backed reads stop at the last block. open_test_host already waited
+    // for its child, so a live turn must not ask the host to reap it at EOF.
+    fn output_file(directory: &TestDir, bytes: &[u8]) -> File {
+        let path = directory.0.join("output");
+        std::fs::write(&path, bytes).unwrap();
+        File::open(path).unwrap()
+    }
+
+    fn blocked_paste(host: &Host) -> Vec<u8> {
+        let mut bytes = b"\x1b[200~".to_vec();
+        bytes.extend(vec![b'x'; session::MAX_PASTE_BYTES]);
+        bytes.extend_from_slice(b"\x1b[201~");
+        assert!(host.orbit.writes.push(&bytes));
+        bytes
+    }
+
+    #[test]
+    fn only_replies_can_use_the_reserve_behind_a_blocked_paste() {
+        let _guard = FORK_AND_SOCKET_TEST.lock().unwrap();
+        let directory = TestDir::new();
+        let mut host = open_test_host(&directory, 1 << 24);
+        let mut expected = blocked_paste(&host);
+        let answer = b"\x1b]10;rgb:ffff/ffff/ffff\x07";
+        let query = b"\x1b]10;?\x07";
+        let count = (128 * 1024 + 4) / answer.len();
+        host.orbit.master = output_file(&directory, &query.repeat(count + 1));
+
+        // A pending paste cannot prevent the first read or take reply space.
+        assert!(matches!(host.read_pty(), Ok(Some(Fact::Output { .. }))));
+        assert!(host.orbit.writes.fits(0));
+        assert!(host.orbit.writes.push(&[]));
+        assert!(!host.orbit.writes.fits(1));
+        assert!(!host.orbit.writes.push(&[0]));
+
+        loop {
+            match host.read_pty() {
+                Ok(Some(Fact::Output { .. })) => continue,
+                Err(error) => {
+                    assert_eq!(error.raw_os_error(), Some(libc::ENOBUFS));
+                    break;
+                }
+                _ => panic!("expected reply overflow"),
+            }
+        }
+        let sink = directory.0.join("input");
+        host.orbit.master = File::create(&sink).unwrap();
+        host.orbit.flush_writes().unwrap();
+        expected.extend(answer.repeat(count));
+        assert!(std::fs::read(sink).unwrap() == expected);
+    }
+
+    #[test]
+    fn a_writable_pty_frees_reply_space_before_reading_the_next_query() {
+        let _guard = FORK_AND_SOCKET_TEST.lock().unwrap();
+        let directory = TestDir::new();
+        let mut host = open_test_host(&directory, 1 << 24);
+        // The fixture already waited for the child. Keep the PTY source open.
+        host.child_exited = true;
+        let (master, mut child) = UnixStream::pair().unwrap();
+        master.set_nonblocking(true).unwrap();
+        host.orbit.master = File::from(std::os::fd::OwnedFd::from(master));
+        blocked_paste(&host);
+        let query = b"\x1b]10;?\x07";
+        // Only 12 bytes remain. The next 24-byte reply needs the writable wake.
+        host.orbit.terminal.vt_write(&query.repeat(5461));
+        child.write_all(query).unwrap();
+        assert!(matches!(host.wake().unwrap(), Some(Fact::Output { .. })));
+    }
+
+    #[test]
+    fn exit_drains_output_without_queueing_answers_to_a_dead_child() {
+        let _guard = FORK_AND_SOCKET_TEST.lock().unwrap();
+        let directory = TestDir::new();
+        let mut host = open_test_host(&directory, 1 << 24);
+        blocked_paste(&host);
+        let mut output = b"\x1b]10;?\x07".to_vec();
+        // These probes alone would generate 160,000 bytes of replies.
+        output.extend(b"\x1b]7501;?\x07".repeat(2000));
+        output.extend_from_slice(b"\x1b]0;finished\x07");
+        host.orbit.master = output_file(&directory, &output);
+        assert!(matches!(
+            host.drain_exited().unwrap(),
+            Fact::ChildExited { drained: true }
+        ));
+        assert_eq!(title_and_directory(&host.orbit.terminal).0, "finished");
+        assert!(!host.orbit.writes_pending());
+    }
+
+    #[test]
+    fn each_query_block_gets_a_write_turn_attached_or_detached() {
+        use std::io::Seek;
+
+        let _guard = FORK_AND_SOCKET_TEST.lock().unwrap();
+        let mut block = b"\x1b]10;?\x07\x1b]11;?\x07".repeat(585);
+        block.resize(8192, 0);
+        let replies = b"\x1b]10;rgb:ffff/ffff/ffff\x07\x1b]11;rgb:0000/0000/0000\x07";
+        let mut expected = replies.repeat(585);
+        expected.push(b'x');
+        for attached in [false, true] {
+            let directory = TestDir::new();
+            let mut host = open_test_host(&directory, 1 << 24);
+            let (socket, _reader) = UnixStream::pair().unwrap();
+            if attached {
+                host.client = Some(Peer::new(socket));
+            }
+            host.orbit.master = output_file(&directory, &block.repeat(64));
+            let sink = directory.0.join("input");
+            let mut input = File::create(&sink).unwrap();
+            for turn in 1..=64 {
+                assert!(matches!(
+                    host.read_pty().unwrap(),
+                    Some(Fact::Output { .. })
+                ));
+                assert_eq!(host.orbit.master.stream_position().unwrap(), turn * 8192);
+                assert!(host.orbit.writes.push(b"x"));
+                std::mem::swap(&mut input, &mut host.orbit.master);
+                host.orbit.flush_writes().unwrap();
+                std::mem::swap(&mut input, &mut host.orbit.master);
+            }
+            assert!(std::fs::read(sink).unwrap() == expected.repeat(64));
+        }
+    }
+
+    #[test]
+    fn detached_output_without_replies_still_batches_reads() {
+        use std::io::Seek;
+
+        let _guard = FORK_AND_SOCKET_TEST.lock().unwrap();
+        let directory = TestDir::new();
+        let mut host = open_test_host(&directory, 1 << 24);
+        host.orbit.master = output_file(&directory, &vec![0; 65 * 8192]);
+        assert!(matches!(
+            host.read_pty().unwrap(),
+            Some(Fact::Output { .. })
+        ));
+        assert_eq!(host.orbit.master.stream_position().unwrap(), 64 * 8192);
+    }
+
     #[test]
     fn a_detached_turn_ends_before_reading_under_the_returned_foreground() {
         let fg = |r: &usize| {
@@ -3140,9 +3294,9 @@ mod tests {
             Ok(PtyRead::Bytes(1))
         };
         let mut reads = 0;
-        let first = read_pty_turn(&mut reads, 64, fg, read).unwrap();
+        let first = read_pty_turn(&mut reads, 64, fg, |_| false, read).unwrap();
         assert_eq!((reads, first), (1, (Some(Foreground::Other), false)));
-        let next = read_pty_turn(&mut reads, 64, fg, read).unwrap();
+        let next = read_pty_turn(&mut reads, 64, fg, |_| false, read).unwrap();
         assert_eq!((reads, next), (2, (Some(Foreground::Child), false)));
     }
 

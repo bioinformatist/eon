@@ -60,6 +60,7 @@ mod preview;
 mod program_status;
 mod pty_reopen;
 mod refused_flush;
+mod reply_pressure;
 mod request_half_close;
 mod return_to_live;
 mod schema_mismatch;
@@ -131,6 +132,7 @@ checks!(
     program_status,
     pty_reopen,
     refused_flush,
+    reply_pressure,
     request_half_close,
     return_to_live,
     schema_mismatch,

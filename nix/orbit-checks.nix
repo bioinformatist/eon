@@ -187,6 +187,11 @@ let
       passthru.mismatchedWorker = mismatchedWorker;
     }
     { name = "paste-flood"; variable = "PASTE_SHELL"; timeout = "60s"; }
+    {
+      name = "reply-pressure";
+      timeout = "60s";
+      env.ORBIT_BASH = bash;
+    }
     { name = "terminal-replies"; variable = "REPLY_SHELL"; timeout = "30s"; }
     {
       name = "pixel-size";

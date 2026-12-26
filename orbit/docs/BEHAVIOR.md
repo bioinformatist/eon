@@ -705,10 +705,13 @@ frame's share made it fail.
 ## PTY input
 
 Client input and the terminal's replies to the child's queries reach the PTY
-through one queue bounded at one maximum paste plus 16
-bytes. libghostty generates each reply, such as the cursor position or device
-attributes, and Rust queues it whether or not a client is attached, so Orbit
-alone answers terminal queries (ORB-C2). Rust accepts input once it is queued
+in arrival order through one queue. Client input can fill up to one maximum
+paste plus 16 bytes. Only replies can use the extra 128 KiB. Orbit alone
+answers terminal queries (ORB-C2). Rust queues libghostty's replies with or
+without a client attached. After reaping the child, Orbit processes the last
+output without answering queries. The unit test
+`exit_drains_output_without_queueing_answers_to_a_dead_child` checks this final drain.
+Rust accepts input once it is queued
 and writes it as the PTY drains, while the loop keeps reading PTY output, so a
 child that prints what it reads cannot stall the session on a large paste.
 Input that does not fit is refused whole: Bend answers `Failure(Terminal)` and
@@ -729,6 +732,9 @@ and the queued paste and a third one reach it in order, line for line, while
 frames keep arriving. The real-PTY terminal-replies check has the child ask for
 its cursor position before any client attaches, and for its cursor position and
 device attributes while one is, and receive each answer.
+The real-PTY reply-pressure check verifies a colour query behind a blocked
+paste with a live child and at clean exit, and ordered bursts of replies with
+and without a client attached.
 
 No reply returns text a program chose, except one bounded id. libghostty keeps
 title reports (CSI 21t) and screen checksums (DECRQCRA) off, and Orbit installs
@@ -2457,7 +2463,7 @@ documents the current methods.
   delayed-output, request-half-close, detached-exit,
   three-attach, late-observer, detached-observer, synchronized-output,
   held-attach, history, preview, scroll, return-to-live, schema-mismatch,
-  paste-flood, terminal-replies, pixel-size, kitty-placements,
+  paste-flood, reply-pressure, terminal-replies, pixel-size, kitty-placements,
   kitty-replacement, kitty-erase, kitty-scroll, kitty-screens,
   kitty-reattach, kitty-pressure, kitty-exit, kitty-cap, silent-peer,
   pty-reopen,
