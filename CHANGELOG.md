@@ -10,6 +10,11 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Google quota checks now slow down when `agy` exits normally and its report
+  shows spent turns or tokens. This also applies when the status is missing
+  or unknown. Eon shows `provider_error` as the reason. Claude quota widgets now
+  skip a model window if its shortened name contains a control character,
+  even at either end. Other windows remain visible (`eon-mufu7`).
 - Eon no longer links the tail of an address wrapped across the top of a pane.
   This can hide a complete link there too. If the line starts in scrollback,
   scroll up to see it. A program rewriting the top row can leave an old wrap

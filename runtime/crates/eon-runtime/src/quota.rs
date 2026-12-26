@@ -112,13 +112,21 @@ fn supplied(value: &Value, provider: &str) -> Result<Supplied, Failure> {
 }
 
 /// CodexBar titles a scoped window `<model> only`; its scope is the model, cut to fit EONW.
-fn scope_of(title: &str) -> &str {
-    let scope = title.strip_suffix(" only").unwrap_or(title).trim();
+fn scope_of(title: &str) -> Option<&str> {
+    let scope = title
+        .strip_suffix(" only")
+        .unwrap_or(title)
+        .trim_start_matches(|ch: char| ch.is_whitespace() && !ch.is_control());
     let end = (0..=scope.len().min(MAX_QUOTA_SCOPE_BYTES))
         .rev()
         .find(|end| scope.is_char_boundary(*end))
         .unwrap_or(0);
-    scope[..end].trim_end()
+    let scope = &scope[..end];
+    if scope.chars().any(char::is_control) {
+        return None;
+    }
+    let scope = scope.trim_end();
+    (!scope.is_empty()).then_some(scope)
 }
 
 fn normalize(bytes: &[u8], provider: &str, now: u64) -> Result<Option<CodexQuota>, Failure> {
@@ -198,11 +206,7 @@ fn normalize(bytes: &[u8], provider: &str, now: u64) -> Result<Option<CodexQuota
             {
                 continue;
             }
-            let Some(scope) = extra["title"]
-                .as_str()
-                .map(scope_of)
-                .filter(|scope| !scope.is_empty() && !scope.chars().any(char::is_control))
-            else {
+            let Some(scope) = extra["title"].as_str().and_then(scope_of) else {
                 continue;
             };
             let next = supplied(&extra["window"], provider)
@@ -1489,6 +1493,7 @@ mod tests {
         let multibyte = format!("x{}", "é".repeat(16));
         let mut expired = scoped("Old", 10080);
         expired["window"]["resetsAt"] = json!("2026-10-01T00:00:00Z");
+        let mut failures = Vec::new();
         for (extras, scopes) in [
             (json!({}), vec![]),
             (json!([{"title":"Fable only"}]), vec![]),
@@ -1528,6 +1533,53 @@ mod tests {
             (
                 json!([scoped(&multibyte, 10080)]),
                 vec![format!("x{}", "é".repeat(15))],
+            ),
+            (
+                json!([scoped("\tFable only", 10080), scoped("Muse", 10080)]),
+                vec!["Muse".into()],
+            ),
+            (
+                json!([scoped("Fable\n only", 10080), scoped("Muse", 10080)]),
+                vec!["Muse".into()],
+            ),
+            (
+                json!([scoped("Fable only\n", 10080), scoped("Muse", 10080)]),
+                vec!["Muse".into()],
+            ),
+            (
+                json!([scoped("\u{85}Fable only", 10080), scoped("Muse", 10080)]),
+                vec!["Muse".into()],
+            ),
+            (
+                json!([
+                    scoped(&format!("{}\tmore", "x".repeat(31)), 10080),
+                    scoped("Muse", 10080)
+                ]),
+                vec!["Muse".into()],
+            ),
+            (
+                json!([scoped(&format!("{}\tmore", "x".repeat(32)), 10080)]),
+                vec!["x".repeat(32)],
+            ),
+            (
+                json!([scoped(&format!("{}Fable", " ".repeat(32)), 10080)]),
+                vec!["Fable".into()],
+            ),
+            (
+                json!([scoped(&format!(" {}", "é".repeat(16)), 10080)]),
+                vec!["é".repeat(16)],
+            ),
+            (
+                json!([scoped(&format!("\u{2003}{}", "é".repeat(16)), 10080)]),
+                vec!["é".repeat(16)],
+            ),
+            (
+                json!([scoped(&format!("{} only", "x".repeat(30)), 10080)]),
+                vec!["x".repeat(30)],
+            ),
+            (
+                json!([scoped(&format!("{} only", "x".repeat(40)), 10080)]),
+                vec!["x".repeat(32)],
             ),
             (
                 json!(["a", "b", "c", "d", "e"].map(|t| scoped(t, 10080))),
@@ -1575,8 +1627,14 @@ mod tests {
                 .iter()
                 .map(|w| w.scope.clone().unwrap())
                 .collect();
-            assert_eq!(read, scopes);
+            if read != scopes {
+                failures.push(format!(
+                    "{}: expected {scopes:?}, got {read:?}",
+                    input[0]["usage"]["extraRateWindows"]
+                ));
+            }
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
         let mut only_five_hour_scoped = payload("claude");
         only_five_hour_scoped[0]["usage"]["primary"] = Value::Null;
         only_five_hour_scoped[0]["usage"]["secondary"] = Value::Null;

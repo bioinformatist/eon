@@ -218,11 +218,6 @@ pub(super) fn normalize(bytes: &[u8], observed_at: u64) -> Result<Option<GoogleQ
         return Err(Failure::OutputLimit);
     }
     let report: Value = serde_json::from_slice(bytes).map_err(|_| Failure::Malformed)?;
-    match report["status"].as_str().ok_or(Failure::Malformed)? {
-        "ERROR" => return Err(Failure::ProviderError),
-        "SUCCESS" => {}
-        _ => return Err(Failure::Malformed),
-    }
     // Turns and spent tokens first: a prompt turn's report may lack any other field,
     // and must back off (EON-C27).
     let turns = report["num_turns"].as_u64();
@@ -239,6 +234,11 @@ pub(super) fn normalize(bytes: &[u8], observed_at: u64) -> Result<Option<GoogleQ
         .any(|n| n.is_some_and(|n| n != 0))
     {
         return Err(Failure::ProviderError);
+    }
+    match report["status"].as_str().ok_or(Failure::Malformed)? {
+        "ERROR" => return Err(Failure::ProviderError),
+        "SUCCESS" => {}
+        _ => return Err(Failure::Malformed),
     }
     if turns.is_none() || tokens.contains(&None) {
         return Err(Failure::Malformed);
@@ -852,8 +852,32 @@ mod tests {
     #[test]
     fn invalid_reports_reject_the_whole_read_with_bounded_reasons() {
         let mut failures = Vec::new();
+        for report in [
+            r#"{"num_turns":1}"#,
+            r#"{"status":"RENAMED","num_turns":1}"#,
+            r#"{"usage":{"output_tokens":5}}"#,
+            r#"{"status":"RENAMED","usage":{"output_tokens":5}}"#,
+            r#"{"usage":{"input_tokens":1}}"#,
+            r#"{"status":"RENAMED","usage":{"cache_read_tokens":1}}"#,
+            r#"{"status":7,"num_turns":1}"#,
+            r#"{"status":null,"num_turns":1}"#,
+            r#"{"status":"ERROR"}"#,
+            r#"{"status":"ERROR","num_turns":"bad"}"#,
+        ] {
+            check(
+                &mut failures,
+                report,
+                normalize(report.as_bytes(), NOW),
+                Err(Failure::ProviderError),
+            );
+        }
         let mut cases = vec![
             ("not json", b"garbage".to_vec(), Failure::Malformed),
+            (
+                "numeric status without usage",
+                br#"{"status":7}"#.to_vec(),
+                Failure::Malformed,
+            ),
             ("root UTF-8", vec![0xff], Failure::Malformed),
             (
                 "truncated object",
