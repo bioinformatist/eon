@@ -5,6 +5,13 @@ see.
 
 ## Unreleased
 
+- Local and remote jobs respect the later quiet hold in the fleet and legacy
+  folders. A local runner must honor any hold that starts after handoff.
+  Quiet reports count only time held and status queries write
+  nothing. Invalid times are refused and changing the requested duration
+  leaves the original wait intact. `slot quiet run` now rejects `--now` and
+  `slot quiet book` rejects `--booked-start` (`eon-mswqu`, `eon-ru825`).
+
 - Without a terminal, `rota slot run` now forwards TERM, INT and HUP to
   the command and adopted children and holds the slot until they exit
   (`eon-unoxy`). This requires `ENXIO` opening `/dev/tty`, no terminal on

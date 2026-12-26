@@ -28,7 +28,14 @@ pub(super) fn run(
     route: &dyn Route,
     ticket: &Ticket,
     source: Option<&Value>,
-) -> Result<u8, Failure> {
+    pending: &mut Option<super::Pending>,
+) -> Result<Option<u8>, Failure> {
+    let now = crate::run::now();
+    let policy = super::legacy::policy(slots.config, slots.proc_root).map_err(failure)?;
+    if now < policy.guard.quiet_until && !super::is_quiet_exempt_ticket(ticket, &policy) {
+        return Ok(None);
+    }
+    pending.take();
     private::directory(&slots.root.join("delegates"), NOUN).map_err(failure)?;
     let directory = tempfile::Builder::new()
         .prefix("local-")
@@ -51,7 +58,6 @@ pub(super) fn run(
         "--",
     ]);
     command.args(&ticket.argv);
-    let policy = super::legacy::policy(slots.config, slots.proc_root).map_err(failure)?;
     let cwd = ticket.cwd.as_deref();
     let any_slot = ticket.front
         || super::quiet::has_root(cwd, &policy.priority_roots)
@@ -79,7 +85,7 @@ pub(super) fn run(
             program: slots.program,
         })
         .map_err(failure)?;
-    Ok(super::exit_code(status))
+    Ok(Some(super::exit_code(status)))
 }
 
 /// Private delegate payload, invoked only after host queue admission.
@@ -189,6 +195,32 @@ mod tests {
     }
 
     #[test]
+    fn fleet_hold_defers_handoff_to_local_runner() {
+        let (legacy, fleet) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut cfg = SlotConfig {
+            local_runner: vec!["runner".into()],
+            legacy_dir: Some(legacy.path().into()),
+            ..SlotConfig::default()
+        };
+        cfg.quiet.fleet_state_dir = Some(fleet.path().into());
+        let slots = super::super::tests::test_slots(&cfg, legacy.path());
+        let route = Capture(RefCell::default());
+        let mut t = super::super::tests::ticket(1, "run", "/ordinary");
+        fs::write(fleet.path().join("quiet-until"), u64::MAX.to_string()).unwrap();
+        let mut pending = Some(slots.enqueue(&t).unwrap());
+        assert_eq!(run(&slots, &route, &t, None, &mut pending), Ok(None));
+        assert!(pending.as_ref().unwrap().path.is_file());
+        assert!(route.0.borrow().is_empty());
+        t.quiet_exempt = true;
+        assert_eq!(run(&slots, &route, &t, None, &mut pending), Ok(Some(0)));
+        assert!(pending.is_none());
+        assert!(!route.0.borrow().is_empty());
+        fs::write(fleet.path().join("quiet-until"), "bad").unwrap();
+        let err = run(&slots, &route, &t, None, &mut pending).unwrap_err();
+        assert_eq!(err.0, 125);
+    }
+
+    #[test]
     fn delegate_forwards_docs_only_landing_and_quarry_policy() {
         let td = tempfile::tempdir().unwrap();
         let (root, fleet) = (td.path().join("slots"), td.path().join("fleet"));
@@ -225,7 +257,7 @@ mod tests {
             let route = Capture(RefCell::new(Vec::new()));
             let mut t = super::super::tests::ticket(1, "run", cwd);
             t.argv = cmd.split_whitespace().map(Into::into).collect();
-            assert_eq!(run(&slots, &route, &t, None).unwrap(), 0);
+            assert_eq!(run(&slots, &route, &t, None, &mut None).unwrap(), Some(0));
             let env = route.0.borrow();
             let get = |k| env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.as_str());
             assert_eq!(

@@ -1021,8 +1021,12 @@ fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Fail
             && !slots.config.local_runner.is_empty()
             && let Some(route) = slots.route
         {
-            drop(pending);
-            let result = delegate::run(&slots, route, &ticket, source.as_ref());
+            let Some(result) =
+                delegate::run(&slots, route, &ticket, source.as_ref(), &mut pending).transpose()
+            else {
+                std::thread::sleep(poll);
+                continue;
+            };
             slots.log(
                 "exit",
                 &ticket,
@@ -1724,6 +1728,61 @@ mod tests {
         assert_eq!(policy.guard.pressure_hold_until, 0);
         assert_eq!(policy.guard.load_hold_until, 0);
         assert!(rank([&ordinary], &policy, 2 * SECOND)[0].slots.is_empty());
+    }
+
+    #[test]
+    fn both_quiet_folders_hold_local_and_remote_waiters() {
+        let (legacy, fleet) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let mut config = SlotConfig {
+            legacy_dir: Some(legacy.path().into()),
+            ..SlotConfig::default()
+        };
+        config.quiet.fleet_state_dir = Some(fleet.path().into());
+        let l = legacy.path().join("quiet-until");
+        let f = fleet.path().join("quiet-until");
+        let policy = || legacy::policy_with(&config, || Ok(GREEN_PRESSURE));
+        let local = ticket(SECOND, "run", "/ordinary");
+        let mut remote = ticket(SECOND, "run", "/ordinary");
+        remote.remote = true;
+        let ready = |t: u64| {
+            let p = policy().unwrap();
+            let r = rank([&local, &remote], &p, t * SECOND);
+            (
+                first_for_slot(&r, 1).is_some(),
+                remote_ready(&r, &remote, &p, t * SECOND),
+            )
+        };
+        assert_eq!(ready(2), (true, true));
+        fs::write(&l, "10").unwrap();
+        // Control: legacy alone already blocks both jobs.
+        assert_eq!(ready(9), (false, false));
+        assert_eq!(ready(10), (true, true));
+        fs::remove_file(&l).unwrap();
+        let mut queue = fleet.path().to_owned();
+        for part in ["boat-state", "slots", "queue"] {
+            queue.push(part);
+            private::directory(&queue, "admission").unwrap();
+        }
+        private::lockfile(&queue.join(".lock"), Access::Create, false).unwrap();
+        let slots = test_slots(&config, &queue);
+        let args = ["hold", "20", "owner"].map(String::from);
+        assert_eq!(quiet::run(Some(&slots), &args), Ok(0));
+        assert_eq!(ready(19), (false, false));
+        assert_eq!(ready(20), (true, true));
+        for (end, later) in [(10, 20), (30, 30)] {
+            fs::write(&l, end.to_string()).unwrap();
+            assert_eq!(ready(later - 1), (false, false));
+            assert_eq!(ready(later), (true, true));
+        }
+        for path in [&l, &f] {
+            fs::write(path, "bad").unwrap();
+            assert!(policy().is_err());
+            fs::remove_file(path).unwrap();
+            fs::create_dir(path).unwrap();
+            assert!(policy().is_err());
+            fs::remove_dir(path).unwrap();
+            fs::write(path, "20").unwrap();
+        }
     }
 
     #[test]

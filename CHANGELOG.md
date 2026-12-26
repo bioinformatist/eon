@@ -10,6 +10,12 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Local and remote jobs respect the later quiet hold in the fleet and legacy
+  folders. A local runner must honor any hold that starts after handoff.
+  Quiet reports count only time held and status queries write
+  nothing. Invalid times are refused and changing the requested duration
+  leaves the original wait intact. `slot quiet run` now rejects `--now` and
+  `slot quiet book` rejects `--booked-start` (`eon-mswqu`, `eon-ru825`).
 - For plain local runs without a terminal, `rota slot run` and
   `eon agent slot run` now forward TERM, INT and HUP to the command and
   adopted children and hold the slot until they exit. This requires

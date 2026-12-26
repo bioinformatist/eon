@@ -444,7 +444,9 @@ prefix delegates local admission to that host-only command, without holding a
 native slot or remote lease. It receives original queue age/class through
 `ROTA_SLOT_QUEUED_NS`/`ROTA_SLOT_CLASS`, with `HEAVY_DIR` from `legacy_dir` and
 front/quiet flags. The delegate must preserve that age and acquire local
-capacity before executing its supplied payload. The payload verifies a captured
+capacity before executing its supplied payload. Eon waits for a quiet time
+to end before it hands the job over. A hold that starts later is the
+delegate's job. The payload verifies a captured
 remote source again after admission, then executes the original argv/cwd;
 source mismatch/untracked additions exit125. Internal handoff variables are
 removed before execution. A missing delegate fails rather than running unqueued.
@@ -709,10 +711,11 @@ slot and optionally the timed extra slot; `legacy_dir` reads the existing
 queue/quiet policy. Omit the extra lock to disable extra-slot grants in this
 caller. Every fallback must use the fleet's same lock files. Do not acquire
 an outer heavy lock around a remote slot invocation.
-An absent `quiet-until` means no quiet hold. An existing malformed or
-unreadable value refuses native listing/admission, including quiet-exempt
-admission; it never becomes an implicit zero hold. The value is an unsigned
-epoch timestamp in seconds. Quiet exemption bypasses a valid time hold only.
+A missing `quiet-until` adds no hold. With both `legacy_dir` and
+`fleet_state_dir` set, both files count and the later end wins. A malformed
+or unreadable file in either folder prevents listing and admission, including
+quiet-exempt admission. The value is an unsigned epoch timestamp in seconds.
+Quiet exemption bypasses a valid time hold only.
 For fleet/experimental quiet-slot scheduling (`eon-agent` only, hidden from user
 help), optional `[slots.quiet]` sets `fleet_state_dir`, `priority_roots`, and
 `wake_command`; the duty-cycle limits (30 min minimum open gap, 50% rolling

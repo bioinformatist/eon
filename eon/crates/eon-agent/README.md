@@ -572,7 +572,9 @@ Custom popup and headless argv remain your explicit command choices too.
   `slot2-stalled` marker narrows all classes to slot 1. `pressure-hold-until`
   and `load-hold-until` hold every new grant, including `--quiet-exempt`;
   `quiet-until` holds new grants except `--quiet-exempt`, which also jumps
-  ordinary waiters. Legacy queue tickets carrying a sibling `.tb` deferral
+  ordinary waiters. With `fleet_state_dir` set, both quiet files count and the later
+  end wins. A malformed or unreadable `quiet-until` in either folder prevents
+  listing and admission. Legacy queue tickets carrying a sibling `.tb` deferral
   marker do not block eligible native waiters. The timed files contain Unix
   epoch seconds. A waiter under a directory in `yield-roots` yields on each
   slot to eligible higher-priority waiters for up to `yield-max-minutes`
@@ -615,7 +617,9 @@ slot configuration without exporting a config override to the child.
 under `eon agent`. Standalone `rota` warns that they need `eon agent` and runs
 every slot command on a local slot. Under `eon agent`, `slots.local_runner = []`
 keeps native admission; a trusted nonempty command prefix owns local queueing. It receives original queue-age/class metadata and
-must acquire local capacity before its supplied payload runs. Captured remote
+must acquire local capacity before its supplied payload runs. Eon waits for a
+quiet time to end before the handoff, and the command must honor a hold that
+starts later. Captured remote
 source identity is checked before local admission and again before execution;
 a changed/unverifiable source refuses with125. No automatic post-start retry.
 

@@ -130,6 +130,17 @@ fn list(root: &Path) -> (Value, String) {
 }
 
 #[test]
+fn quiet_status_uses_the_requested_epoch() {
+    let dir = root("[slots.quiet]\nfleet_state_dir = '<ROOT>'");
+    fs::write(dir.path().join("quiet-slots.txt"), "100 1 a p1 granted\n").unwrap();
+    let out = rota(dir.path(), &["slot", "quiet", "status", "--now", "120"]);
+    assert!(out.status.success(), "{out:?}");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["now"], 120);
+    assert_eq!(report["rolling_2h_quiet_s"], 20);
+}
+
+#[test]
 fn route_keys_warn_and_every_command_runs_locally() {
     let dir = root(&format!("{RUNNER_KEY}\n{BOAT_KEYS}"));
     let root = dir.path();

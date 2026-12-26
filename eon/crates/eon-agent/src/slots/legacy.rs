@@ -34,14 +34,14 @@ pub(super) fn policy_with(
     let fleet = config.quiet.fleet_state_dir.as_deref().or(dir);
     let read = |d: Option<&Path>, name| d.and_then(|d| fs::read_to_string(d.join(name)).ok());
     let number = |name| read(dir, name).and_then(|text| text.trim().parse::<u64>().ok());
-    let guard = match (dir, fleet) {
-        (Some(d), _) => load_repro::read_policy(d)?,
-        (None, Some(d)) => load_repro::PolicyState {
-            quiet_until: load_repro::read_epoch(&d.join("quiet-until"))?,
-            ..Default::default()
-        },
-        (None, None) => load_repro::PolicyState::default(),
-    };
+    let mut guard = dir
+        .map(load_repro::read_policy)
+        .transpose()?
+        .unwrap_or_default();
+    if let Some(d) = fleet.filter(|d| Some(*d) != dir) {
+        let until = load_repro::read_epoch(&d.join("quiet-until"))?;
+        guard.quiet_until = guard.quiet_until.max(until);
+    }
     let pressure = dir.map(|_| read_pressure()).transpose()?;
     let priority_roots = priority_roots(config, fleet);
     Ok(Policy {

@@ -237,7 +237,7 @@ fn quarry_info(r: &Path, w: Span, now: u64, alive: Live<'_>) -> Result<QInfo, St
             }
             (Some("end"), Some(rk), Some(ts)) => {
                 if let Some((_, _, t0)) = open.remove(rk) {
-                    sp.push((t0, ts.max(t0 + 1)));
+                    sp.push((t0, ts.max(t0.saturating_add(1))));
                 }
             }
             _ => {}
@@ -246,7 +246,8 @@ fn quarry_info(r: &Path, w: Span, now: u64, alive: Live<'_>) -> Result<QInfo, St
     for (pid, ps, t0) in open.into_values() {
         let ok = alive(pid, ps);
         (live, unc) = (live || ok, unc + usize::from(!ok && w.0 <= t0 && t0 < w.1));
-        sp.push((t0, if ok { now.max(t0 + 1) } else { t0 + 1 }));
+        let end = t0.saturating_add(1);
+        sp.push((t0, if ok { now.max(end) } else { end }));
     }
     let act = live || sp.iter().any(|&(a, b)| a <= now && now < b);
     let jobs = sp.iter().filter(|&&(a, b)| b.min(w.1) > a.max(w.0)).count();
@@ -282,9 +283,14 @@ fn overlap(m: &[(u64, u64)], start: u64, end: u64) -> u64 {
 fn open_gap_until(spans: &[(u64, u64)]) -> u64 {
     merge_spans(spans)
         .into_iter()
-        .map(|(s, e)| e + (e - s).max(OPEN_GAP_S))
+        .map(|(s, e)| e.saturating_add((e - s).max(OPEN_GAP_S)))
         .max()
         .unwrap_or(0)
+}
+
+fn window_end(start: u64, minutes: u64) -> Result<u64, &'static str> {
+    let end = minutes.checked_mul(60).and_then(|s| start.checked_add(s));
+    end.ok_or("quiet-time-overflow")
 }
 
 fn check_policy(
@@ -292,14 +298,11 @@ fn check_policy(
     extra_cap: Option<Span>,
     active: Option<u64>,
     (land, quarry): (bool, bool),
-    (start, mins): (u64, u64),
+    (start, end): Span,
     kind: &str,
     now: u64,
 ) -> Result<(), (&'static str, Option<u64>)> {
-    let (gap, end) = (open_gap_until(spans), start + mins * 60);
-    if mins == 0 || mins > MAX_MIN {
-        return Err(("duration-exceeds-cap", None));
-    }
+    let gap = open_gap_until(spans);
     if !kind_ok(kind) {
         return Err(("disallowed-work-kind", None));
     }
@@ -319,10 +322,12 @@ fn check_policy(
     all.extend(extra_cap);
     all.push((start, end));
     let m = merge_spans(&all);
-    let bad = |t: u64| {
-        t > start && t <= end + WINDOW_S && overlap(&m, t.saturating_sub(WINDOW_S), t) > CAP_S
-    };
-    if m.iter().any(|&(s, e)| bad(e) || bad(s + WINDOW_S)) {
+    let limit = end.saturating_add(WINDOW_S);
+    let bad =
+        |t: u64| t > start && t <= limit && overlap(&m, t.saturating_sub(WINDOW_S), t) > CAP_S;
+    if m.iter()
+        .any(|&(s, e)| bad(e) || bad(s.saturating_add(WINDOW_S)))
+    {
         return Err(("rolling-2h-cap", None));
     }
     Ok(())
@@ -355,15 +360,18 @@ fn choose(
         let r = &rows[i];
         let st = now_min.max(r.start);
         let st = if st < q_last { now } else { st };
-        let (end, fl) = (
-            st + r.minutes * 60,
-            if r.state == "booked" { r.start } else { now },
-        );
+        let Ok(end) = window_end(st, r.minutes) else {
+            continue;
+        };
+        let fl = if r.state == "booked" { r.start } else { now };
         let blk = rows
             .iter()
             .any(|o| o.state == "booked" && o.start > fl && end > o.start);
-        let (z, p) = ((false, false), (st, r.minutes));
-        if !blk && check_policy(spans, None, None, z, p, &r.kind, now).is_ok() {
+        let (z, p) = ((false, false), (now, end));
+        if !blk
+            && (1..=MAX_MIN).contains(&r.minutes)
+            && check_policy(spans, None, None, z, p, &r.kind, now).is_ok()
+        {
             return Some((i, st));
         }
     }
@@ -463,19 +471,28 @@ impl Ctx<'_> {
     }
 
     fn state_dir(&self) -> Result<PathBuf, String> {
-        let dirs = [
-            "heavy-read-state",
-            "heavy-read-state/quiet",
-            "heavy-read-state/quiet/grants",
-        ];
-        for rel in dirs {
-            private::directory(&self.root.join(rel), "quiet")?;
+        self.quiet_dir(true)
+    }
+
+    fn quiet_dir(&self, create: bool) -> Result<PathBuf, String> {
+        let mut path = self.root.to_owned();
+        for name in ["heavy-read-state", "quiet", "grants"] {
+            path.push(name);
+            if create {
+                private::directory(&path, "quiet")?;
+            } else if !path
+                .symlink_metadata()
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                private::check(&path, "quiet")?;
+            }
         }
-        Ok(self.root.join("heavy-read-state/quiet"))
+        path.pop();
+        Ok(path)
     }
 
     fn expired(&self, r: &GrantRecord) -> bool {
-        self.now >= r.hold_start.unwrap_or(r.start) + DRAIN_S || self.now >= r.end
+        self.now >= r.hold_start.unwrap_or(r.start).saturating_add(DRAIN_S) || self.now >= r.end
     }
 
     fn quarry(&self, s: u64, e: u64) -> Result<QInfo, String> {
@@ -627,7 +644,7 @@ impl Ctx<'_> {
         if let Some(rec) = read_json::<GrantRecord>(&p)? {
             return Ok(Some((p, rec)));
         }
-        let end = r.start + r.minutes * 60;
+        let end = window_end(r.start, r.minutes)?;
         for e in fs::read_dir(&gdir).map_err(|e| e.to_string())?.flatten() {
             if e.file_type().is_ok_and(|t| t.is_file())
                 && let Ok(Some(g)) = read_json::<GrantRecord>(&e.path())
@@ -675,14 +692,18 @@ impl Ctx<'_> {
         &self,
         skip: Option<&str>,
     ) -> Result<(Vec<Span>, Option<GrantRecord>), String> {
-        let st = self.state_dir()?;
+        let st = self.quiet_dir(false)?;
         let active: Option<GrantRecord> = read_json(&st.join("active.json"))?;
         let (mut seen, mut out) = (HashSet::new(), Vec::new());
-        let gdir = fs::read_dir(st.join("grants")).map_err(|e| e.to_string())?;
-        for e in gdir
-            .flatten()
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        {
+        let gdir = match fs::read_dir(st.join("grants")) {
+            Ok(dir) => Some(dir),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.to_string()),
+        };
+        for e in gdir.into_iter().flatten().flatten() {
+            if !e.file_type().is_ok_and(|t| t.is_file()) {
+                continue;
+            }
             let Ok(Some(g)) = read_json::<GrantRecord>(&e.path()) else {
                 continue;
             };
@@ -695,22 +716,23 @@ impl Ctx<'_> {
             if skip != Some(g.id.as_str()) && !skip_w {
                 let s0 = g.hold_start.unwrap_or(g.start);
                 let sp = match g.phase.as_str() {
-                    "waiting" => Some((s0, g.end.min(s0 + DRAIN_S).max(self.now.min(g.end)))),
-                    "issued" | "publishing" => Some((s0.min(g.start), g.end)),
-                    "ended" => Some((
-                        s0.min(g.start),
-                        g.ended_at.or(g.hold_end).unwrap_or(g.end).min(g.end),
-                    )),
+                    "waiting" => Some((s0, s0.saturating_add(DRAIN_S).max(self.now))),
+                    "issued" | "publishing" => Some((s0, g.end)),
+                    "ended" => Some((s0, g.ended_at.or(g.hold_end).unwrap_or(g.end))),
                     "expired" | "refused" | "abandoned" => g.hold_start.zip(g.hold_end),
                     _ => None,
                 };
-                out.extend(sp.filter(|(s, e)| e > s));
+                let span = sp.map(|(s, e)| (s, e.min(g.end)));
+                out.extend(span.filter(|(s, e)| e > s));
             }
             seen.insert((g.start, g.end, g.agent));
         }
         for r in read_rows(&self.root.join("quiet-slots.txt")).unwrap_or_default() {
-            let end = r.start + r.minutes * 60;
-            if r.state == "granted" && !seen.contains(&(r.start, end, r.agent)) {
+            if r.state != "granted" {
+                continue;
+            }
+            let end = window_end(r.start, r.minutes)?;
+            if !seen.contains(&(r.start, end, r.agent)) {
                 out.push((r.start, end));
             }
         }
@@ -764,12 +786,31 @@ impl Ctx<'_> {
         if !valid_id(agent, pane) {
             return Err("invalid-quiet-grant".into());
         }
-        let st = self.state_dir()?;
+        let refused = |r: &str, ra: Option<u64>| {
+            (
+                4,
+                json!({"status": "refused", "reason": r, "retry_after": ra}),
+            )
+        };
+        let mut start = booked.unwrap_or(self.now);
+        if start > self.now {
+            return Ok(refused("future-booked-start", None));
+        }
+        if !(1..=MAX_MIN).contains(&minutes) {
+            return Ok(refused("duration-exceeds-cap", None));
+        }
+        let mut end = window_end(start, minutes)?;
+        let st = self.quiet_dir(end > self.now)?;
         let (ap, gpath) = (st.join("active.json"), |id: &str| {
             st.join("grants").join(id)
         });
-        let (key, path, end) = {
+        let (key, path) = {
             let (_g, land, quarry) = (self.lock()?, self.landing_waiting(), self.quarry(0, 0)?.0);
+            if end <= self.now
+                && read_json::<GrantRecord>(&gpath(&grant_key(start, minutes, agent)))?.is_none()
+            {
+                return Ok(refused("elapsed-booking", None));
+            }
             if !self.recover_active(&st)? {
                 return Ok((1, json!({"status": "busy", "reason": "publishing"})));
             }
@@ -779,13 +820,19 @@ impl Ctx<'_> {
                 if a.rebook_start.or(g.and_then(|r| r.rebook_start)).is_some() {
                     return Ok((4, json!({"status": "refused", "reason": "rebook-pending"})));
                 }
+                if a.agent == agent && a.end > self.now && a.phase == "waiting" {
+                    if a.end.checked_sub(a.start) != Some(end - start) {
+                        return Ok(jres(1, "busy", &a.id, a.end, "waiting-duration-mismatch"));
+                    }
+                    if booked.is_none() {
+                        (start, end) = (a.start, a.end);
+                        if start > self.now {
+                            return Ok(refused("future-booked-start", None));
+                        }
+                    }
+                }
             }
-            let retry_s = active
-                .as_ref()
-                .filter(|a| a.agent == agent && a.end > self.now && a.phase == "waiting")
-                .map(|a| a.start);
-            let start = booked.or(retry_s).unwrap_or(self.now);
-            let (end, key) = (start + minutes * 60, grant_key(start, minutes, agent));
+            let key = grant_key(start, minutes, agent);
             let path = gpath(&key);
             let cur: Option<GrantRecord> = read_json(&path)?;
             if let Some(r) = cur.as_ref() {
@@ -813,15 +860,12 @@ impl Ctx<'_> {
                     prev_drain,
                     act_end,
                     (land, quarry),
-                    (start, minutes),
+                    (self.now, end),
                     kind,
                     self.now,
                 )
             {
-                return Ok((
-                    4,
-                    json!({"status": "refused", "reason": r, "retry_after": ra}),
-                ));
+                return Ok(refused(r, ra));
             }
             if let Some(a) = active
                 .as_ref()
@@ -866,7 +910,7 @@ impl Ctx<'_> {
                     jres(1, "busy", &key, end, "quarry-active")
                 });
             }
-            (key, path, end)
+            (key, path)
         };
         match drain_fn() {
             Ok(None) => {}
@@ -1021,7 +1065,6 @@ impl Ctx<'_> {
             "quarry_active": q_act, "quarry_overlap_2h_s": q_s, "quarry_overlap_2h_jobs": q_jobs,
             "blocked_reason": blocked,
         });
-        let _ = save_json(&self.state_dir()?.join("duty-state.json"), &val);
         Ok(val)
     }
 
@@ -1044,7 +1087,7 @@ impl Ctx<'_> {
             if !ok || (q.saturating_mul(2) <= dur && unc == 0) {
                 return Ok(None);
             }
-            let s = self.now.max(rec.start + 1);
+            let s = self.now.max(rec.start.saturating_add(1));
             rec.rebook_start = Some(s);
             save_json(&gp, &rec)?;
             save_json(&st.join("active.json"), &rec)?;
@@ -1053,10 +1096,11 @@ impl Ctx<'_> {
         let m = dur / 60;
         let has = |r: &SlotRow| r.agent == rec.agent && r.start == st_t && r.minutes == m;
         if !rows.iter().any(has) {
-            let src = rows
-                .iter()
-                .rev()
-                .find(|r| r.agent == rec.agent && r.start == rec.start && r.minutes * 60 == dur);
+            let src = rows.iter().rev().find(|r| {
+                r.agent == rec.agent
+                    && r.start == rec.start
+                    && r.minutes.checked_mul(60) == Some(dur)
+            });
             let (pr, sk) = src.map_or(("P1", ""), |r| (&r.priority, &r.kind));
             let k = if rec.kind.is_empty() { sk } else { &rec.kind };
             rows.push(SlotRow::queued(st_t, m, &rec.agent, &rec.pane, pr, k));
@@ -1123,7 +1167,7 @@ impl Ctx<'_> {
                 };
                 if let Some(s) = next {
                     if s == "queued" {
-                        r.start = r.start.max(self.now) + 1;
+                        r.start = r.start.max(self.now).saturating_add(1);
                     }
                     (r.state, dirty) = (s.into(), true);
                 }
@@ -1157,7 +1201,8 @@ impl Ctx<'_> {
                 wakes.push(r.pane.clone());
             }
             let next = match (code, val["reason"].as_str()) {
-                (_, Some("quiet-fence-changed")) => "expired",
+                (_, Some("quiet-fence-changed" | "elapsed-booking")) => "expired",
+                (_, Some("future-booked-start")) => "",
                 (_, Some("quarry-active" | "landing-waiting" | "active-grant")) => "queued",
                 (_, Some("open-gap" | "rolling-2h-cap" | "rebook-pending")) => "queued",
                 (3, _) if val["status"] == "abandoned" => "queued",
@@ -1167,14 +1212,15 @@ impl Ctx<'_> {
                 _ => "",
             };
             if next == "queued" {
-                rows[i].start = rows[i].start.max(self.now_at()) + 1;
+                rows[i].start = rows[i].start.max(self.now_at()).saturating_add(1);
             }
             if !next.is_empty() {
                 rows[i].state = next.into();
                 save_rows(&book, &rows)?;
             }
         }
-        let _ = self.duty_state()?;
+        let report = self.duty_state()?;
+        let _ = save_json(&self.state_dir()?.join("duty-state.json"), &report);
         Ok(())
     }
 }
@@ -1193,7 +1239,7 @@ pub(crate) fn run(slots: Option<&Slots<'_>>, args: &[String]) -> Result<u8, Fail
         match a {
             "--kind" => kind = it.next(),
             "--priority" => prio = it.next().unwrap_or("P1"),
-            "--booked-start" => booked = it.next().and_then(|s| s.parse().ok()),
+            "--booked-start" => booked = Some(num(it.next().unwrap_or(""))?),
             "--once" => once = true,
             "--json" => json_out = true,
             "--dir" => dir = Some(it.next().unwrap_or("")),
@@ -1217,6 +1263,9 @@ pub(crate) fn run(slots: Option<&Slots<'_>>, args: &[String]) -> Result<u8, Fail
     let ts = now_s.map(num).transpose()?.unwrap_or_else(now);
     match (sub.as_str(), pos.as_slice(), kind) {
         (s @ ("record-start" | "record-end"), [], None) => {
+            if s == "record-start" && ts == u64::MAX {
+                return Err(bad("quiet-time-overflow"));
+            }
             let rk = key
                 .filter(|k| !k.is_empty())
                 .ok_or_else(|| bad("missing --run-key"))?;
@@ -1256,10 +1305,14 @@ pub(crate) fn run(slots: Option<&Slots<'_>>, args: &[String]) -> Result<u8, Fail
     };
     match (sub.as_str(), pos.as_slice(), kind) {
         ("book", [a, p, m], Some(k)) => {
+            if booked.is_some() {
+                return Err(bad("--booked-start requires grant"));
+            }
             let (mins, pok) = (num(m)?, matches!(prio, "P0" | "P1" | "P2"));
             if !(valid_id(a, p) && (1..=MAX_MIN).contains(&mins) && pok && kind_ok(k)) {
                 return Err((2, "invalid booking or disallowed work kind".into()));
             }
+            window_end(ctx.now, mins).map_err(bad)?;
             let _l = flock(&root.join("quiet-slots.lock"), Access::Create, true).map_err(err)?;
             let book = root.join("quiet-slots.txt");
             let mut rows = read_rows(&book).map_err(err)?;
@@ -1274,6 +1327,9 @@ pub(crate) fn run(slots: Option<&Slots<'_>>, args: &[String]) -> Result<u8, Fail
                 println!("{t} {m:>3}m {a} ({p}) {} {}", r.state, r.kind);
             }
             Ok(0)
+        }
+        ("run", [], None) if now_s.is_some() => {
+            Err(bad("--now is not supported with slot quiet run"))
         }
         ("run", [], None) => loop {
             ctx.now = now();
@@ -1487,17 +1543,7 @@ mod tests {
         let (cfg, now) = (QuietConfig::default(), 1_796_370_000);
         let mut sc = crate::config::SlotConfig::default();
         sc.quiet.fleet_state_dir = Some(root.clone());
-        let slots = Slots {
-            config: &sc,
-            config_file: None,
-            program: "rota",
-            reinvoke: &[],
-            route: None,
-            proc_root: Path::new("/proc"),
-            root: PathBuf::new(),
-            queue: PathBuf::new(),
-            warned: HashSet::new(),
-        };
+        let slots = super::super::tests::test_slots(&sc, Path::new(""));
         assert!(run(Some(&slots), &ws("book agent-a p1 30 --kind tier2-gate")).is_ok());
         for bad in [
             "book agent-a p1 30 --kind loaded-repro",
@@ -1526,6 +1572,211 @@ mod tests {
             "landing-waiting"
         );
         assert_eq!(c(now).ru(), 0);
+    }
+
+    fn snapshot(dir: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let mut out = Vec::new();
+        for entry in fs::read_dir(dir).unwrap() {
+            let p = entry.unwrap().path();
+            if p.is_dir() {
+                out.extend(snapshot(&p));
+                out.push((p, None));
+            } else {
+                let bytes = fs::read(&p).unwrap();
+                out.push((p, Some(bytes)));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn invalid_grants_leave_recovery_and_notices_untouched() {
+        let (td, root) = setup();
+        let cfg = QuietConfig::default();
+        cx(&root, &cfg, 10000).busy(30, "agent-b", 10000);
+        qspan(&root, "prior", 1, 2);
+        let before = snapshot(td.path());
+        let later = cx(&root, &cfg, 20000);
+        for (start, mins, why) in [
+            (20001, 30, "future-booked-start"),
+            (20000, 0, "duration-exceeds-cap"),
+            (20000, 61, "duration-exceeds-cap"),
+            (20000, u64::MAX, "duration-exceeds-cap"),
+        ] {
+            let (code, v) = later.ok(mins, "agent-a", start);
+            assert_eq!((code, v["reason"].as_str()), (4, Some(why)));
+            assert_eq!(snapshot(td.path()), before);
+        }
+    }
+
+    #[test]
+    fn invalid_quiet_arguments_never_write() {
+        let (td, root) = setup();
+        let mut sc = SlotConfig::default();
+        sc.quiet.fleet_state_dir = Some(root.clone());
+        let slots = super::super::tests::test_slots(&sc, &root.join("boat-state/slots/queue"));
+        fs::write(root.join("priority-roots"), "/priority").unwrap();
+        let before = snapshot(td.path());
+        let max = u64::MAX;
+        let grant = "grant 1 agent-a p1 --kind tier2-gate";
+        let book = "book agent-a p1 1 --kind tier2-gate";
+        let record = "record-start --run-key x --pid 1 --cwd /priority";
+        let overflow = "quiet-time-overflow";
+        let check = |args: String, error: &str| {
+            assert_eq!(run(Some(&slots), &ws(&args)), Err((2, error.into())));
+            assert_eq!(snapshot(td.path()), before);
+        };
+        let bad = format!("{grant} --now 10 --booked-start {max}0");
+        check(bad, "invalid number");
+        check(format!("{book} --now {max}"), overflow);
+        check(format!("{grant} --now {max}"), overflow);
+        let dir = root.display();
+        check(format!("{record} --dir {dir} --now {max}"), overflow);
+        let bad = format!("{book} --booked-start 1");
+        check(bad, "--booked-start requires grant");
+    }
+
+    #[test]
+    fn status_is_read_only_and_run_refuses_a_simulated_clock() {
+        let (td, root) = setup();
+        let mut sc = SlotConfig::default();
+        sc.quiet.fleet_state_dir = Some(root.clone());
+        let slots = super::super::tests::test_slots(&sc, &root);
+        let query = || {
+            let before = snapshot(td.path());
+            assert_eq!(run(Some(&slots), &ws("status --now 90")), Ok(0));
+            snapshot(td.path()) == before
+        };
+        let pristine = query();
+        cx(&root, &sc.quiet, 100).tk();
+        let report = root.join("heavy-read-state/quiet/duty-state.json");
+        assert!(report.is_file());
+        let published = query();
+        let before = snapshot(td.path());
+        let once = run(Some(&slots), &ws("run --once --now 90"));
+        assert_eq!(
+            (pristine, published, once.map_err(|e| e.0)),
+            (true, true, Err(2))
+        );
+        assert_eq!(snapshot(td.path()), before);
+    }
+
+    #[test]
+    fn implicit_retry_preserves_the_waiting_window() {
+        let (td, root) = setup();
+        let cfg = QuietConfig::default();
+        let (_, first) = cx(&root, &cfg, 10000).busy(30, "agent-a", 10000);
+        let retry = |m| {
+            cx(&root, &cfg, 10120)
+                .execute_grant(m, "agent-a", "p1", "tier2-gate", None, || Ok(None))
+                .unwrap()
+        };
+        let before = snapshot(td.path());
+        let (code, busy) = retry(1);
+        assert_eq!(code, 1);
+        assert_eq!(busy["reason"], "waiting-duration-mismatch");
+        assert_eq!(busy["status"], "busy");
+        assert_eq!(busy["id"], first["id"]);
+        assert_eq!(busy["end"], 11800);
+        assert_eq!(snapshot(td.path()), before);
+        let (code, issued) = retry(30);
+        assert_eq!(code, 0);
+        assert_eq!(issued["id"], first["id"]);
+        assert_eq!(issued["end"], 11800);
+        assert_eq!(read_act(&root).start, 10000);
+        assert_eq!(inb(&td).matches("[quiet-grant:").count(), 1);
+    }
+
+    #[test]
+    fn rollback_keeps_the_booking_pending_until_its_start() {
+        let (td, root) = setup();
+        let cfg = QuietConfig::default();
+        let c = |t| cx(&root, &cfg, t);
+        put(&root, &[row(10000, 30, "agent-a")]);
+        c(10000).tick(|| Ok(Some("busy".into()))).unwrap();
+        c(9990).tk();
+        assert_eq!(rows_of(&root)[0].state, "pending");
+        let (_, reply) = c(9990)
+            .execute_grant(30, "agent-a", "p1", "tier2-gate", None, || Ok(None))
+            .unwrap();
+        assert_eq!(reply["reason"], "future-booked-start");
+        assert!(inb(&td).is_empty());
+        c(10000).tk();
+        assert_eq!(rows_of(&root)[0].state, "granted");
+    }
+
+    #[test]
+    fn elapsed_booking_cannot_replace_a_live_wait() {
+        let (td, root) = setup();
+        let cfg = QuietConfig::default();
+        cx(&root, &cfg, 10000).busy(30, "agent-a", 10000);
+        let before = snapshot(td.path());
+        let c = cx(&root, &cfg, 10120);
+        let (code, v) = c.ok(30, "agent-a", 0);
+        assert_eq!(code, 4);
+        assert_eq!(v["reason"], "elapsed-booking");
+        assert_eq!(snapshot(td.path()), before);
+        assert_eq!(c.ok(30, "agent-a", 10000).0, 0);
+        assert_eq!(
+            cx(&root, &cfg, 11800).ok(30, "agent-a", 10000).1["new"],
+            false
+        );
+    }
+
+    #[test]
+    fn charge_only_the_backdated_window_actually_held() {
+        let (_td, root) = setup();
+        let cfg = QuietConfig::default();
+        let c = |t| cx(&root, &cfg, t);
+        let mut prior = row(7000, 10, "agent-b");
+        prior.state = "granted".into();
+        put(&root, &[prior]);
+        assert_eq!(c(13000).ok(60, "agent-a", 10000).0, 0);
+        assert_eq!(c(13600).duty_state().unwrap()["rolling_2h_quiet_s"], 1200);
+        c(14000).end_grant("agent-a", None).unwrap();
+        let report = c(14800).duty_state().unwrap();
+        assert_eq!(report["rolling_2h_quiet_s"], 600);
+        assert_eq!(report["open_gap_until"], 15400);
+    }
+
+    #[test]
+    fn late_closure_counts_only_the_grant() {
+        for phase in ["ended", "expired", "refused", "abandoned"] {
+            let (_td, root) = setup();
+            let cfg = QuietConfig::default();
+            let c = cx(&root, &cfg, 13600);
+            if phase == "ended" {
+                // Control: an issued grant ended late already counts correctly.
+                assert_eq!(cx(&root, &cfg, 10000).ok(30, "agent-a", 10000).0, 0);
+                c.end_grant("agent-a", None).unwrap();
+            } else {
+                let mut g = mk_grant("old", phase, "agent-a", 10000, 11800);
+                (g.hold_start, g.hold_end) = (Some(10000), Some(13600));
+                save_json(&c.state_dir().unwrap().join("grants/old"), &g).unwrap();
+            }
+            let grants = c.state_dir().unwrap().join("grants");
+            let before = snapshot(&grants);
+            let v = c.duty_state().unwrap();
+            assert_eq!(v["rolling_2h_quiet_s"], 1800, "{phase}");
+            assert_eq!(v["open_gap_until"], 13600);
+            assert_eq!(snapshot(&grants), before);
+        }
+    }
+
+    #[test]
+    fn extreme_epochs_do_not_wrap_policy_or_quarry_history() {
+        let (_td, root) = setup();
+        let m = u64::MAX;
+        qspan(&root, "closed", m, m);
+        qev(&root, "start", "open", (1, None, m));
+        assert_eq!(quarry_info(&root, (0, m), m, &|_, _| false).unwrap().1, 0);
+        assert_eq!(open_gap_until(&[(m - 2, m - 1)]), m);
+        let row = row(m - 60, 1, "agent-a");
+        assert_eq!(
+            choose(&[row], &[], None, (false, false, 0), m - 60),
+            Some((0, m - 60))
+        );
     }
 
     #[test]

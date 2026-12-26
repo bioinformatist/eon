@@ -34,7 +34,15 @@ pub(super) enum Class {
 }
 
 pub(super) fn read_epoch(path: &Path) -> io::Result<u64> {
-    let Some(file) = private::lockfile(path, Access::Read, true)? else {
+    let at_path = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+    let Some(file) = private::lockfile(path, Access::Read, true).map_err(|e| {
+        if e.raw_os_error().is_some() {
+            at_path(e)
+        } else {
+            e
+        }
+    })?
+    else {
         return Ok(0);
     };
     let bad = || {
@@ -44,7 +52,7 @@ pub(super) fn read_epoch(path: &Path) -> io::Result<u64> {
         )
     };
     let mut text = String::new();
-    file.take(65).read_to_string(&mut text)?;
+    file.take(65).read_to_string(&mut text).map_err(at_path)?;
     let s = text.trim();
     if text.len() > 64 || s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return Err(bad());
@@ -422,7 +430,9 @@ mod tests {
         let target = dir.path().join("target");
         fs::write(&target, "42\n").unwrap();
         symlink(&target, dir.path().join("link")).unwrap();
-        assert!(read_epoch(&dir.path().join("link")).is_err());
+        let link = dir.path().join("link");
+        let error = read_epoch(&link).unwrap_err().to_string();
+        assert!(error.contains(link.to_str().unwrap()), "{error}");
         fs::create_dir(dir.path().join("sub")).unwrap();
         assert!(read_epoch(&dir.path().join("sub")).is_err());
     }
