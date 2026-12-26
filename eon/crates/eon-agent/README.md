@@ -230,6 +230,8 @@ session. A waiting shell can delay delivery to its children until it exits.
 Signalling the whole process group, as `timeout` can do, may deliver the
 signal twice to the command (directly and through the wrapper), cutting
 short cleanup in programs that exit immediately on a second signal.
+Sending the same signal to the wrapper again does not reach the command a
+second time. Send another of the three signals, or wait for KILL.
 A stop also ends a server that the job itself started. A stop can take up
 to 60 seconds before the wrapper sends KILL. Wait longer than that before
 sending KILL to the wrapper itself. The wrapper keeps waiting and reports

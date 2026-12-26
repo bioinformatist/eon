@@ -25,7 +25,9 @@ names the old key and its replacement.
   the pane is back, can be lost (`eon-aauwo`, VEN-C7).
 - Stop commands in notifications, retry messages and `eon quit` now target
   only the listed lifetime, even when you run them after an update
-  (`eon-azsnc`).
+  (`eon-azsnc`). A window that 0.2.1 started and that still runs can show
+  its old retry command without `--generation`. Add it before you run the
+  command (`eon-xafqg`).
 - For default windows started by this version, the Linux detach notice
   gives a command with a short window ID so you can return after an update
   (`eon-4448t`).

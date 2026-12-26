@@ -641,7 +641,9 @@ does not finish, the window says `Quit did not finish; press Alt+Shift+Q to
 retry.` The first failed Stop reports what went wrong. If cleanup is
 incomplete, use the [steps for one window](#stop-terminals) to retry.
 After 0.2.1, the retry command includes `--generation GEN` for an
-independent window.
+independent window. A window that 0.2.1 started can still show its old
+command without it, also in a newer `eon`. Take `GEN` from
+`eon window ls --json` and add it, so that only that window stops.
 A terminal started for an explicit command, such as `pane create -- COMMAND`,
 counts as running. Files and Git count as idle. An Agent popup counts as
 idle when a fresh Orbit report says its agent is idle, or when a fresh
