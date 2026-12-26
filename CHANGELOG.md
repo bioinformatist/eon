@@ -10,6 +10,11 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- The GPU widget keeps the active NVIDIA card's last reading while another
+  card sleeps. When the other card wakes, a query that's already due can
+  run immediately (`eon-kaf8h`).
+- The “No agent needs attention” notice clears when an agent in another
+  session starts waiting for input (`eon-bxrnh`).
 - `eon session saved` lists saved session files and `eon session discard`
   removes one or all of them. Both work without a window and accept `--json`
   (`eon-reboot-restore-im8y.2`, EON-C10, EON-C45).

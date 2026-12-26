@@ -192,17 +192,21 @@ impl GpuUse {
             .and_then(|value| value["last_gpu"].as_str())
             .and_then(|last| devices.iter().position(|(bdf, _, _)| bdf == last))
             .map_or(0, |index| index + 1);
+        // Vendor initialization can touch peers. Check before reserving and again at dispatch.
+        let all_active = || {
+            devices.iter().all(|(id, nvidia, _)| {
+                !*nvidia
+                    || std::fs::read_to_string(pci.join(id).join("power/runtime_status"))
+                        .is_ok_and(|state| state.trim() == "active")
+            })
+        };
         let selected = devices
             .iter()
             .cycle()
             .skip(start)
             .take(devices.len())
-            .find(|(bdf, nvidia, _)| {
-                *nvidia
-                    && std::fs::read_to_string(pci.join(bdf).join("power/runtime_status"))
-                        .is_ok_and(|state| state.trim() == "active")
-            })
-            .map(|(bdf, _, _)| bdf.clone());
+            .find(|(_, nvidia, _)| *nvidia)
+            .map(|(bdf, _, _)| bdf);
         let mut active_waiting = false;
         let mut rows = Vec::new();
         for (bdf, nvidia, device_id) in &devices {
@@ -241,17 +245,15 @@ impl GpuUse {
                     Some("active") => {
                         active_waiting = true;
                         if let Some(file) = &mut file {
-                            if ready && selected.as_ref() == Some(bdf) {
+                            if ready && selected == Some(bdf) && all_active() {
                                 percent = None;
                                 let pending = serde_json::json!({"version":1,"pci_bus_id":bdf,"device_id":device_id,"name":name,"percent":null});
                                 let marker = serde_json::json!({"version":1,"last_gpu":bdf,"boot_ns":boot_ns});
                                 if gpu_cache_store(file, &pending).is_some()
-                                    && gate.as_mut().is_some_and(|gate| gpu_cache_store(gate, &marker).is_some())
-                                    // Vendor initialization can touch peers: guard every NVIDIA device.
-                                    && devices.iter().filter(|(_, nvidia, _)| *nvidia).all(|(id, _, _)| {
-                                        std::fs::read_to_string(pci.join(id).join("power/runtime_status"))
-                                            .is_ok_and(|state| state.trim() == "active")
+                                    && gate.as_mut().is_some_and(|gate| {
+                                        gpu_cache_store(gate, &marker).is_some()
                                     })
+                                    && all_active()
                                 {
                                     if let Some((use_percent, measured_name)) = query(bdf)
                                         .filter(|(value, name)| *value <= 100 && gpu_name(name))
@@ -1643,6 +1645,57 @@ mod tests {
             .unwrap();
         assert_eq!(shown.percent, 37);
         drop(inherited);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn gpu_sleeping_peer_preserves_the_sample_and_the_next_turn() {
+        let f = GpuFixture::new("sleeping-peer");
+        let first = "0000:01:00.0";
+        let peer = "0000:02:00.0";
+        f.device(first, "active");
+        f.device(peer, "active");
+        f.read(&mut |id| {
+            assert_eq!(id, first);
+            Some((60, "First".into()))
+        })
+        .unwrap();
+
+        let mut due = || Duration::from_secs(5);
+        let mut blocked = |_: &str| panic!("queried with a sleeping or unreadable peer");
+        f.device(peer, "suspended");
+        let shown = f.read_at(&mut due, &mut blocked).unwrap();
+        assert_eq!(shown.devices[1].status, GpuStatus::Suspended);
+        let other_window = f.read_at(&mut due, &mut blocked).unwrap();
+        f.device(peer, "resuming");
+        let resuming = f.read_at(&mut due, &mut blocked);
+        std::fs::remove_file(f.0.join("pci").join(peer).join("power/runtime_status")).unwrap();
+        let unknown = f.read_at(&mut due, &mut blocked);
+
+        f.device(peer, "active");
+        let mut queried = None;
+        let awake = f.read_at(&mut due, &mut |id| {
+            queried = Some(id.to_owned());
+            Some((40, "Peer".into()))
+        });
+        assert_eq!(
+            (
+                shown.percent,
+                other_window.percent,
+                unknown.map(|g| g.percent),
+                queried.as_deref()
+            ),
+            (60, 60, Some(60), Some(peer))
+        );
+        assert_eq!(resuming.unwrap().percent, 60);
+        assert_eq!(awake.unwrap().percent, 60);
+        f.device(first, "suspended");
+        let asleep = f
+            .read_at(&mut due, &mut |_| panic!("ignored cooldown"))
+            .unwrap();
+        assert_eq!(asleep.percent, 40);
+        assert_eq!(asleep.devices[0].status, GpuStatus::Suspended);
+        assert_eq!(asleep.devices[0].percent, None);
     }
 
     #[cfg(target_os = "linux")]

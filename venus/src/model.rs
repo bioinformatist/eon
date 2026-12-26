@@ -332,6 +332,14 @@ fn attention_states(tabs: &[Tab]) -> Vec<Option<AttentionState>> {
         .collect()
 }
 
+fn session_attention(snapshot: &Snapshot) -> HashMap<&str, AttentionState> {
+    snapshot
+        .workspaces
+        .iter()
+        .filter_map(|session| Some((session.id.as_str(), session.attention?)))
+        .collect()
+}
+
 /// Topology comparison excludes pane labels, pins, tags and EON-C31 attention. Text-only
 /// refreshes keep notices and disturb no navigation, scroll or attachment.
 fn without_attention(tabs: &[Tab]) -> Vec<Tab> {
@@ -366,7 +374,7 @@ pub fn attention_only_change(current: &Snapshot, next: &Snapshot) -> bool {
         busy: None,
         ..snapshot.clone()
     };
-    (current.tabs != next.tabs || hidden_needs_input(current) != hidden_needs_input(next))
+    (current.tabs != next.tabs || session_attention(current) != session_attention(next))
         && plain(current) == plain(next)
         && bar_workspace(current) == bar_workspace(next)
 }
@@ -503,6 +511,7 @@ impl WorkspaceModel {
                         !workspace_changed
                             && self.snapshot.as_ref().is_none_or(|c| {
                                 attention_states(&c.tabs) == attention_states(&snapshot.tabs)
+                                    && session_attention(c) == session_attention(&snapshot)
                             })
                     }
                     WorkspaceNotice::Unavailable(_) | WorkspaceNotice::Slow { .. } => false,
@@ -1972,20 +1981,17 @@ pub(crate) mod tests {
             workspace::AttentionState::Working,
             "Reading",
         )));
-        assert_eq!(
-            model.apply(WorkspaceResponse::Failure(Failure {
+        let empty = || {
+            WorkspaceResponse::Failure(Failure {
                 code: "no-attention".into(),
                 detail: "No agent needs attention".into(),
-            })),
-            (true, false)
-        );
+            })
+        };
+        assert_eq!(model.apply(empty()), (true, false));
         assert_eq!(model.notice(), Some("No agent needs attention"));
         assert!(model.dismiss_no_attention(), "terminal input retires it");
         assert!(!model.dismiss_no_attention());
-        model.apply(WorkspaceResponse::Failure(Failure {
-            code: "no-attention".into(),
-            detail: "No agent needs attention".into(),
-        }));
+        model.apply(empty());
         model.apply(WorkspaceResponse::Snapshot(agent(
             workspace::AttentionState::Working,
             "Editing",
@@ -2007,6 +2013,73 @@ pub(crate) mod tests {
             None,
             "an attention state change retires the empty-queue notice"
         );
+        let snap = |s: &Snapshot| WorkspaceResponse::Snapshot(s.clone());
+        let mut quiet = working.clone();
+        quiet.workspaces.pop();
+        let mut renamed = working.clone();
+        renamed.workspaces[1].name = Some("Review".into());
+        assert!(!attention_only_change(&working, &renamed));
+        renamed.workspaces[1].tab_count += 1;
+        renamed.codex_quota.as_mut().unwrap().observed_at += 1;
+        model.apply(snap(&quiet));
+        assert_eq!(model.apply(empty()), (true, false));
+        for unchanged in [&quiet, &working, &renamed, &quiet, &working] {
+            model.apply(snap(unchanged));
+            assert_eq!(model.notice(), Some("No agent needs attention"));
+        }
+        assert_eq!(model.apply(snap(&hidden)), (true, false));
+        assert_eq!(model.notice(), None, "another session now needs input");
+
+        // The jump can answer before the next snapshot replaces an older queue.
+        model.apply(empty());
+        let mut updated = hidden.clone();
+        let entry = &mut updated.attention_queue[0];
+        entry.attention.record.as_mut().unwrap().message = "Retry?".into();
+        model.apply(snap(&updated));
+        assert_eq!(model.notice(), Some("No agent needs attention"));
+
+        let mut busy = working.clone();
+        busy.workspaces[1].attention = Some(workspace::AttentionState::Working);
+        assert!(attention_only_change(&working, &busy));
+        model.apply(snap(&working));
+        for next in [&busy, &hidden] {
+            model.apply(empty());
+            assert_eq!(model.apply(snap(next)), (true, false));
+            assert_eq!(model.notice(), None, "hidden session changed state");
+        }
+
+        busy.workspaces.push(workspace::WorkspaceInfo {
+            id: "s3".into(),
+            persistent_id: None,
+            attention: Some(workspace::AttentionState::Idle),
+            recency: 2,
+            ..busy.workspaces[1].clone()
+        });
+        model.apply(snap(&busy));
+        model.apply(empty());
+        busy.workspaces[1..].reverse();
+        model.apply(snap(&busy));
+        assert_eq!(model.notice(), Some("No agent needs attention"));
+        busy.workspaces[1].attention = Some(workspace::AttentionState::Working);
+        busy.workspaces[2].attention = Some(workspace::AttentionState::Idle);
+        assert_eq!(model.apply(snap(&busy)), (true, false));
+        assert_eq!(model.notice(), None, "two sessions traded states");
+        model.apply(empty());
+        busy.workspaces.remove(1);
+        assert_eq!(model.apply(snap(&busy)), (true, false));
+        assert_eq!(model.notice(), None, "a working session closed");
+
+        model.apply(snap(&working));
+        model.apply(empty());
+        assert!(model.mark_slow());
+        let now = Instant::now();
+        model.apply_at(snap(&hidden), now);
+        assert_eq!(model.notice(), Some(SLOW_NOTICE));
+        assert_eq!(
+            model.apply_at(snap(&hidden), now + SLOW_NOTICE_HOLD),
+            (true, false)
+        );
+        assert_eq!(model.notice(), None, "the covered notice stays retired");
         assert_eq!(
             model.apply(WorkspaceResponse::Snapshot(snapshot.clone())),
             (true, false)
