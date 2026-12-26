@@ -5,6 +5,10 @@ see.
 
 ## Unreleased
 
+- `inbox` saves `-h` and `--help` in option values and message text, delivers
+  answers when the target file contains non-UTF-8 bytes or an earlier message
+  quotes the answer, and exits 2 for an unknown argument before a help flag
+  (`eon-izn9v`).
 - `launch` and `run` refuse an empty or blank prompt file with exit 2 instead of
   starting an agent without a task (`eon-eon-agent-lr8sx.50`,
   `eon-eon-agent-lr8sx.51`). `run` also refuses one over 1 MiB with exit 2

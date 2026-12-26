@@ -10,6 +10,12 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon agent inbox` now saves `-h` and `--help` in option values and message
+  text, and delivers answers even when the target file contains non-UTF-8
+  bytes or an earlier message quotes the answer. Put `--` before text that
+  starts with `-h` or `--help`. An unknown argument or a bad `--alarm`
+  duration before a help flag now produces exit code 2, and so does `--` as
+  the value of an option that needs one. (`eon-izn9v`, EON-C40)
 - A booked quiet window goes back into the queue at full length when a landing,
   a protected job or another grant gets in the way, or when a crash interrupts it.
   It still ends if the grant cannot be made within 15 minutes after its hold

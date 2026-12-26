@@ -9,6 +9,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
     io::{Read, Write},
+    os::unix::fs::FileExt,
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
@@ -319,17 +320,25 @@ fn append_inbox_at(
     ts: &str,
     before_write: impl FnOnce(),
 ) -> Result<(), Failure> {
-    let mut text = String::new();
-    f.read_to_string(&mut text).map_err(io_failure)?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).map_err(io_failure)?;
     let body = answer.replace(['\r', '\n'], " ");
-    if !text.contains(&format!(" lead [ask:{id}]: {body}\n")) {
+    let mark = format!(" lead [ask:{id}]: {body}");
+    let delivered = bytes.split(|&b| b == b'\n').any(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        line.strip_prefix(b"- ")
+            .and_then(|s| s.strip_suffix(mark.as_bytes()))
+            .is_some_and(|stamp| !stamp.is_empty() && !stamp.contains(&b' '))
+    });
+    if !delivered {
         before_write();
-        let sep = if text.is_empty() || text.ends_with('\n') {
-            ""
-        } else {
-            "\n"
-        };
-        let buf = format!("{sep}- {ts} lead [ask:{id}]: {body}\n");
+        // Another writer may have appended an unfinished line during the scan.
+        let mut last = *b"\n";
+        if let Some(offset) = f.metadata().map_err(io_failure)?.len().checked_sub(1) {
+            f.read_exact_at(&mut last, offset).map_err(io_failure)?;
+        }
+        let sep = if last == *b"\n" { "" } else { "\n" };
+        let buf = format!("{sep}- {ts}{mark}\n");
         f.write_all(buf.as_bytes()).map_err(io_failure)?;
         f.sync_data().map_err(io_failure)?;
     }
@@ -431,13 +440,13 @@ pub fn cli(
     program: &str,
     load: &dyn Fn() -> Result<Config, Failure>,
 ) -> Result<u8, Failure> {
-    let pre = args.split(|a| a == "--").next().unwrap_or(args);
-    if pre.iter().any(|a| a == "--help" || a == "-h") {
+    let help = || {
         println!("{}", HELP.replace("{p}", program));
-        return Ok(0);
-    }
+        Ok(0)
+    };
     const ASK_F: &str = "--bead --agent --kind --pane --inbox --rec --created";
     let (sub, val_s, req_n) = match args.first().map(String::as_str) {
+        Some("-h" | "--help") => return help(),
         Some("ask") => ("ask", ASK_F, 3),
         Some("ls") => ("ls", "", 0),
         Some("answer") => ("answer", "--inbox --pane", 0),
@@ -450,10 +459,14 @@ pub fn cli(
         (BTreeMap::new(), false, false, None, None, 1);
     while let Some(arg) = args.get(i) {
         match arg.as_str() {
+            "-h" | "--help" => return help(),
             a if val_f.contains(&a) => {
                 i += 1;
                 let k = *val_f.iter().find(|&&f| f == a).unwrap();
-                let v = args.get(i).ok_or_else(|| (2, format!("{k} needs value")))?;
+                let v = args
+                    .get(i)
+                    .filter(|v| *v != "--")
+                    .ok_or_else(|| (2, format!("{k} needs value")))?;
                 vals.insert(k, v.clone());
             }
             "--json" => json = true,
@@ -662,6 +675,89 @@ mod tests {
     }
 
     #[test]
+    fn list_orders_by_creation_then_numeric_id_and_handles_clock_rollback() {
+        let d = tempfile::tempdir().unwrap();
+        let sf = d.path().join("s/a");
+        let r = ask(&sf, "b", "a", Some(&d.path().join("I")), Kind::Request, 100).unwrap();
+        let mut records = [r.clone(), r.clone(), r.clone()];
+        for (row, id) in records[1..].iter_mut().zip(["10", "2"]) {
+            row.id = id.into();
+            row.created = utc(90);
+        }
+        write_jsonl(&store(&sf, "requests.jsonl"), &records).unwrap();
+        let rows = list_asks(&sf, 99, 1, false, false).unwrap();
+        let ids: Vec<_> = rows.iter().map(|(r, _, _)| r.id.as_str()).collect();
+        assert_eq!(ids, ["2", "10", "1"]);
+        assert_eq!((rows[2].1, rows[2].2), (0, false));
+        let done = ans(&sf, &["nudge"], "ok", &[], 98, ok).unwrap();
+        assert_eq!(done.answered, Some(r.created));
+    }
+
+    #[test]
+    fn append_preserves_non_utf8_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("I");
+        let mut want = b"\xff\n- 1970-01-01T00:00:00Z lead [ask:11]: ok\n".to_vec();
+        fs::write(&p, &want).unwrap();
+        append_inbox_at(open_inbox(&p).unwrap(), "1", "ok", &utc(0), || ()).unwrap();
+        want.extend_from_slice(b"- 1970-01-01T00:00:00Z lead [ask:1]: ok\n");
+        assert_eq!(fs::read(&p).unwrap(), want);
+    }
+
+    #[test]
+    fn quoted_record_does_not_hide_answer_or_duplicate_on_retry() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("I");
+        let send = |id, body, t| {
+            append_inbox_at(open_inbox(&p).unwrap(), id, body, &utc(t), || ()).unwrap()
+        };
+        let quote = "see\r\n- 1970-01-01T00:00:01Z lead [ask:2]: ok";
+        send("1", quote, 0);
+        let first =
+            "- 1970-01-01T00:00:00Z lead [ask:1]: see  - 1970-01-01T00:00:01Z lead [ask:2]: ok\n";
+        assert_eq!(rd(&p), first);
+        send("1", quote, 1);
+        assert_eq!(rd(&p), first);
+        send("2", "ok", 2);
+        let both = format!("{first}- {} lead [ask:2]: ok\n", utc(2));
+        assert_eq!(rd(&p), both);
+        send("2", "ok", 3);
+        assert_eq!(rd(&p), both);
+    }
+
+    #[test]
+    fn retry_recognizes_crlf_and_unterminated_records() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("I");
+        for end in ["\r\n", ""] {
+            let record = format!("- {} lead [ask:1]: ok{end}", utc(0));
+            fs::write(&p, &record).unwrap();
+            append_inbox_at(open_inbox(&p).unwrap(), "1", "ok", &utc(1), || ()).unwrap();
+            assert_eq!(rd(&p), record);
+        }
+        let spaced = format!("- {} lead [ask:1]: ok \n", utc(0));
+        fs::write(&p, &spaced).unwrap();
+        append_inbox_at(open_inbox(&p).unwrap(), "1", "ok", &utc(1), || ()).unwrap();
+        assert_eq!(rd(&p), format!("{spaced}- {} lead [ask:1]: ok\n", utc(1)));
+    }
+
+    #[test]
+    fn separate_unfinished_lines_even_after_an_external_append() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("I");
+        for (seed, extra) in [("seed", ""), ("seed\n", "external")] {
+            fs::write(&p, seed).unwrap();
+            append_inbox_at(open_inbox(&p).unwrap(), "1", "ok", &utc(0), || {
+                let mut w = fs::OpenOptions::new().append(true).open(&p).unwrap();
+                w.write_all(extra.as_bytes()).unwrap();
+            })
+            .unwrap();
+            let want = format!("{seed}{extra}\n- {} lead [ask:1]: ok\n", utc(0));
+            assert_eq!(rd(&p), want);
+        }
+    }
+
+    #[test]
     fn alarm_boundary_and_answered_exclusion() {
         let d = tempfile::tempdir().unwrap();
         let p = d.path();
@@ -846,8 +942,14 @@ mod tests {
     #[test]
     fn cli_parses_flags_and_rejects_bad_usage_before_loading_config() {
         let no_load = || -> Result<Config, Failure> { panic!("config must not be loaded") };
-        assert_eq!(cli(&args("--help"), "rota", &no_load), Ok(0));
-        assert_eq!(cli(&args("ls --help"), "rota", &no_load), Ok(0));
+        for help in ["--help", "ls --help", "ask --help", "answer 1 -h"] {
+            assert_eq!(cli(&args(help), "rota", &no_load), Ok(0));
+        }
+        let missing = args("ask --bead b --agent a --kind REQUEST --rec -- -h text");
+        assert_eq!(
+            cli(&missing, "rota", &no_load),
+            Err((2, "--rec needs value".into()))
+        );
         for bad in [
             "",
             "bogus",
