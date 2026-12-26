@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Terminals now survive supervisor connection setup and read failures on Linux
+  and macOS, and disconnects during replies on macOS (`eon-kt6zd`).
 - A large paste into a busy program no longer ends the terminal when the program
   asks for a color or a status at the same moment (`eon-vdiok`).
 

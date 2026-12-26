@@ -104,7 +104,7 @@ pub(crate) struct Owner {
     pub(crate) listener: Listener,
     record: RecordGuard,
     pub(crate) identity: LiveIdentity,
-    pub(crate) incoming: Option<UnixStream>,
+    pub(crate) incoming: Option<(UnixStream, u32)>,
     pub(crate) connection: Option<Connection>,
 }
 
@@ -195,15 +195,30 @@ impl Prepared {
 impl Owner {
     /// Accepts one waiting management connection for Bend to admit.
     pub(crate) fn accept(&mut self) -> io::Result<Option<Event>> {
-        match self.listener.listener.accept() {
+        let accepted = self.listener.listener.accept();
+        #[cfg(test)]
+        let accepted = accepted.and_then(|peer| tests::inject("accept").map(|()| peer));
+        match accepted {
             Ok((stream, _)) => {
-                self.incoming = Some(stream);
+                // A failed setup must not leave Bend negotiating with a vanished peer.
+                let uid = stream
+                    .set_nonblocking(true)
+                    .and_then(|()| platform::peer_uid(&stream));
+                #[cfg(test)]
+                let uid =
+                    tests::inject(self.connection.as_ref().map_or("uid", |_| "busy")).and(uid);
+                let Ok(uid) = uid else {
+                    return Ok(None);
+                };
+                self.incoming = Some((stream, uid));
                 Ok(Some(Event::Connect))
             }
             Err(error)
                 if matches!(
                     error.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    io::ErrorKind::WouldBlock
+                        | io::ErrorKind::Interrupted
+                        | io::ErrorKind::ConnectionAborted
                 ) =>
             {
                 Ok(None)
@@ -214,12 +229,11 @@ impl Owner {
 
     /// Admits the waiting connection under the negotiation bound.
     pub(crate) fn admit(&mut self) -> io::Result<()> {
-        let stream = self.incoming.take().ok_or_else(|| errno(libc::EPROTO))?;
-        stream.set_nonblocking(true)?;
+        let (stream, peer_uid) = self.incoming.take().ok_or_else(|| errno(libc::EPROTO))?;
         let mut deadline = Timer::default();
         deadline.set(Some(NEGOTIATION_MS));
         self.connection = Some(Connection {
-            peer_uid: platform::peer_uid(&stream)?,
+            peer_uid,
             stream,
             input: Vec::new(),
             output: Vec::new(),
@@ -239,8 +253,7 @@ impl Owner {
 
     /// Answers the waiting connection Busy, if it takes it now, and closes it.
     pub(crate) fn busy(&mut self) -> io::Result<()> {
-        if let Some(mut stream) = self.incoming.take() {
-            stream.set_nonblocking(true)?;
+        if let Some((mut stream, _)) = self.incoming.take() {
             let busy = encode(&ServerMessage::Busy)?;
             let _ = stream.write(&busy);
         }
@@ -294,15 +307,12 @@ impl Owner {
         }
         connection.input.resize(start + remaining, 0);
         let read = connection.stream.read(&mut connection.input[start..]);
+        #[cfg(test)]
+        let read = tests::inject("read").and(read);
         connection
             .input
             .truncate(start + read.as_ref().map_or(0, |read| *read));
         match read {
-            Ok(0) => {
-                self.connection = None;
-                return Ok(Some(Ok(Event::Gone)));
-            }
-            Ok(_) => {}
             Err(error)
                 if matches!(
                     error.kind(),
@@ -311,11 +321,11 @@ impl Owner {
             {
                 return Ok(None);
             }
-            Err(error) if crate::socket::peer_disconnected(&error) => {
+            Ok(0) | Err(_) => {
                 self.connection = None;
                 return Ok(Some(Ok(Event::Gone)));
             }
-            Err(error) => return Err(error),
+            Ok(_) => {}
         }
         let length = match protocol::client_message_len(&connection.input) {
             Ok(Some(length)) => length,
@@ -573,16 +583,18 @@ impl Owner {
             return Ok(None);
         };
         while connection.written < connection.output.len() {
-            match connection
-                .stream
-                .write(&connection.output[connection.written..])
-            {
-                Ok(0) => break,
-                Ok(written) => connection.written += written,
+            let mut write = || {
+                connection
+                    .stream
+                    .write(&connection.output[connection.written..])
+            };
+            #[cfg(test)]
+            let mut write = || tests::inject("write").and_then(|()| write());
+            match write() {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-                Err(error) if crate::socket::peer_disconnected(&error) => break,
-                Err(error) => return Err(error),
+                Ok(0) | Err(_) => break,
+                Ok(written) => connection.written += written,
             }
         }
         if connection.written == connection.output.len() {
@@ -952,10 +964,146 @@ mod tests {
     use crate::test_support::{TestDir, code};
 
     thread_local! {
+        static FAULT: std::cell::Cell<Option<(&'static str, i32)>> = const { std::cell::Cell::new(None) };
         pub(super) static BEFORE_OPEN: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
         pub(super) static BEFORE_LOCK: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
         static RACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static PUBLISHED: std::cell::Cell<Option<io::Result<RecordGuard>>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn inject(site: &str) -> io::Result<()> {
+        if let Some((target, error)) = FAULT.get()
+            && target == site
+        {
+            FAULT.set(None);
+            return Err(errno(error));
+        }
+        Ok(())
+    }
+
+    fn replace_peer(dir: &Path, fatal: bool, contender: bool) -> io::Result<()> {
+        use libc::{ECONNRESET, ENOTCONN, EPIPE, EPROTOTYPE};
+        let bound = Duration::from_secs(5);
+        let record = dir.join("s.record");
+        eon_test_support::poll_until("child and record", bound, |_| {
+            (dir.join("ready").exists() && record.exists())
+                .then_some(())
+                .ok_or("starting")
+        })?;
+        let Record::Live(identity) = protocol::decode_record(&fs::read(&record)?).unwrap() else {
+            panic!("expected live run");
+        };
+        let request = protocol::encode_client_message(&ClientMessage::Acquire {
+            expected: identity.clone(),
+            record: record_identity(&record)?,
+        })
+        .unwrap();
+        let connect = || -> io::Result<UnixStream> {
+            let peer = UnixStream::connect(OsStr::from_bytes(&identity.management.path))?;
+            // macOS can refuse socket options once Orbit has closed the connection.
+            for set in [UnixStream::set_read_timeout, UnixStream::set_write_timeout] {
+                eon_process::socket::bound_io(&peer, set(&peer, Some(bound)))?;
+            }
+            Ok(peer)
+        };
+        let expect = |peer: &mut UnixStream, message| {
+            let expected = encode(&message).unwrap();
+            let mut reply = vec![0; expected.len()];
+            peer.read_exact(&mut reply)
+                .unwrap_or_else(|e| panic!("expected {message:?}: {e}"));
+            assert_eq!(reply, expected);
+        };
+        let acquire = || -> io::Result<UnixStream> {
+            let mut peer = connect()?;
+            peer.write_all(&request)?;
+            expect(&mut peer, ServerMessage::Lease(identity.clone()));
+            Ok(peer)
+        };
+        let holder = contender.then(acquire).transpose()?;
+        let mut first = connect()?;
+        let closed = [ECONNRESET, EPIPE, EPROTOTYPE, ENOTCONN];
+        let loss = first
+            .write_all(&request)
+            .and_then(|()| first.read(&mut [0]));
+        match loss {
+            Ok(0) => {}
+            Err(e) if e.raw_os_error().is_some_and(|n| closed.contains(&n)) => {}
+            other => panic!("expected first peer loss, got {other:?}"),
+        }
+        if fatal {
+            return Ok(());
+        }
+        if let Some(mut holder) = holder {
+            holder.write_all(&protocol::encode_client_message(&ClientMessage::Status).unwrap())?;
+            expect(&mut holder, ServerMessage::Status(identity.clone()));
+            expect(&mut connect()?, ServerMessage::Busy);
+        } else {
+            acquire()?;
+        }
+        fs::write(dir.join("release"), [])
+    }
+
+    fn peer_fault(site: &'static str, error: i32) {
+        use std::ffi::OsString;
+        eon_test_support::require_test_sandbox();
+        let _guard = crate::test_support::FORK_AND_SOCKET_TEST.lock().unwrap();
+        let dir = TestDir::new();
+        let child = r#": > "$1"
+            i=0
+            until [ -f "$2" ]; do
+                i=$((i+1))
+                [ "$i" -lt 500 ] || exit 1
+                sleep 0.02
+            done
+            exit 37"#;
+        let mut args: Vec<OsString> = vec!["serve".into(), dir.join("s").into()];
+        args.extend(["--management-v11", "terminal-2", "run-2", "component-2"].map(OsString::from));
+        args.extend(["--", "sh", "-c", child, "sh"].map(OsString::from));
+        args.extend(["ready", "release"].map(|name| dir.join(name).into_os_string()));
+        let fatal = error == libc::EMFILE;
+        std::thread::scope(|scope| {
+            let client = scope.spawn(|| replace_peer(&dir, fatal, site == "busy"));
+            FAULT.set(Some((site, error)));
+            let result = crate::host::run(Path::new(env!("ORBIT_BUILT_WORKER")), &args);
+            assert_eq!(FAULT.take(), None, "{result:?}");
+            assert!(fatal || result.is_ok(), "{result:?}");
+            client.join().unwrap().unwrap();
+            if fatal {
+                assert_eq!(code(result), Some(libc::EMFILE));
+            } else {
+                assert_eq!(result.unwrap(), 37);
+            }
+        });
+    }
+
+    #[test]
+    fn aborted_accept_preserves_terminal() {
+        peer_fault("accept", libc::ECONNABORTED);
+    }
+
+    #[test]
+    fn listener_exhaustion_ends_host() {
+        peer_fault("accept", libc::EMFILE);
+    }
+
+    #[test]
+    fn lost_peer_uid_preserves_terminal() {
+        peer_fault("uid", libc::ENOTCONN);
+    }
+
+    #[test]
+    fn failed_contender_uid_keeps_lease() {
+        peer_fault("busy", libc::ENOTCONN);
+    }
+
+    #[test]
+    fn failed_management_read_preserves_terminal() {
+        peer_fault("read", libc::EIO);
+    }
+
+    #[test]
+    fn lost_lease_reply_preserves_terminal() {
+        peer_fault("write", libc::EPROTOTYPE);
     }
 
     pub(super) fn race_publication(path: &Path) {

@@ -272,7 +272,10 @@ publishing; either directory check alone suffices.
 
 ## Management lease
 
-The management socket takes one connection at a time. Bend decides every
+On the management socket, Orbit drops aborted accepts and connections whose
+setup or UID lookup fails before Bend sees them. `WouldBlock` and `Interrupted`
+defer accept. Other accept errors end the host. A nontransient read or write
+error ends only that connection. For peers that pass setup, Bend decides every
 answer with the pure policy in [src/management.bend](../src/management.bend): a
 connection is admitted only while no other holds the slot and gets Busy
 otherwise; it must acquire the lease within one second; Acquire is granted only
@@ -352,6 +355,12 @@ the child's run and recording a name during negotiation each made the proof
 fail, through the [management law](#management-law) and the audit. So did ending the lease at a
 declined request and refusing a request that does not decode under the lease
 as before, both of which the management law caught.
+
+The four `_preserves_terminal` tests fail without the fix. They check child
+survival and lease replacement after an aborted accept, failed UID lookup,
+failed read or lost Lease reply (`EPROTOTYPE`).
+`failed_contender_uid_keeps_lease` checks the holder's Status and a later Busy.
+`listener_exhaustion_ends_host` checks that `EMFILE` at accept remains fatal.
 
 The real-PTY management-lease check refuses a wrong identity, holds the slot
 with a silent connection so a contender is Busy until the one-second bound
