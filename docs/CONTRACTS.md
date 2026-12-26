@@ -693,6 +693,7 @@ names its socket. CLI JSON names a session `session` and a terminal
   Amended on 2026-12-01 (approved by eon-desk, item 14) by `eon-28737`: continuous Stack fill.
   Amended on 2026-12-01 (approved by eon-desk, item 1) by `eon-grp8v`: current EONW for pickers, sideways pane moves and column close.
   Amended on 2026-12-11 (direction approved by Lucca on 2026-12-06, Rex API comparison, exact text approved under the owner's delegation on 2026-12-11) by `eon-tlam2`: Stop hints name a full typed window.
+  Amended on 2026-12-22 (exact text approved by eon-desk) by `eon-rljvg`: the detach notice also covers an unclean end of Venus and a Reload that leaves no window. It then gives `eon window attach` in both namespaces and names `eon report`.
   Amended on 2026-12-23 (approved by eon-desk) by `eon-7cf0y.20`: detaching does not promise that terminals outlive a logout.
   Estimated shared Rust LOC: Child B, +362 production / +288 test.
   Typed hint proof remains open.
@@ -890,12 +891,29 @@ names its socket. CLI JSON names a session `session` and a terminal
     does (VEN-C14). Detaching keeps Eon from stopping the terminals. Whether
     they outlive a logout depends on the system, and Eon does not promise it
     (EON-C15).
-    Each time a full-Eon window detaches this way, its supervisor sends one
-    non-activating desktop notification titled "Eon window NAME is still
+    The supervisor of a full-Eon window sends one non-activating desktop
+    notification, the detach notice, each time it sees its admitted Venus end,
+    or a Reload that retired the previous Venus ends in
+    `reload-rollback-failed` (EON-C11), if the window is not stopping and, as
+    its supervisor last observed, still has a live terminal, a picker's
+    included. In the rules for this notice, here and in other contracts, a
+    detach is such an event. The notice is titled "Eon window NAME is still
     running", NAME being the window's EON-C23 name. Its body says how many
     live terminals keep running, counted as EON-C23's `this` terminals, and
-    how to return: "Open Eon to return." in the default namespace, or "Run
-    `eon window attach ID` to return." in an independent window. When the
+    how to return. When that count is 0, only pickers are left, and the body
+    says "A picker still runs." instead. After a clean end, the way back is
+    "Open Eon to return." in the default namespace, or "Run `eon window attach
+    ID` to return." in an independent window, ID being its full EON-C23 window
+    ID. After an unclean end (a nonzero exit or a signal) or such a Reload, it
+    is that command in both namespaces, and the body names `eon report`, run
+    in that window, for its log. In the default namespace, ID is then `w-g1-`
+    and the first 8 hex digits of the lifetime ID, a prefix under EON-C23.
+    When supervisors of two builds run in one independent window, attach
+    follows EON-C23: it can bring back the other build's window or refuse as
+    ambiguous. The lost window's terminals keep running, and the same command
+    run with its own build's `eon` brings it back. If
+    attach refuses that prefix as ambiguous, the person runs it with the ID
+    that the refusal lists beside the window's name. When the
     notification service advertises the `actions` capability, the
     notification offers Quit; otherwise its body ends "Run `eon window stop ID`
     to stop it.", with the full typed EON-C23 ID of the independent window or
@@ -921,8 +939,10 @@ names its socket. CLI JSON names a session `session` and a terminal
     replaces the notification. Ending the window closes it as a best effort,
     waiting at most 500 ms. A missing or failing notification service sends
     nothing and does not delay the detach, and a later detach tries again. A
-    Venus crash sends none, nor does a detach while the supervisor is
-    stopping. Linux only; on macOS a detach sends no notification.
+    Venus that fails admission sends none, except through such a failed
+    Reload. A Venus that Reload retires sends none. A Venus carried through an
+    in-place Update sends none until `eon-t3fyd` adds it. Linux only; on macOS
+    a detach sends no notification.
     When dispatched under VEN-C8, Alt+Shift+Q quits the window. Venus
     sends the Stop that `eon quit` uses
     (EON-C11) for the window's generation, which ends every session, and
@@ -1192,6 +1212,19 @@ names its socket. CLI JSON names a session `session` and a terminal
     Alt+Shift+Q and Enter ended the window. The session had no notification
     daemon, so whether quitting sends a desktop notification was not
     observed.
+  - **Detach notice after an unclean end (`eon-rljvg`, whose commit is its
+    revision):** `every_venus_end_sends_one_notice_unless_the_window_stops`,
+    `a_detach_that_ends_the_last_picker_sends_no_notice`,
+    `a_failed_reload_sends_a_lone_pickers_notice_until_the_window_ends`,
+    `a_killed_windows_notice_names_the_id_that_attaches_to_it` and
+    `notice_names_the_window_counts_terminals_and_falls_back_to_targeted_stop`
+    pass, as does the whole `eon-test`. Installed observation:
+    `/nix/store/c8gv89pzjfwipg1zkxl8ry6vg5kmwy6d-eon-0.2.0`, x86_64 Linux,
+    private headless Sway at 1280×800, with mako 1.11.0 each SIGKILL of Venus,
+    in an independent and in a default window, gave one uncut notice, its
+    command brought the same window back with its terminal still running, and
+    the notice closed. When the private display itself ended, a recorder got
+    one notice and the terminal kept running.
   - **Current source checks:** Runtime covers independent pending Files pairs,
     exact pane close, label precedence, and observer release. VEN-C8 lists
     the Reserved Stop, column and zoom checks and the corner-opacity gap.
@@ -1326,6 +1359,7 @@ names its socket. CLI JSON names a session `session` and a terminal
   `notice_names_the_window_counts_terminals_and_falls_back_to_targeted_stop`
   and `failed_stop_names_the_exact_window_to_retry`. The v52 parser must
   refuse an old bare hint and accept a full typed hint.
+  Detach notice (`eon-rljvg`): a real logout on COSMIC, GNOME and KDE Plasma is not observed.
 
 ## EON-C9 — Managed shell environment
 

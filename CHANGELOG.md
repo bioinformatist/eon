@@ -10,6 +10,11 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- On Linux, the notice that terminals still run now also comes when the Eon
+  window crashed or was killed, or when a failed Reload left no window, but not
+  yet for a window carried through an in-place update. It gives
+  the `eon window attach` command that brings the window back and names
+  `eon report`. When only a picker is left, it says so (`eon-rljvg`, EON-C8).
 - Screen readers can now identify the open popup by name, even when its
   program has no title or the Hide button is hidden (`eon-5mikh`, VEN-C18).
 - When a terminal closes while Eon waits for an earlier reply, `eon pane send`,

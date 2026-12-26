@@ -1698,5 +1698,14 @@ mod tests {
         );
         assert_eq!(match_id("w-1a2b9", &ids, &aliases), Match::One(2));
         assert_eq!(match_id("w-ffff", &ids, &aliases), Match::None);
+        // The detach notice types a lifetime's first 8 digits (EON-C8).
+        assert_eq!(match_id(&own[..13], &ids, &aliases), Match::One(0));
+        let other = format!("w-g1-1a2b3c4d{}", "1".repeat(24));
+        let (ids, aliases) = (["w-default", &other], [Some(own.as_str()), None]);
+        let both = Match::Several(vec![0, 1]);
+        assert_eq!(match_id(&own[..13], &ids, &aliases), both);
+        assert_eq!(match_id(&own[..14], &ids, &aliases), Match::One(0));
+        assert_eq!(match_id(&other[..14], &ids, &aliases), Match::One(1));
+        assert_eq!(match_id("w-default", &ids, &aliases), Match::One(0));
     }
 }

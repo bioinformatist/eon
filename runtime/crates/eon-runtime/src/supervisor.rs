@@ -2600,6 +2600,16 @@ impl SupervisorState {
             .map(|this| notification::NoticeWindow::new(&this))
     }
 
+    /// Shows the detach notice while a terminal or picker still runs (EON-C8).
+    fn show_detach_notice(&mut self, unclean: bool) {
+        if self.sessions.iter().any(|session| !session.is_finished())
+            && let Some(mut window) = self.notice_window()
+        {
+            window.unclean = unclean;
+            self.notices.show(window, &self.application_id, &self.log);
+        }
+    }
+
     /// Native focus is Venus-owned; topology and liveness remain Runtime-owned.
     fn keyboard_focus(&self) -> Focus {
         let native = self
@@ -4139,14 +4149,7 @@ fn reap_presentation(
     if state.stopping.is_none() {
         // Dismissing a pending pair starts its tab's first terminal.
         dismiss_pending_pairs(state, inputs, config);
-        // Full Eon's clean exit is a detach; a crash is not (EON-C8).
-        if status.success()
-            && let Some(window) = state.notice_window()
-        {
-            state
-                .notices
-                .show(window, &state.application_id, &state.log);
-        }
+        state.show_detach_notice(!status.success());
     }
     Ok(true)
 }
@@ -4288,6 +4291,7 @@ fn reload_presentation(
             }
         }
     }
+    state.show_detach_notice(true);
     Err(failure(
         "reload-rollback-failed",
         format!(
@@ -9426,6 +9430,10 @@ mod tests {
         let (mut focus, control) = attach_reporting_venus(&mut fixture.state);
         fixture.state.venus.as_mut().unwrap().executable = inputs.venus.clone();
         focus.write_all(&focus_frame(true)).unwrap();
+        let (notices, _events, notice) = Notices::record_events();
+        fixture.state.notices = notices;
+        let mut expected = fixture.state.notice_window().unwrap();
+        expected.unclean = true;
         let before = fixture.state.workspaces.as_ref().unwrap().snapshot();
         let run = fixture.state.sessions[0].run_id().to_owned();
         let host_pid = orbit_pid(&fixture.state.sessions[0]);
@@ -9462,6 +9470,7 @@ mod tests {
         assert!(
             matches!(response, super::ControlResponse::Lifecycle(eon_workspace_protocol::v52::LifecycleResponse::Runtime(info)) if info.venus.as_deref() == newer.to_str())
         );
+        assert_eq!(notice(), Some(NoticeCommand::Close));
         let failed = super::reload_presentation(
             &mut fixture.state,
             &inputs,
@@ -9489,6 +9498,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(failed.code, "reload-presentation-failed");
         assert_eq!(fixture.state.venus_path.as_ref(), Some(&inputs.venus));
+        assert_eq!(notice(), None);
         fs::remove_file(&inputs.venus).unwrap();
         let failed = super::reload_presentation(
             &mut fixture.state,
@@ -9499,6 +9509,8 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(failed.code, "reload-rollback-failed");
+        assert_eq!(notice(), Some(NoticeCommand::Show(expected)));
+        assert_eq!(notice(), None);
         assert!(fixture.state.venus.is_none());
         assert_eq!(fixture.state.sessions[0].run_id(), run);
         assert_eq!(orbit_pid(&fixture.state.sessions[0]), host_pid);
@@ -11325,15 +11337,14 @@ mod tests {
         drop(state);
     }
 
+    /// A window whose one pane is a real Orbit run.
     #[cfg(target_os = "linux")]
-    #[test]
-    fn attaching_an_already_presented_window_retries_notice_close() {
-        let root = temporary_directory();
+    fn running_window(root: &Path) -> (SupervisorState, crate::Inputs) {
         let inputs = crate::fixtures::inputs();
-        let session = leased_orbit(&root, "exec sleep 30");
+        let session = leased_orbit(root, "exec sleep 30");
         let workspace = WorkspaceSet::with_recovered_sessions(
-            root.clone(),
-            root.clone(),
+            root.to_owned(),
+            root.to_owned(),
             None,
             vec![(
                 1,
@@ -11345,7 +11356,17 @@ mod tests {
             inputs.defaults.popups.clone(),
         )
         .unwrap();
-        let mut state = admission_state(&root, Some(workspace), vec![session]);
+        (
+            admission_state(root, Some(workspace), vec![session]),
+            inputs,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn attaching_an_already_presented_window_retries_notice_close() {
+        let root = temporary_directory();
+        let (mut state, inputs) = running_window(&root);
         let mut command = Command::new("/bin/sh");
         command.args(["-c", "exec cat >/dev/null"]);
         let venus = super::PresentationProcess::start(
@@ -11453,7 +11474,7 @@ mod tests {
 
     #[test]
     fn present_reopens_if_venus_exits_before_control_write() {
-        for (exit_code, fail_admission) in [(0, false), (1, false), (0, true)] {
+        for (exit_code, fail_admission) in [(0, false), (1, false), (0, true), (1, true)] {
             exercise_present_write_failure(Some(exit_code), fail_admission);
         }
     }
@@ -11530,7 +11551,9 @@ mod tests {
         let (take_notice, expected_window) = {
             let (notices, _, take) = Notices::record_events();
             state.notices = notices;
-            (take, state.notice_window().unwrap())
+            let mut window = state.notice_window().unwrap();
+            window.unclean = !clean_exit;
+            (take, window)
         };
 
         peer.write_all(&management::encode_server_message(&ServerMessage::Allowed).unwrap())
@@ -11612,7 +11635,7 @@ mod tests {
         }
         #[cfg(target_os = "linux")]
         {
-            if clean_exit {
+            if exit_code.is_some() {
                 assert_eq!(take_notice(), Some(NoticeCommand::Show(expected_window)));
             }
             if exit_code.is_some() && !fail_admission {
@@ -11624,8 +11647,13 @@ mod tests {
 
     /// An already-exited `PresentationProcess` whose child has completed cleanly.
     fn exited_venus(log: &std::sync::Arc<DiagnosticLog>) -> super::PresentationProcess {
+        ended_venus("exit 0", log)
+    }
+
+    /// An already-ended `PresentationProcess` whose shell ran `end`.
+    fn ended_venus(end: &str, log: &std::sync::Arc<DiagnosticLog>) -> super::PresentationProcess {
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", "exit 0"]);
+        command.args(["-c", end]);
         let mut venus = super::PresentationProcess::start(
             command,
             false,
@@ -11681,6 +11709,180 @@ mod tests {
         assert_eq!(tab.selected_popup, None);
         assert_eq!(after.live_terminals, Some(2));
         assert_eq!(shown, Some(expected));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn every_venus_end_sends_one_notice_unless_the_window_stops() {
+        for (end, unclean, stopping) in [
+            ("exit 0", false, None),
+            ("exit 1", true, None),
+            ("kill -KILL $$", true, None),
+            ("exit 1", true, Some(StopReason::StopRequired)),
+        ] {
+            let root = TempDir::new();
+            let (mut state, _peer, _) = leased_window(&root);
+            let (notices, _events, commands) = Notices::record_events();
+            state.notices = notices;
+            state.venus = Some(ended_venus(end, &state.log));
+            state.stopping = stopping;
+            let mut expected = state.notice_window().unwrap();
+            expected.unclean = unclean;
+            let inputs = crate::fixtures::inputs();
+            assert!(super::reap_presentation(&mut state, &inputs, &root).unwrap());
+            let shown = stopping.is_none().then_some(NoticeCommand::Show(expected));
+            assert_eq!(commands(), shown, "{end}");
+            assert_eq!(commands(), None, "{end}");
+        }
+    }
+
+    /// The pending tab cannot start its terminal, so closing its picker leaves none.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_detach_that_ends_the_last_picker_sends_no_notice() {
+        for retained in [false, true] {
+            let (root, pair_root) = (TempDir::private(), TempDir::new());
+            let (mut state, mut inputs) = pending_window(&root, &pair_root);
+            inputs.orbit = root.join("missing-orbit");
+            let _input = retained.then(|| {
+                let (starts, input, ..) = sessions::tests::retained_start(&root, false);
+                state.failed_starts = starts;
+                input
+            });
+            let (notices, _events, commands) = Notices::record_events();
+            state.notices = notices;
+            state.venus = Some(exited_venus(&state.log));
+            assert!(super::reap_presentation(&mut state, &inputs, &root).unwrap());
+            assert_eq!(commands(), None, "retained={retained}");
+            assert_eq!(state.failed_starts.running(), retained);
+        }
+    }
+
+    /// A picker that already ended unseen still counts, until the window's end
+    /// closes the notice.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_reload_sends_a_lone_pickers_notice_until_the_window_ends() {
+        use std::io::Write;
+        for ended_unseen in [false, true] {
+            let (root, pair_root) = (TempDir::private(), TempDir::new());
+            let (mut state, mut inputs) = pending_window(&root, &pair_root);
+            (inputs.orbit, inputs.venus) = (root.join("missing-orbit"), root.join("missing-venus"));
+            fs::write(root.join("config.toml"), "").unwrap();
+            let (mut focus, _) = attach_reporting_venus(&mut state);
+            state.venus.as_mut().unwrap().executable = inputs.venus.clone();
+            focus.write_all(&focus_frame(true)).unwrap();
+            let (notices, _events, commands) = Notices::record_events();
+            state.notices = notices;
+            let mut expected = state.notice_window().unwrap();
+            expected.unclean = true;
+            assert_eq!(state.this_window().unwrap().live_terminals, Some(0));
+            let orbit = orbit_pid(&state.sessions[0]);
+            let record = sessions::tests::record(&state.sessions[0]).to_path_buf();
+            let end_picker = || {
+                kill_orbit_worker(orbit);
+                wait_until("picker ended", Duration::from_secs(5), || !record.exists());
+            };
+            if ended_unseen {
+                end_picker();
+            }
+            let failed =
+                super::reload_presentation(&mut state, &inputs, &root, &root, &inputs.venus);
+            assert_eq!(failed.unwrap_err().code, "reload-rollback-failed");
+            assert_eq!(commands(), Some(NoticeCommand::Show(expected)));
+            assert_eq!(commands(), None);
+            if !ended_unseen {
+                end_picker();
+            }
+            let runtime = root.join("g").join(ADMISSION_GENERATION);
+            fs::create_dir_all(&runtime).unwrap();
+            let control = crate::control::ControlListener::bind(&runtime.join("eon.sock")).unwrap();
+            let lock = super::lock_supervisor_lifecycle(&root.join("l")).unwrap();
+            let (log, mode) = (std::sync::Arc::clone(&state.log), LaunchMode::Workspace);
+            let g = ADMISSION_GENERATION;
+            super::service(
+                &inputs, &root, &lock, &root, &runtime, g, mode, &log, state, control, None, None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(commands(), Some(NoticeCommand::Close));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_killed_windows_notice_names_the_id_that_attaches_to_it() {
+        use crate::{control::ControlListener, notification::notice_text, windows};
+        use std::ffi::OsStr;
+        const ROOT: &str = "EON_TEST_KILLED_WINDOW_DIR";
+        let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) else {
+            let root = TempDir::private();
+            let name =
+                "supervisor::tests::a_killed_windows_notice_names_the_id_that_attaches_to_it";
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("EON_RUNTIME_DIR", &root)
+                .env(ROOT, &root)
+                .output()
+                .unwrap();
+            let ran = String::from_utf8_lossy(&out.stdout).contains("1 passed");
+            assert!(out.status.success() && ran, "{out:?}");
+            return;
+        };
+        let (mut state, mut inputs) = running_window(&root);
+        inputs.venus = root.join("venus");
+        script(&inputs.venus, ADMITTED_VENUS);
+        let g = current_generation(&inputs).unwrap();
+        let runtime = root.join("generations").join(&g);
+        prepare_runtime(&runtime).unwrap();
+        super::record_launcher(&inputs, &runtime).unwrap();
+        let lock = super::supervisor_lock_path(&root, &g);
+        let lock = super::lock_supervisor_lifecycle(&lock).unwrap();
+        let control = ControlListener::bind(&runtime.join("eon.sock")).unwrap();
+        (state.created_build, state.active_build) = (g.clone(), g.clone());
+        state.component_generation = g.clone();
+        let (notices, _events, commands) = Notices::record_events();
+        state.notices = notices;
+        let _venus = attach_reporting_venus(&mut state);
+        let venus = Pid::from_child(&state.venus.as_ref().unwrap().child);
+        let (log, mode) = (std::sync::Arc::clone(&state.log), LaunchMode::Workspace);
+        std::thread::scope(|scope| {
+            let inputs = &inputs;
+            let client = scope.spawn(move || {
+                kill_process(venus, Signal::KILL).unwrap();
+                let next = || {
+                    (0..500).find_map(|_| {
+                        std::thread::sleep(Duration::from_millis(10));
+                        commands()
+                    })
+                };
+                let body = match next() {
+                    Some(NoticeCommand::Show(window)) => notice_text(&window, true).1,
+                    other => format!("{other:?}"),
+                };
+                let id = body.split(['`', ' ']).find(|word| word.starts_with("w-"));
+                let attached = id.map(|id| windows::attach_window(inputs, Some(OsStr::new(id))));
+                let closed = next();
+                // The service ends before any assertion can fail.
+                windows::stop_window(inputs, OsStr::new("w-default"), None, true).unwrap();
+                (body, attached, closed)
+            });
+            super::service(
+                inputs, &root, &lock, &root, &runtime, &g, mode, &log, state, control, None, None,
+                None,
+            )
+            .unwrap();
+            let (body, attached, closed) = client.join().unwrap();
+            let id = &g[..11];
+            assert_eq!(
+                body,
+                format!(
+                    "1 terminal still runs. Run `eon window attach w-{id}` to return. Log: `eon report` there."
+                )
+            );
+            assert!(matches!(attached, Some(Ok(0))), "{attached:?}");
+            assert_eq!(closed, Some(NoticeCommand::Close));
+        });
     }
 
     #[cfg(target_os = "linux")]

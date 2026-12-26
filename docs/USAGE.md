@@ -296,8 +296,14 @@ close button or, on macOS, Command+Q, quits it as Alt+Shift+Q does (see
 running instead, press Alt+Shift+D: it detaches the desktop without asking. Each time, on Linux, Eon shows a desktop
 notification naming the window and how many terminals still run, with a Quit
 button where the desktop supports notification actions. Quit asks first and
-then stops them. An eonbase window has no Quit, so closing it detaches; so does
-closing a window whose supervisor does not answer, or that failed to stop.
+then stops them. The same notification comes when the window crashed or was
+killed, or when a failed Reload left no window, but not yet for a window
+carried through an in-place update. It then gives the
+`eon window attach` command that brings the window back. If Eon says that its
+short `w-g1-` ID starts the IDs of several windows, use the full ID from
+`eon window ls --json`. Run `eon report` in
+that window to find its log. An eonbase window has no Quit, so closing it
+detaches; so does closing a window whose supervisor does not answer, or that failed to stop.
 Alt+Shift+D detaches the window without stopping its terminals, but logging out
 can still end them, depending on your system. Save your work before you log
 out. On KDE Plasma 6, logging out asks Eon to close, so an idle window quits
@@ -2453,7 +2459,10 @@ arguments. A consumer that closes stdout early leaves the checks' exit status in
   took. Eon keeps the newest 20 logs plus those of running supervisors, and
   stops a log at 1 MiB. A launch that fails before its supervisor opens a log
   records the reason in `launch-SECONDS-PID.log`, and Eon keeps the newest 5 of
-  those separately, so failed launches never displace a supervisor log. Orbit's
+  those separately, so failed launches never displace a supervisor log. If the
+  window will not reopen, open the newest log there whose name starts with its
+  `generation` from `eon window ls --json`, or for an eonbase window with its
+  `id` from `eonbase generations --json`. Orbit's
   own diagnostics go to `$XDG_STATE_HOME/eon/logs/orbit`
   (`~/.local/state/eon/logs/orbit` by default), named
   `GENERATION-TERMINAL-RUN.log`; Eon keeps the newest 100 plus those of running

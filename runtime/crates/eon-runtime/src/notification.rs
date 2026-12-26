@@ -53,20 +53,24 @@ pub(super) struct NoticeWindow {
     name: String,
     /// The independent window's ID; `None` in the default namespace.
     id: Option<String>,
+    /// The window's ID, cut to 8 digits so that a lifetime ID fits a small notice.
+    attach_id: String,
     stop_command: String,
     terminals: usize,
+    /// Venus did not exit cleanly, or a Reload left the window without one.
+    pub(super) unclean: bool,
 }
 
 impl NoticeWindow {
     pub(super) fn new(window: &WindowEntry) -> Self {
+        let id = canonical_window_id(window.window.as_deref(), &window.generation);
         Self {
             name: window_label(window),
             id: window.window.clone(),
-            stop_command: format!(
-                "eon window stop {}",
-                canonical_window_id(window.window.as_deref(), &window.generation)
-            ),
+            attach_id: id.chars().take("w-g1-01234567".len()).collect(),
+            stop_command: format!("eon window stop {id}"),
             terminals: window.live_terminals.unwrap_or(0).into(),
+            unclean: false,
         }
     }
 }
@@ -322,13 +326,19 @@ impl Notice {
 
 /// The detach notice's title and body. Without the `actions` capability the
 /// body names the window's stop command in place of the Quit button.
-fn notice_text(window: &NoticeWindow, actions: bool) -> (String, String) {
-    let count = match window.terminals {
-        0 => "No terminal is running yet.".to_owned(),
-        1 => "1 terminal keeps running in the background.".to_owned(),
-        terminals => format!("{terminals} terminals keep running in the background."),
+pub(super) fn notice_text(window: &NoticeWindow, actions: bool) -> (String, String) {
+    let count = match (window.terminals, window.unclean) {
+        (0, _) => "A picker still runs.".to_owned(),
+        (1, true) => "1 terminal still runs.".to_owned(),
+        (terminals, true) => format!("{terminals} terminals still run."),
+        (1, false) => "1 terminal keeps running in the background.".to_owned(),
+        (terminals, false) => format!("{terminals} terminals keep running in the background."),
     };
     let to_return = match &window.id {
+        _ if window.unclean => format!(
+            "Run `eon window attach {}` to return. Log: `eon report` there.",
+            window.attach_id
+        ),
         None => "Open Eon to return.".to_owned(),
         Some(id) => format!("Run `eon window attach {id}` to return."),
     };
@@ -746,6 +756,8 @@ mod linux {
             let events = notices.events.0.clone();
             (notices, events, move || match receiver.try_recv() {
                 Ok(Input::Command(command)) => Some(command),
+                // The worker closes the notice as it finishes.
+                Ok(Input::Finish(_)) => Some(Command::Close),
                 Ok(_) => panic!("unexpected non-command notice input"),
                 Err(mpsc::TryRecvError::Empty) => None,
                 Err(mpsc::TryRecvError::Disconnected) => {
@@ -1399,8 +1411,10 @@ mod linux {
             NoticeWindow {
                 name: "w".into(),
                 id: None,
+                attach_id: "default".into(),
                 stop_command: "eon window stop default".into(),
                 terminals: 1,
+                unclean: false,
             }
         }
 
@@ -2275,8 +2289,32 @@ mod tests {
         );
         assert_eq!(
             notice_text(&window("~", None, 0), true).1,
-            "No terminal is running yet. Open Eon to return."
+            "A picker still runs. Open Eon to return."
         );
+        for (id, typed, full) in [
+            (
+                None,
+                "w-g1-01234567",
+                "w-g1-0123456789abcdef0123456789abcdef",
+            ),
+            (Some("w-0a1b2c3d"), "w-0a1b2c3d", "w-0a1b2c3d"),
+        ] {
+            for (terminals, runs) in [
+                (0, "A picker still runs."),
+                (1, "1 terminal still runs."),
+                (3, "3 terminals still run."),
+            ] {
+                let mut gone = window("refs", id, terminals);
+                gone.unclean = true;
+                let body = format!(
+                    "{runs} Run `eon window attach {typed}` to return. Log: `eon report` there."
+                );
+                let plain = format!("{body} Run `eon window stop {full}` to stop it.");
+                let title = "Eon window refs is still running".to_owned();
+                assert_eq!(notice_text(&gone, true), (title.clone(), body));
+                assert_eq!(notice_text(&gone, false), (title, plain));
+            }
+        }
         assert_eq!(
             notice_text(&window("refs", None, 1), false).1,
             "1 terminal keeps running in the background. Open Eon to return. \
