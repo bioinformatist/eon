@@ -483,12 +483,25 @@ with `target-changed`; a source change observed after Nix ran is a failure with
 selection read-back.
 
 Windows already running keep their build, terminals and layout;
-installation never stops or restarts them. A tag install never updates; move it to `main` once with:
+installation never stops or restarts them.
+
+#### Switch from a tag to main
+
+A tag install never updates. If you ever ran `nix profile` with `--profile`,
+[check your link](#repair-a-replaced-nix-profile-link) first. A replaced link
+can prevent rollback.
+
+To switch your default profile to `main`, replace `ENTRY` with the name from
+`nix profile list`. Replace both copies of `PACKAGE` with your installed package
+(`default` or `no-helix`). If the build fails, Eon stays installed.
 
 ```sh
-nix profile remove eon
-nix profile add --refresh github:eonterm/eon/main
+nix build --no-link --refresh github:eonterm/eon/main#PACKAGE &&
+  nix profile remove ENTRY &&
+  nix profile add --refresh github:eonterm/eon/main#PACKAGE
 ```
+
+If the add fails after removal, run `nix profile rollback` to restore the previous profile.
 
 #### Move a pre-transfer Nix entry
 
@@ -1678,11 +1691,11 @@ just be busy. Launch facts that are unknown after recovery are null; they
 are not replaced with the current assembly's values. Full in-place Update
 remains planned.
 Full-Eon windows keep those build facts and their optional active launcher
-together in a private atomic `identity` record. Routing uses its launcher;
-the `eon` symlink is a repairable projection. A corrupt record or an explicit
-missing launcher never authorizes using the link instead. Windows without a
-record retain their existing link-based routing and exact-run recovery;
-recovering surviving terminals does not backfill the file. The record survives
+together in a private atomic `identity` record. Routing uses the recorded launcher.
+If the record is missing or corrupt, or names no launcher, Eon never falls back
+to the `eon` symlink. Eon can repair the link from the record.
+If terminals survive without a committed record, Eon refuses recovery and
+leaves those terminals running. The record survives
 supervisor loss while terminal or other residue remains, including a leftover
 Scrollback `snapshots/` directory. The `identity` record, `eon` symlink and
 `snapshots/` layout are INTERNAL. Hostless metadata is removed under the

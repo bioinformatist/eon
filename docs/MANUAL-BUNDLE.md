@@ -21,7 +21,7 @@ install; this page describes the archive itself and manual extraction.
 ## Execution and host boundary
 
 Extract into a directory owned by your user, then invoke its `eon` executable
-from any working directory. An external symlink to it also works. Move the
+from any working directory. Name any external symlink to it `eon`. Move the
 bundle while stopped; keep the selected payload while terminals use it.
 Configuration, state and sockets follow the existing [rules](CONFIGURATION.md)
 outside the payload.
@@ -80,15 +80,18 @@ files, then verify the signature and the archive before extraction or
 execution:
 
 ```sh
-ssh-keygen -Y verify -f allowed_signers -I eon-release -n eon-bundle -s SHA256SUMS.sig < SHA256SUMS
-sha256sum -c --ignore-missing SHA256SUMS
-tar --zstd -xf eon-VERSION-x86_64-linux.tar.zst
-./eon-VERSION-x86_64-linux/eon versions
-./eon-VERSION-x86_64-linux/eon
+ssh-keygen -Y verify -f "$HOME/.config/eon/allowed_signers" \
+  -I eon-release -n eon-bundle -s SHA256SUMS.sig < SHA256SUMS &&
+  awk 'NF == 2 && $2 == "eon-VERSION-x86_64-linux.tar.zst"' SHA256SUMS |
+    sha256sum -c - &&
+  tar --zstd -xf eon-VERSION-x86_64-linux.tar.zst &&
+  ./eon-VERSION-x86_64-linux/eon versions &&
+  ./eon-VERSION-x86_64-linux/eon
 ```
 
 The signature check shows that the release key signed the checksums, and
-`sha256sum -c` shows that the archive matches them. With the GitHub CLI,
+`sha256sum -c` checks the entry for that exact archive. If the entry is
+missing or the checksum differs, the commands stop. With the GitHub CLI,
 `gh attestation verify eon-VERSION-x86_64-linux.tar.zst -R eonterm/eon`
 additionally shows that this repository's release workflow built the archive.
 Published releases are signed with the release key Lucca holds. The retained

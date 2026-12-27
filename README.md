@@ -305,8 +305,8 @@ works, but it is [deprecated](docs/USAGE.md#update). For an entry that names
 `Yazelix/eon`, follow the [migration steps](docs/USAGE.md#move-a-pre-transfer-nix-entry).
 Windows already running keep their version until you close them. Tags such as
 `v0.1.12` name one exact release and never update. To switch from a tagged
-build, run `nix profile remove eon` once, then use the Nix command under
-[Get started](#get-started).
+build, use the [steps for switching to `main`](docs/USAGE.md#switch-from-a-tag-to-main)
+to build the replacement first. If the add fails after removal, run `nix profile rollback`.
 
 An optional, third-party [binary cache](docs/DISTRIBUTION.md#optional-binary-cache)
 can avoid local builds for the `edge` and release builds it holds. It pins the

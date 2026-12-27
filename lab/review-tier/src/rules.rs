@@ -232,6 +232,7 @@ pub const CODE_READ_MARKDOWN: &[&str] = &[
     "docs/AGENT-PROTOCOLS.md",
     "docs/AGENT-RULES.md",
     "docs/CONFIGURATION.md",
+    "docs/MANUAL-BUNDLE.md",
     "docs/UNSAFE.md",
     "docs/USAGE.md",
     "eon/skills/eon/SKILL.md",

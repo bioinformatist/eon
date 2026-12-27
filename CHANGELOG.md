@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- The install guides now check the signature and the exact archive before
+  extraction and build the replacement before removing a tagged version (eon-tikvj).
+
 - Venus now checks only the window width before refusing a new column, so a
   very low window can still open one (`eon-4jn0d`).
 - A startup animation style that starts with a hyphen is refused with an error naming `anima.style` (`eon-yroka`).
