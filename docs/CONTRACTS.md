@@ -1404,6 +1404,7 @@ names its socket. CLI JSON names a session `session` and a terminal
   On 2026-12-22 eon-desk also approved the exception for Atuin's PTY proxy.
   Amended on 2026-12-22 (approved by eon-desk) by `eon-r0ydh`: configuration checks report a deprecated key that is set, with the code `deprecated-key`.
   Amended on 2026-12-25 (approved by eon-desk) by `eon-44uof`: the inherited PATH leaves out the private tool directories of every Eon build.
+  Amended on 2026-12-27 (approved by eon-desk) by `eon-yaujl`: a PATH directory that gives no answer within a fixed bound stays.
 - **Consumer:** People and agents inspecting Eon configuration defaults and
   paths, checking configuration or importing Nova configuration, Eon terminals
   launched under Nushell or Bash,
@@ -1529,7 +1530,8 @@ names its socket. CLI JSON names a session `session` and a terminal
     command directory and the Atuin fallback directory of every Eon build,
     also when a symbolic link names them, and keeps every other entry in its
     place and order. A directory mounted at another path is not recognized and
-    stays. Other managed commands retain their
+    stays. A directory that gives no answer within a fixed bound is not
+    recognized either and stays. Other managed commands retain their
     existing prefix. Managed Bash after native `~/.bashrc` and Nushell
     after native env/config and before user autoload relocate any existing
     fallback entries to one tail entry, preserving their removal if native
@@ -1704,6 +1706,7 @@ names its socket. CLI JSON names a session `session` and a terminal
     `clc`/`clp` aliases);
     `managed_commands_use_exact_programs_and_private_configuration`,
     `session_path_contains_one_managed_prefix`,
+    `a_silent_path_folder_does_not_hold_a_new_terminal`,
     `shell_configuration_is_strict_and_defaults_without_a_file` and
     `managed_invocation_names_are_bounded`.
   - **Command marks:** Amended on 2026-11-11 (approved by the overseer under Lucca's auto-decide mandate, including the native-Nushell suppression policy approved at 16:55 UTC) by `eon-xjzr4.2`. The Linux

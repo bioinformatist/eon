@@ -1053,7 +1053,7 @@ impl PresentationProcess {
         );
         name_presentation(sessions, name, true, log);
         if admission {
-            let not_ready = || format!("Venus was not ready within {timeout:?}");
+            let not_ready = || format!("Venus was not ready within {timeout:.0?}");
             let result = (|| {
                 let time_left = || {
                     deadline
@@ -1569,6 +1569,10 @@ fn supervise(
         }
         command
     };
+    // A client may wait already, so the look and the admission share one allowance (EON-C15).
+    let looking = Instant::now();
+    managed_environment::settle_session_path(&inputs.managed);
+    let admission = PRESENTATION_ADMISSION_TIMEOUT.saturating_sub(looking.elapsed());
     let admitted = {
         let snapshot = if mode == LaunchMode::Workspace {
             let workspaces = if sessions.is_empty() && !recovered_pair {
@@ -1644,7 +1648,7 @@ fn supervise(
             initial_venus(),
             true,
             snapshot,
-            PRESENTATION_ADMISSION_TIMEOUT,
+            admission,
             &mut sessions,
             log,
         )
@@ -1874,6 +1878,8 @@ fn service(
         .parent()
         .and_then(Path::parent)
         .expect("generation runtime has a root");
+    // An update hands the window over to this function without a start.
+    managed_environment::settle_session_path(&inputs.managed);
     let mut preflight = update::PreflightState::with_last(last);
     let mut shutdown_reply = None;
     let status = loop {
@@ -7275,6 +7281,13 @@ mod tests {
         if root.join("venus").exists() {
             inputs.venus = root.join("venus");
         }
+        if root.join("shell").exists() {
+            inputs.orbit = std::env::var_os("ORBIT_BIN").unwrap().into();
+            inputs.managed.shell_bin = Some(root.join("own/libexec/eon/bin"));
+            inputs.managed.atuin_fallback_bin = Some(root.join("own/libexec/eon/atuin-fallback"));
+            let shell = root.join("shell").to_str().unwrap().into();
+            inputs.defaults.shell.command = vec![shell];
+        }
         let generation = std::env::var("EON_C38_GENERATION")
             .unwrap_or_else(|_| current_generation(&inputs).unwrap());
         let log = DiagnosticLog::open_in(
@@ -7324,6 +7337,93 @@ mod tests {
             },
         )
         .unwrap();
+    }
+
+    /// EON-C9: PATH folders that never answer hold neither a new terminal nor the window, and
+    /// stay in the PATH. The folders before them keep their answer (eon-yaujl).
+    #[test]
+    fn a_silent_path_folder_does_not_hold_a_new_terminal() {
+        use crate::{control, test_support::HANG};
+        use eon_workspace_protocol::{stop::Reply, v52::Response::Snapshot};
+        use std::{env, os::unix::fs::symlink};
+        let root = TempDir::private();
+        let [other, drive, second_name, bin, tail] = [
+            "other/libexec/eon/bin",
+            "drive",
+            "second-name",
+            "own/libexec/eon/bin",
+            "own/libexec/eon/atuin-fallback",
+        ]
+        .map(|folder| root.join(folder));
+        for folder in [&other, &drive, &tail] {
+            fs::create_dir_all(folder).unwrap();
+        }
+        let silent: Vec<_> = (0..40).map(|id| drive.join(id.to_string())).collect();
+        symlink("../../../bin/eon-nu", other.join("nu")).unwrap();
+        symlink(&tail, &second_name).unwrap();
+        let venus = "#!/bin/sh\necho \"$HOME\"/drive/* >\"$HOME/asked\"\nprintf ready-v1\nexec cat >/dev/null\n";
+        script(&root.join("venus"), venus);
+        let report = "#!/bin/sh\nprintf '%s\\n' \"$PATH\" >>\"$HOME/paths\"\nexec sleep 60\n";
+        script(&root.join("shell"), report);
+        let host = env::var_os("PATH").unwrap();
+        let mut host = env::split_paths(&host);
+        let programs = host.find(|folder| folder.join("sleep").is_file()).unwrap();
+        let with_silent = |before: &[&PathBuf], after: &[&PathBuf]| {
+            let before = before.iter().copied().chain(&silent);
+            env::join_paths(before.chain(after.iter().copied())).unwrap()
+        };
+        let expected = with_silent(&[&bin], &[&programs, &tail]);
+        let expected = format!("{}\n", expected.to_str().unwrap());
+        let inherited = with_silent(&[&other, &second_name], &[&programs]);
+        let generation = current_generation(&crate::fixtures::inputs()).unwrap();
+        let runtime = root.join("a").join(&generation);
+        prepare_runtime(&runtime).unwrap();
+        let mut supervisor = Command::new(env::current_exe().unwrap());
+        supervisor
+            .args(["--exact", "--nocapture"])
+            .arg("supervisor::tests::c38_supervisor_startup_process")
+            .env("EON_C38_STARTUP_ROOT", &root)
+            .env("EON_C38_GENERATION", &generation)
+            .env("EON_SILENT_DRIVE", &drive)
+            .env("HOME", &root)
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("EON_RUNTIME_DIR", root.join("runtime"))
+            .env("PATH", inherited)
+            .current_dir(&root)
+            .stdin(std::process::Stdio::null());
+        let mut supervisor = ChildGuard::new(supervisor.spawn().unwrap());
+        let socket = runtime.join("eon.sock");
+        // The lookups on the silent drive hang all this time.
+        let tabs = |action| match control::send_action(&socket, action).unwrap() {
+            control::ControlResponse::Workspace(Snapshot(snapshot)) => snapshot.tabs.len(),
+            refused => panic!("{refused:?}"),
+        };
+        let started = |count| {
+            let paths = || fs::read_to_string(root.join("paths")).unwrap_or_default();
+            let what = format!("terminal {count} waits for the silent drive");
+            wait_until(&what, HANG, || paths().lines().count() == count);
+            assert_eq!(paths(), expected.repeat(count));
+            assert_eq!(tabs(Action::Workspace(WorkspaceAction::Inspect)), count);
+        };
+        started(1);
+        let launch = Action::LaunchTab {
+            directory: b"/".to_vec(),
+            argv: Vec::new(),
+            focus: true,
+        };
+        assert_eq!(tabs(launch), 2);
+        started(2);
+        let stream = UnixStream::connect(&socket).unwrap();
+        let stopped = control::send_stop_on(stream, &generation).unwrap();
+        assert!(matches!(stopped, Reply::Stopped { .. }));
+        let ended = || supervisor.try_wait().unwrap().is_some();
+        wait_until("the supervisor does not end", HANG, ended);
+        // Venus saw the first parked lookup. No later terminal asked the drive again.
+        let before = fs::read_to_string(root.join("asked")).unwrap();
+        assert!(!before.contains('*'), "{before}");
+        for entry in fs::read_dir(drive).unwrap() {
+            assert_eq!(fs::read(entry.unwrap().path()).unwrap(), b"asked\n");
+        }
     }
 
     // Fresh launches retain committed metadata; eonbase does not register.

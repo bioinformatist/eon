@@ -46,6 +46,11 @@ names the old key and its replacement.
 
 - An unannounced quiet window that ended while the scheduler was down stays expired when it restarts (eon-9j83z).
 
+- A `PATH` folder on a network drive that no longer answers does not freeze the window at each
+  new terminal. Eon waits at most two seconds for such folders when the window starts and leaves
+  them in `PATH`. Eon's Nushell and Bash still look at every `PATH` folder themselves, so such a
+  tab can wait for the drive at its prompt. A command that Eon itself looks up in `PATH`, such as
+  one for your own shell or popup, can still wait for the drive too (eon-yaujl).
 - A new tab now stays in place when you try to move it left or right before choosing a folder (eon-m599l).
 - On Linux, when many agents finish together, Eon takes turns checking which ones still have work running in the background. (eon-zvo18)
 - `slot ls` no longer repeats running jobs as waiters. Failed queue writes

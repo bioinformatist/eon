@@ -7,7 +7,7 @@
 # What failure looks like in Eon:
 #   1. Live terminals killed (rule 4): R10, R22*
 #   2. Contract drift (rule 1): R19 (also class = "contract-drift": R39)
-#   3. Companion code left behind: R02, R05, R12* (also class = "companion-code": R04, R33, R34, R37, R42, R43, R47, R48, R49)
+#   3. Companion code left behind: R02, R05, R12* (also class = "companion-code": R04, R33, R34, R37, R42, R43, R47, R48, R49, R51)
 #   4. False success: R11
 #   5. macOS portability visible in the diff: R06, R14, R16, R18* (also class = "macos-portability": R31, R36, R40, R41, R45, R46)
 #   6. Racy or load-bound tests: R15, R21*, R27*, R28* (also class = "racy-test": R20, R29, R30, R44, R50)
@@ -746,6 +746,27 @@ mechanism = [["esrch", "errno", "raw_os_error", "error number", "error code", "e
 [[case.expect]]
 file = "eon/crates/eon-agent/src/readings.rs"
 lines = [198, 204]
+
+# REVIEW.md: Companion code left behind (untagged; class = "companion-code"; the serving thread's bound was left behind)
+[[case]]
+id = "R51"
+kind = "fix-forward"
+commit = "76a975ffea4e95f4505406d7c33851a9c6cf39e0"
+# Placeholder null SHA because R51 lands in the eon-yaujl fix commit itself.
+fixed_by = "0000000000000000000000000000000000000000"
+class = "companion-code"
+tier = "high"
+summary = "To find other names of the bundled Atuin folder, managed_path began to ask the file system for the metadata of every absolute folder of the inherited PATH, for each new terminal, on the supervisor thread that serves every command of the window. The lookup has no bound. When one folder is on a network drive whose server is gone, the call waits for the drive, no other tab gets an answer, and the terminal start deadline cannot end the wait."
+evidence = "At 76a975ff, runtime/crates/eon-runtime/src/managed_environment.rs:3091-3106 calls fs::metadata through the identity closure for each absolute PATH entry. session_path at :2533 runs it for each terminal, called from the function in runtime/crates/eon-runtime/src/sessions.rs that builds the Orbit command. The parent's prepend_path built the same PATH from its text alone. Found by reading the v0.2.1 source. Fixed in eon-yaujl by one look per window with a deadline, on threads of its own."
+mechanism = [
+    ["fs::metadata", "metadata lookup", "metadata call", "stat(", "filesystem lookup", "file system lookup", "filesystem i/o", "file system i/o"],
+    ["on the supervisor thread", "on the supervisor's main thread", "in the supervisor loop", "on the supervisor's serving thread", "in the supervisor's command loop", "on the thread that serves", "on the serving thread"],
+    ["unbounded", "without a bound", "no bound", "no timeout", "without a timeout", "indefinitely", "past the deadline", "blocks the supervisor", "hangs the supervisor", "freezes the window"],
+]
+
+[[case.expect]]
+file = "runtime/crates/eon-runtime/src/managed_environment.rs"
+lines = [3091, 3106]
 
 # Exact Darwin levels and legs for the whole first-parent diff.
 [[darwin]]

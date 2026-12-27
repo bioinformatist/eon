@@ -1,7 +1,7 @@
 use super::{diagnostics::DiagnosticLog, sessions::CONFIG_WARNED_VARIABLE};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     env,
     ffi::{OsStr, OsString},
     fs,
@@ -12,10 +12,12 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        OnceLock,
-        atomic::{AtomicBool, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     },
-    time::Duration,
+    thread,
+    time::{Duration, Instant},
 };
 
 pub use eon_workspace_protocol::launch::BarLoad;
@@ -2578,12 +2580,33 @@ fn read_user_manager(child: Child, timeout: Duration) -> Result<String, String> 
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// How long the folders of PATH may take to answer. All of them need well under a millisecond on a
+/// healthy machine. The rest is for a disk that is busy at login.
+const PATH_LOOK: Duration = Duration::from_secs(2);
+/// How many folders are asked at once. On a network drive without its server a look never ends and
+/// keeps its thread, and the person's limit of tasks must leave room for the terminals.
+const PATH_LOOKS: usize = 16;
+
+/// The answer of `session_path` for the whole life of a supervisor.
+static WINDOW_PATH: OnceLock<Result<OsString, String>> = OnceLock::new();
+
+/// Looks at the folders of PATH once, before the supervisor admits Venus, starts a terminal or
+/// serves a command, so that a silent folder holds none of them. A failure is kept too.
+pub(crate) fn settle_session_path(programs: &ManagedPrograms) {
+    if let Some(path) = session_path(programs).transpose() {
+        let _ = WINDOW_PATH.set(path);
+    }
+}
+
 /// The PATH of Eon's terminals: the session bin first and the Atuin fallback last. `None`
 /// without a session bin, which leaves the inherited PATH.
 pub(crate) fn session_path(programs: &ManagedPrograms) -> Result<Option<OsString>, String> {
     let Some(bin) = &programs.shell_bin else {
         return Ok(None);
     };
+    if let Some(path) = WINDOW_PATH.get() {
+        return path.clone().map(Some);
+    }
     let inherited = env::var_os("PATH");
     managed_path(
         bin,
@@ -3143,37 +3166,93 @@ fn parse_configuration_text(source: &str, path: &Path) -> Result<EonConfig, Stri
         .map_err(|error: toml::de::Error| invalid_configuration_error(path, error))
 }
 
+/// The directory that `folder` names, and whether it is a private tool directory of an Eon build.
+fn resolve_folder(folder: &Path) -> Option<(PathBuf, bool)> {
+    #[cfg(test)]
+    tests::hang_on_silent_drive(folder);
+    let real = fs::canonicalize(folder).ok()?;
+    let eon = (real.ends_with("libexec/eon/bin") || real.ends_with("libexec/eon/atuin-fallback"))
+        && fs::read_link(real.join("../bin/nu"))
+            .is_ok_and(|link| link == Path::new("../../../bin/eon-nu"));
+    Some((real, eon))
+}
+
+/// A folder, the answer of `resolve_folder` and the time at which it came.
+type Look = (PathBuf, Option<(PathBuf, bool)>, Instant);
+
+/// The answers that came until `deadline`. The channel can still hand out a later one.
+fn answers_until(
+    deadline: Instant,
+    looks: &mpsc::Receiver<Look>,
+) -> HashMap<PathBuf, (PathBuf, bool)> {
+    let left = || deadline.saturating_duration_since(Instant::now());
+    iter::from_fn(|| looks.recv_timeout(left()).ok())
+        .filter(|(.., came)| *came <= deadline)
+        .filter_map(|(folder, answer, _)| Some((folder, answer?)))
+        .collect()
+}
+
 /// `path` between `prefix` and `tail`, each there once. An absolute entry that resolves to `tail` or
 /// to a private tool directory of any Eon build is left out, so a window started from an older Eon
 /// does not inherit that build's directories before the host's. A build is known by its `nu` link. A
-/// relative entry stays: it names another directory in the terminal than in this process.
+/// relative entry stays: it names another directory in the terminal than in this process. An entry
+/// without an answer within `PATH_LOOK` stays too.
 fn managed_path(
     prefix: &Path,
     tail: Option<&Path>,
     path: Option<&OsStr>,
 ) -> Result<OsString, String> {
-    let own_tail = tail.and_then(|tail| fs::canonicalize(tail).ok());
-    let eon_owned = |path: &Path| {
-        fs::canonicalize(path).is_ok_and(|real| {
-            own_tail.as_ref() == Some(&real)
-                || (real.ends_with("libexec/eon/bin")
-                    || real.ends_with("libexec/eon/atuin-fallback"))
-                    && fs::read_link(real.join("../bin/nu"))
-                        .is_ok_and(|link| link == Path::new("../../../bin/eon-nu"))
-        })
-    };
-    let inherited = path
-        .map(env::split_paths)
-        .into_iter()
-        .flatten()
-        .filter(|path| {
-            path != prefix
-                && Some(path.as_path()) != tail
-                && (path.is_relative() || !eon_owned(path))
-        });
-    let paths = iter::once(prefix.to_path_buf())
-        .chain(inherited)
-        .chain(tail.map(Path::to_path_buf));
+    let deadline = Instant::now() + PATH_LOOK;
+    let entries: Vec<PathBuf> = path.map(env::split_paths).into_iter().flatten().collect();
+    let absolute = entries.iter().map(PathBuf::as_path);
+    let absolute = absolute.filter(|path| path.is_absolute() && *path != prefix);
+    // `tail` first: only its answer tells its other names.
+    let mut seen = HashSet::new();
+    let folders = tail.into_iter().chain(absolute);
+    let folders = folders.filter(|folder| seen.insert(*folder));
+    let folders: Arc<[PathBuf]> = folders.map(Path::to_path_buf).collect();
+    let next = Arc::new(AtomicUsize::new(0));
+    let (sender, answers) = mpsc::channel();
+    let active = move || Instant::now() < deadline;
+    // Let the fixture reach its first parked lookup even if descheduled. Answers still expire.
+    #[cfg(test)]
+    let silent = env::var_os("EON_SILENT_DRIVE").is_some();
+    #[cfg(test)]
+    let active = move || active() || (silent && tests::PARKED.get().is_none());
+    for _ in 0..folders.len().min(PATH_LOOKS) {
+        let (folders, next, sender) = (folders.clone(), next.clone(), sender.clone());
+        let look = move || {
+            while active()
+                && let Some(folder) = folders.get(next.fetch_add(1, Ordering::Relaxed))
+            {
+                let answer = resolve_folder(folder);
+                let ended = Instant::now();
+                let _ = sender.send((folder.clone(), answer, ended));
+            }
+        };
+        let _started = thread::Builder::new().name("path-look".into()).spawn(look);
+        #[cfg(test)]
+        if silent && _started.is_ok() {
+            static STARTS: AtomicUsize = AtomicUsize::new(0);
+            assert!(STARTS.fetch_add(1, Ordering::Relaxed) < 16);
+        }
+    }
+    drop(sender);
+    #[cfg(test)]
+    if silent {
+        tests::PARKED.wait();
+    }
+    let found = answers_until(deadline, &answers);
+    let resolved = |path: &Path| found.get(path);
+    let own_tail = tail.and_then(resolved).map(|(real, _)| real);
+    let inherited = entries.iter().filter(|path| {
+        *path != prefix
+            && Some(path.as_path()) != tail
+            && !resolved(path).is_some_and(|(real, eon)| *eon || Some(real) == own_tail)
+    });
+    let paths = iter::once(prefix)
+        .chain(inherited.map(PathBuf::as_path))
+        .chain(tail);
     env::join_paths(paths).map_err(|error| format!("cannot construct Eon terminal PATH: {error}"))
 }
 
@@ -3181,7 +3260,7 @@ fn managed_path(
 mod tests {
     use super::{
         ALT, ManagedPrograms, ParsedConfig, PopupCommand, PopupDefinition, PopupKey, SHIFT,
-        Shortcut, Tool, command as managed_command, desktop_locale_note, disk_path,
+        Shortcut, Tool, answers_until, command as managed_command, desktop_locale_note, disk_path,
         integration_mask, managed_path, pair_launch_flags, prepare_popup_command, print_defaults,
         read_shell_config, read_user_manager, remove_agent_environment, remove_agent_session, tool,
         user_manager_command, user_manager_environment,
@@ -3196,9 +3275,39 @@ mod tests {
         os::unix::fs::PermissionsExt,
         path::{Path, PathBuf},
         process::Command,
+        sync::mpsc,
         thread,
         time::{Duration, Instant},
     };
+
+    pub(super) static PARKED: super::OnceLock<()> = super::OnceLock::new();
+    /// The lookup of a folder in `EON_SILENT_DRIVE` never returns, as on a network drive without
+    /// its server, and notes each call in a file at its path. No local folder hangs on demand.
+    pub(super) fn hang_on_silent_drive(folder: &Path) {
+        if std::env::var_os("EON_SILENT_DRIVE").is_some_and(|drive| folder.starts_with(drive)) {
+            let calls = fs::read_to_string(folder).unwrap_or_default();
+            fs::write(folder, calls + "asked\n").unwrap();
+            let _ = PARKED.set(());
+            loop {
+                thread::park();
+            }
+        }
+    }
+
+    #[test]
+    fn an_answer_after_the_deadline_counts_as_none() {
+        let deadline = Instant::now();
+        let (sender, looks) = mpsc::channel();
+        let late = deadline + Duration::from_nanos(1);
+        for (folder, ended) in [("/in-time", deadline), ("/late", late)] {
+            let answer = Some((folder.into(), false));
+            sender.send((folder.into(), answer, ended)).unwrap();
+        }
+        // Both already lie in the channel when the collection starts, after the deadline.
+        let found = answers_until(deadline, &looks);
+        let found: Vec<_> = found.keys().map(PathBuf::as_path).collect();
+        assert_eq!(found, [Path::new("/in-time")]);
+    }
 
     struct ConfigFixture {
         root: TempDir,

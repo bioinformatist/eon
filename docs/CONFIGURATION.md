@@ -1991,7 +1991,9 @@ Eon runs your own Atuin when your PATH has one. After your shell configuration
 loads, managed Nushell and Bash take the first `atuin` executable on PATH and
 use that program and its own `atuin init` output for history and search. Eon's
 bundled Atuin is only a fallback, last on PATH, so a plain `atuin sync` or an
-Eon terminal that runs `atuin` directly also reaches yours first.
+Eon terminal that runs `atuin` directly also reaches yours first. If a folder
+from an older Eon did not answer when the window started, it can stay ahead
+of your own `atuin` until you open a new window.
 
 Eon chooses once, when a shell starts. If mise puts a different Atuin first on
 PATH after that, history still uses the one Eon chose, a plain `atuin` runs the
