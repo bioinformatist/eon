@@ -24,6 +24,9 @@
 - VEN-C5 skips the leading run of URI characters when Orbit marks the first
   visible row as the continuation of an earlier row, even across further soft
   wraps. OSC 8 links still work (`eon-jlhxq`, approved by eon-desk 2026-12-26).
+- VEN-C5 skips the trailing run of URI characters when Orbit marks the last
+  visible row as wrapped, including any part on earlier rows. OSC 8 links
+  still work (`eon-rymly`, approved by eon-desk 2026-12-27).
 - VEN-C8: Alt+W and Alt+Shift+W wait for a pending selection change and any
   later workspace action before choosing what to close (`eon-p6ssa`,
   approved by eon-desk 2026-12-26).

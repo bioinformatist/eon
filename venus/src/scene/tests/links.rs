@@ -168,6 +168,68 @@ fn clipped_uri_run_crosses_rows_and_preserves_explicit_links() {
 }
 
 #[test]
+fn wrapped_bottom_row_skips_only_the_trailing_uri_run() {
+    let text = "https://e.org https://example.org/a";
+    let mut scene = text_scene(text.len(), &[(text, false)]);
+    let earlier = (0, 0, 13, "https://e.org".to_owned());
+    assert_eq!(
+        link_spans(&scene),
+        [earlier.clone(), (0, 14, 21, "https://example.org/a".into())]
+    );
+    scene.content[0].wrapped = true;
+    assert_eq!(link_spans(&scene), [earlier]);
+    assert!(scene.hyperlink_at(0, 14, false).is_none());
+}
+
+#[test]
+fn bottom_clipping_covers_every_row_of_the_target() {
+    let mut scene = text_scene(11, &[("https://exa", true), ("mple.org/ab", true)]);
+    scene.content[1].wrap_continuation = false;
+    assert_eq!(link_spans(&scene), [(0, 0, 11, "https://exa".into())]);
+    scene.content[1].wrap_continuation = true;
+    assert!(link_spans(&scene).is_empty());
+    assert!(scene.hyperlink_at(0, 0, false).is_none());
+    assert!(scene.hyperlink_at(1, 0, false).is_none());
+}
+
+#[test]
+fn bottom_clipping_precedes_port_matching_and_trimming() {
+    let local = text_scene(14, &[("localhost:3000", false)]);
+    let uri = "http://localhost:3000";
+    assert_eq!(link_spans(&local), [(0, 0, 14, uri.into())]);
+    let mut wide = text_scene(14, &[("https://e.org", true)]);
+    wide.content[0].cells[13] = draw_cell("", CellWidth::SpacerHead, false);
+    assert_eq!(link_spans(&wide), [(0, 0, 13, "https://e.org".into())]);
+    for text in [
+        "localhost:300",
+        "localhost:3000",
+        "localhost:3000.",
+        "localhost:3000,xyz",
+        "https://example.org/a.",
+        "https://example.org/a)",
+    ] {
+        let scene = text_scene(text.len(), &[(text, true)]);
+        assert!(link_spans(&scene).is_empty(), "{text}");
+    }
+}
+
+#[test]
+fn both_edges_preserve_complete_and_explicit_links() {
+    let mut through = text_scene(13, &[("https://a.org", true); 3]);
+    through.content[0].wrap_continuation = true;
+    assert!(link_spans(&through).is_empty());
+    let explicit = "https://explicit.invalid/";
+    through.content[2].cells[12].hyperlink = explicit.into();
+    assert_eq!(link_spans(&through), [(2, 12, 1, explicit.into())]);
+    assert_eq!(through.hyperlink_at(2, 12, false).unwrap().uri, explicit);
+
+    let text = "https://a.org https://b.org https://c.org";
+    let mut scene = text_scene(text.len(), &[(text, true)]);
+    scene.content[0].wrap_continuation = true;
+    assert_eq!(link_spans(&scene), [(0, 14, 13, "https://b.org".into())]);
+}
+
+#[test]
 fn explicit_links_and_non_uri_cells_bound_plain_text_links() {
     let mut scene = text_scene(40, &[("a https://e.org/x b https://f.org/y", false)]);
     scene.content[0].cells[16].hyperlink = "https://explicit.invalid/".into();

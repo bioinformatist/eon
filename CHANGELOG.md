@@ -227,6 +227,11 @@ names the old key and its replacement.
   scroll up to see it. A program rewriting the top row can leave an old wrap
   mark that hides a link at the start of the row. Scrolling up may not help then
   (`eon-jlhxq`).
+- Eon no longer links just the beginning of an address that wraps past the
+  bottom of a pane. This also hides a complete link that ends exactly at that
+  wrap. Scrolling down one row usually brings it back. In a full-screen
+  program, an old wrap mark can keep it hidden. Links the program marks
+  itself still work (`eon-rymly`).
 - Pressing Alt+W or Alt+Shift+W just after choosing another pane or tab now
   waits for the selection to take effect, so it no longer closes the pane
   or tab you left (`eon-p6ssa`).

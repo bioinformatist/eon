@@ -6150,6 +6150,8 @@ impl Scene {
     /// any of a target's cells wins over the whole target.
     fn detected_links(&self, line: RangeInclusive<usize>, local_hosts: bool) -> Vec<Hyperlink<'_>> {
         let clipped = *line.start() == 0 && self.content[0].wrap_continuation;
+        let last = *line.end();
+        let clipped_end = last + 1 == self.content.len() && self.content[last].wrapped;
         // One byte per narrow cell; a cell no URI can contain becomes a space.
         let mut text = Vec::new();
         let mut cells = Vec::new();
@@ -6169,6 +6171,12 @@ impl Scene {
                     _ => b' ',
                 });
                 cells.push((row as u16, column as u16, !cell.hyperlink.is_empty()));
+            }
+        }
+        // A port or trimmed URL can end before the run that continues below the pane.
+        if clipped_end {
+            while text.last().is_some_and(|&byte| is_uri_byte(byte)) {
+                text.pop();
             }
         }
         let mut links = Vec::new();

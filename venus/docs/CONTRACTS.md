@@ -157,6 +157,8 @@ automated proof. Later proof records retain their own exact scope.
   Amended on 2026-12-01 (approved by eon-desk, item 3) by `eon-grp8v`: Open modifier on Linux and macOS.
   Amended on 2026-12-26 (approved by eon-desk) by `eon-jlhxq` to skip the
   leading run of URI characters on a continued top row during plain-text detection.
+  Amended on 2026-12-27 (approved by eon-desk) by `eon-rymly` to skip the
+  trailing run of URI characters on a wrapped bottom row during plain-text detection.
 - **Consumer/trigger:** A Venus user hovers an Orbit-authored OSC 8 link or a
   plain-text HTTP/HTTPS URL or loopback host and port in visible terminal text,
   or explicitly activates one.
@@ -218,6 +220,10 @@ automated proof. Later proof records retain their own exact scope.
   first visible row as the continuation of an earlier row, the run of URI
   characters that starts in its first cell, through any visible rows it wraps
   onto, gives no plain-text target;
+  a URL whose end is or may be below the visible rows: when Orbit marks the
+  last visible row as wrapped, the run of URI characters that ends in its
+  last cell, including any part of that run on earlier visible rows, gives
+  no plain-text target;
   no file/custom-scheme opening,
   URI rewrite beyond the `http://` prefix of a loopback target, browser
   embedding, new link-policy dependency beyond the accepted Rune host, or
@@ -248,6 +254,11 @@ automated proof. Later proof records retain their own exact scope.
   - **Top-edge detection evidence (`eon-jlhxq`):**
     `continued_top_row_skips_only_the_leading_uri_run` and
     `clipped_uri_run_crosses_rows_and_preserves_explicit_links` in the Venus suite.
+  - **Bottom-edge detection evidence (`eon-rymly`):**
+    `wrapped_bottom_row_skips_only_the_trailing_uri_run`,
+    `bottom_clipping_covers_every_row_of_the_target`,
+    `bottom_clipping_precedes_port_matching_and_trimming` and
+    `both_edges_preserve_complete_and_explicit_links` in the Venus suite.
   - **Steady-under-output evidence (`eon-1u9e`):** the link steps of the
     ignored `live_output_keeps_application_input_admitted_before_repaint` on a
     private headless Sway; one isolated installed observation of
