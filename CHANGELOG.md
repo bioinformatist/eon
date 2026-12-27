@@ -102,6 +102,7 @@ names the old key and its replacement.
   the nested `shell.program`, and writes names that need quotes as TOML does.
   It reads only regular files up to 4 MiB, so a named pipe no longer hangs it.
   Save piped input to a file first (`eon-tpr3e`).
+- `eon import nova` escapes control characters in an invalid popup ID (`eon-4868w`).
 - `eon import nova --json` preserves source, destination and sidecar paths
   that contain invalid UTF-8 as arrays of byte values (`eon-n4yp7`).
 - The GPU widget keeps the active NVIDIA card's last reading while another

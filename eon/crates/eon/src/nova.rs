@@ -289,6 +289,7 @@ pub(crate) fn map(nova: &Table, defaults: &Defaults) -> Mapping {
             consumed.insert(format!("{base}.{field}"));
         }
         if name != *id {
+            let id = escape_controls(id);
             mapping.leave(&base, format!("`{id}` is no Nova popup id"));
             continue;
         }
@@ -396,12 +397,19 @@ fn widgets(mapping: &mut Mapping, widgets: &Value) -> Option<Value> {
     (!names.is_empty()).then(|| [&names[..], &["clock", "version"]].concat().into())
 }
 
+fn escape_controls(text: &str) -> String {
+    let hex = |c: char| format!("\\u{:04x}", c as u32);
+    text.chars()
+        .map(|c| if c.is_control() { hex(c) } else { c.into() })
+        .collect()
+}
+
 fn key_part(key: &str) -> String {
     let bare = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
     if !key.is_empty() && key.bytes().all(bare) {
         key.to_owned()
     } else {
-        json!(key).to_string().replace('\x7f', "\\u007f")
+        escape_controls(&json!(key).to_string())
     }
 }
 
@@ -1056,6 +1064,55 @@ foo = 1
             .find(|l| l.nova == "popups.sessions.command");
         assert_eq!(sessions.unwrap().eon, "popups.user-sessions.command");
         assert!(reason(&mapping, r#"popups."""#).contains("no Nova popup id"));
+    }
+
+    #[test]
+    fn invalid_popup_ids_are_escaped_in_reports() {
+        let escaped_reason = "`\\u001b` is no Nova popup id";
+        let mapping = import(r#"popups."\u001b" = { command = "a", keybinding = "Alt 1" }"#);
+        assert_eq!(mapping.unmapped.len(), 1);
+        assert_eq!(mapping.unmapped[0].0, "popups.\"\\u001b\"");
+        assert_eq!(mapping.unmapped[0].1, escaped_reason);
+        assert!(!mapping.unmapped[0].1.contains('\x1b'));
+        let mut report = Report {
+            mapping,
+            toml: Some(render(&Table::new())),
+            ..Report::default()
+        };
+        let human = report.human();
+        assert!(human.contains(&format!("popups.\"\\u001b\": {escaped_reason}")));
+        assert!(!human.contains('\x1b'));
+        let json = report.json(None);
+        let decoded = json["unmapped"][0]["reason"].as_str().unwrap();
+        assert_eq!(decoded, escaped_reason);
+        assert!(!decoded.contains('\x1b'));
+        let ordinary = import(
+            r#"popups."" = { command = "a", keybinding = "Alt 1" }
+popups."a.b" = { command = "a", keybinding = "Alt 2" }"#,
+        );
+        assert_eq!(reason(&ordinary, r#"popups."""#), "`` is no Nova popup id");
+        assert_eq!(
+            reason(&ordinary, r#"popups."a.b""#),
+            "`a.b` is no Nova popup id"
+        );
+        let c1 = import(r#"popups."\u009b" = { command = "a", keybinding = "Alt 1" }"#);
+        let c1_reason = "`\\u009b` is no Nova popup id";
+        assert_eq!(c1.unmapped.len(), 1);
+        assert_eq!(c1.unmapped[0].0, "popups.\"\\u009b\"");
+        assert_eq!(c1.unmapped[0].1, c1_reason);
+        report.mapping = c1;
+        let human = report.human();
+        assert!(human.contains(&format!("popups.\"\\u009b\": {c1_reason}")));
+        assert!(!human.contains('\u{9b}'));
+        assert_eq!(
+            report.json(None)["unmapped"][0]["reason"].as_str().unwrap(),
+            c1_reason
+        );
+        let punct = import(r#"popups."a\"b\\c" = { command = "a", keybinding = "Alt 1" }"#);
+        assert_eq!(
+            reason(&punct, r#"popups."a\"b\\c""#),
+            "`a\"b\\c` is no Nova popup id"
+        );
     }
 
     #[test]
