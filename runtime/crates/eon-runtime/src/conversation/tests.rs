@@ -283,6 +283,65 @@ fn another_folder_or_store_starts_new() {
 }
 
 #[test]
+fn resume_uses_the_store_at_launch_even_after_another_report() {
+    use std::os::unix::fs::symlink;
+
+    let root = crate::test_support::TempDir::new();
+    let launch_in = |number, store: &Path| {
+        let mut popup = launch(0, number);
+        popup.run.store = launch_store(store.into());
+        popup
+    };
+    let claim = |first: &Launch| {
+        let mut window = Window::EMPTY;
+        assert_eq!(window.claim(first, None, |_| Some(true)), Ok(true));
+        window
+    };
+    let report = |window: &mut Window, first: &Launch| {
+        window.report(&first.run.terminal, first.run.pid, &id(X), |_| Some(true));
+    };
+    let resumed = |window: &Window, store: &Path| {
+        let (_, target) = window.look(&launch_in(2, store), |_| Some(false));
+        target.map(|conversation| conversation.id)
+    };
+    let missing = root.join("missing");
+    let first = launch_in(1, &missing);
+    let mut window = claim(&first);
+    report(&mut window, &first);
+    assert_eq!(resumed(&window, &missing), Some(id(X)));
+    assert_eq!(resumed(&window, &root.join("also-missing")), None);
+
+    let a = root.join("a");
+    let b = root.join("b");
+    let link = root.join("store");
+    let alias = root.join("alias");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    symlink(&a, &link).unwrap();
+    symlink(&a, &alias).unwrap();
+
+    let created = alias.join("claude");
+    let first = launch_in(1, &created);
+    let mut window = claim(&first);
+    fs::create_dir(&created).unwrap();
+    report(&mut window, &first);
+    assert_eq!(resumed(&window, &created), Some(id(X)));
+
+    let first = launch_in(1, &link);
+    let mut window = claim(&first);
+    report(&mut window, &first);
+    let mut unchanged = window.clone();
+    report(&mut unchanged, &first);
+    assert_eq!(unchanged, window);
+    assert_eq!(resumed(&window, &link), Some(id(X)));
+    assert_eq!(resumed(&window, &alias), Some(id(X)));
+    fs::remove_file(&link).unwrap();
+    symlink(&b, &link).unwrap();
+    report(&mut window, &first);
+    assert_eq!(resumed(&window, &link), None);
+}
+
+#[test]
 fn the_entry_limit_drops_only_what_no_live_agent_owns_or_holds() {
     let live = |_: &Run| Some(true);
     let mut window = Window::EMPTY;

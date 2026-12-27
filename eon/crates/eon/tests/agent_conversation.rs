@@ -254,6 +254,27 @@ fn a_tab_reopens_the_conversation_that_claude_reported_last() {
 }
 
 #[test]
+fn moving_the_claude_store_link_starts_a_new_conversation() {
+    let window = Window::new();
+    let link = window.path("work/.claude");
+    let a = window.path("a");
+    let b = window.path("b");
+    fs::create_dir(&a).unwrap();
+    fs::create_dir(&b).unwrap();
+    symlink(&a, &link).unwrap();
+    let mut first = window.open("t1", 1);
+    assert_eq!(first.started(), None);
+    first.report(PROMPT, X, &window);
+    assert_eq!(first.end().0, 0);
+
+    fs::remove_file(&link).unwrap();
+    symlink(&b, &link).unwrap();
+    let second = window.open("t1", 2);
+    assert_eq!(second.started(), None);
+    assert_eq!(second.end().0, 0);
+}
+
+#[test]
 fn a_waiting_popup_never_overrides_a_newer_one() {
     for answer in ["\n", "n"] {
         let window = Window::remembers_x();

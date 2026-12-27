@@ -102,6 +102,14 @@ fn same_store(one: &Path, other: &Path) -> bool {
     one == other || folder(one).is_some_and(|found| folder(other) == Some(found))
 }
 
+// A symlink can move between reports. The JSON record requires a UTF-8 path.
+fn launch_store(store: PathBuf) -> PathBuf {
+    fs::canonicalize(&store)
+        .ok()
+        .filter(|path| path.to_str().is_some())
+        .unwrap_or(store)
+}
+
 impl Window {
     const EMPTY: Self = Self {
         version: VERSION,
@@ -346,7 +354,7 @@ impl Launch {
                 pid,
                 start: eon_process::process_info(pid).ok()??.start,
                 provider: CLAUDE.into(),
-                store,
+                store: launch_store(store),
                 id: None,
             },
         })
