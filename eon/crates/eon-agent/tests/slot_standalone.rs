@@ -791,29 +791,257 @@ fn direct_setsid_keeps_slot_until_command_exit() {
     job.finish(42);
 }
 
+fn terminal_job(mode: &str, code: i32) {
+    // The session parent plays the shell so the foreground job isn't orphaned.
+    let setup = r#"
+import fcntl, select, socket, termios
+mode = sys.argv[-1]
+master, slave = os.openpty()
+control, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+signal.signal(signal.SIGTSTP, signal.SIG_DFL)
+if mode != 'hangup':
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+pid = os.fork()
+if not pid:
+    if mode == 'hangup':
+        os.setsid()
+        fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+    else:
+        os.setpgid(0, 0)
+    os.dup2(slave, 0)
+    if mode == 'held':
+        os.dup2(slave, 2)
+        os.write(master, b'\x13')
+        while select.select([], [slave], [], 0)[1]:
+            os.sched_yield()
+    child.set_inheritable(True)
+    sys.argv.append(str(child.fileno()))
+    if mode == 'loop':
+        loop = '''for job in first second; do
+    "$@"
+    set -- "$1" slot run -- touch second
+done'''
+        os.execvp('bash', ['bash', '--noprofile', '--norc', '-c', loop, 'bash', *sys.argv[1:]])
+else:
+    child.close()
+    def timeout(*_):
+        raise TimeoutError(mode)
+    def finish():
+        result = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+        if mode == 'loop':
+            assert not os.path.exists('second'), 'Ctrl+C started the second slot job'
+        if mode != 'held':
+            assert 'Pid:\t-1\n' in open(f'/proc/self/fdinfo/{pinned}').read()
+        if mode in ('held', 'loop', 'split'):
+            assert result.si_code == os.CLD_KILLED and result.si_status == signal.SIGINT, result
+            sys.exit(130)
+        assert result.si_code == os.CLD_EXITED, result
+        sys.exit(result.si_status)
+    signal.signal(signal.SIGALRM, timeout)
+    try:
+        signal.alarm(90)
+        wrapper = os.pidfd_open(pid)
+        if mode == 'held':
+            while not open(f'/proc/{pid}/syscall').read().startswith('WAIT_NR '):
+                assert not select.select([control, wrapper], [], [], 0)[0]
+                os.sched_yield()
+            assert os.path.exists('state/slots/holders/1.json')
+            assert len(open('state/slots/log.jsonl').readlines()) == 2
+            assert not open(f'/proc/{pid}/task/{pid}/children').read().strip()
+            os.tcsetpgrp(slave, pid)
+            os.write(master, b'\x03')
+            assert not control.recv(32), 'command started despite Ctrl+C at grant'
+            finish()
+        command = int(control.recv(32))
+        pinned = os.pidfd_open(command)
+        assert os.getpgid(pid) == pid
+        if mode == 'split':
+            assert os.getpgid(command) == pid
+            control.sendall(b'p')
+            assert control.recv(1) == b'r'
+        assert os.getpgid(command) == (command if mode == 'split' else pid)
+        if mode == 'background':
+            assert os.tcgetpgrp(slave) == os.getpgrp()
+        elif mode == 'hangup':
+            os.close(master)
+        else:
+            os.tcsetpgrp(slave, pid)
+            if mode == 'term':
+                os.kill(pid, signal.SIGTERM)
+            elif mode in ('interrupt', 'split', 'loop', 'own130'):
+                os.write(master, b'\x03')
+                if mode == 'loop':
+                    finish()
+                if mode == 'split':
+                    # VINTR is sent before echo. TERM exposes a lost INT without a timeout.
+                    assert os.read(master, 1)
+                    os.kill(pid, signal.SIGTERM)
+            else:
+                os.write(master, b'\x1a')
+                stopped = os.waitid(os.P_PID, pid, os.WSTOPPED | os.WNOWAIT)
+                assert stopped.si_status == signal.SIGTSTP
+                while open(f'/proc/{command}/stat').read().split()[2] != 'T':
+                    os.sched_yield()
+                os.killpg(pid, signal.SIGCONT)
+                os.waitid(os.P_PID, pid, os.WCONTINUED)
+        if mode != 'background':
+            ready = select.select([control, wrapper], [], [])[0]
+            if wrapper in ready:
+                dead = os.waitid(os.P_PID, pid, os.WEXITED | os.WNOWAIT)
+                alive = not select.select([pinned], [], [], 0)[0]
+                raise AssertionError((mode, dead, 'command alive', alive))
+            ack = control.recv(1)
+            assert ack == b'+', (mode, 'unexpected signal or EOF', list(ack))
+        with open('state/slots/slot-1.lock') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                raise AssertionError('released while command alive')
+            except BlockingIOError:
+                pass
+        assert os.path.exists('state/slots/holders/1.json')
+        assert len(open('state/slots/log.jsonl').readlines()) == 2
+        assert len(open('fleet/quarry-quiet-pass.jsonl').readlines()) == 1
+        control.sendall(b'x')
+        finish()
+    finally:
+        signal.alarm(0)
+        if 'pinned' in locals():
+            try:
+                signal.pidfd_send_signal(pinned, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        # Keep the wrapper PID reserved until its whole test group is gone.
+        try:
+            os.killpg(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+"#;
+    let script = r#"
+import os, signal, sys
+mode, fd = sys.argv[1], int(sys.argv[2])
+signals = dict(term=signal.SIGTERM, hangup=signal.SIGHUP, own130=signal.SIGINT,
+               interrupt=signal.SIGINT, split=signal.SIGINT, suspend=signal.SIGCONT)
+if mode == 'loop':
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+if mode in signals:
+    sig = signals[mode]
+    watched = [sig, signal.SIGTERM] if mode == 'split' else [sig]
+    assert sig not in signal.pthread_sigmask(signal.SIG_BLOCK, watched)
+os.write(fd, str(os.getpid()).encode())
+if mode == 'split':
+    assert os.read(fd, 1) == b'p'
+    os.setpgid(0, 0)
+    os.write(fd, b'r')
+if mode in signals:
+    received = signal.sigwait(watched)
+    os.write(fd, b'+' if received == sig else bytes([received]))
+assert os.read(fd, 1) == b'x'
+sys.exit(130 if mode == 'own130' else 37)"#;
+    let setup = setup.replace("WAIT_NR", &libc::SYS_rt_sigtimedwait.to_string());
+    let mut job = Job::start(&setup, &["python3", "-c", script, mode], Stdio::inherit());
+    job.host.wait().unwrap();
+    job.finish(code);
+}
+
 #[test]
-fn mixed_terminals_and_preexisting_child_keep_original_path() {
+fn terminal_interrupt_stops_bash_slot_loop() {
+    terminal_job("loop", 130);
+}
+
+#[test]
+fn terminal_handled_interrupt_preserves_normal_exit_130() {
+    terminal_job("own130", 130);
+}
+
+#[test]
+fn child_sigint_returns_130_when_headless_or_inherited_ignored() {
+    let script = r#"import os, signal
+signal.signal(signal.SIGINT, signal.SIG_DFL)
+os.kill(os.getpid(), signal.SIGINT)"#;
+    let ignored = r#"signal.signal(signal.SIGINT, signal.SIG_IGN)
+m, s = os.openpty()
+os.set_inheritable(m, True)
+os.dup2(s, 1)"#;
+    for setup in ["", ignored] {
+        Job::start(setup, &["python3", "-c", script], Stdio::null()).finish(130);
+    }
+}
+
+#[test]
+fn terminal_interrupt_during_held_grant_prevents_spawn() {
+    terminal_job("held", 130);
+}
+
+#[test]
+fn terminal_term_holds_slot_until_command_exits() {
+    terminal_job("term", 143);
+}
+
+#[test]
+fn terminal_interrupt_reaches_command_in_another_group() {
+    terminal_job("split", 130);
+}
+
+#[test]
+fn terminal_hangup_reaches_session_leaders_command() {
+    terminal_job("hangup", 129);
+}
+
+#[test]
+fn terminal_preserves_job_control_and_handled_interrupt() {
+    for mode in ["suspend", "background", "interrupt"] {
+        terminal_job(mode, 37);
+    }
+}
+
+#[test]
+fn mixed_terminals_arm_but_preexisting_child_keeps_original_path() {
     let pty = "import fcntl,termios; m,s=os.openpty(); os.set_inheritable(m,True)";
-    let script = r#"import os
+    let script = r#"import os, signal, sys
 p=os.getppid()
 assert os.getpgrp()==p
+# sigtimedwait temporarily removes the waited signals from the visible SigBlk.
 for line in open(f'/proc/{p}/status'):
-    if line.startswith(('SigBlk:', 'SigCgt:')):
+    if line.startswith('SigCgt:') or (sys.argv[1]=='old' and line.startswith('SigBlk:')):
         assert not int(line.split()[1],16) & 0x4003
+assert not signal.pthread_sigmask(signal.SIG_BLOCK, []) & {signal.SIGHUP, signal.SIGINT, signal.SIGTERM}
+if sys.argv[1]=='tty':
+    import subprocess
+    probe = """import os, select
+parent = os.pidfd_open(os.getpid())
+if os.fork(): os._exit(0)
+select.select([parent], [], [])
+print(os.getppid())"""
+    assert int(subprocess.check_output([sys.executable, '-c', probe])) != p
+print(os.getpid(),file=open('command','w'))
 os.read(0,1)"#;
     for setup in [
         format!("{pty}; fcntl.ioctl(s,termios.TIOCSCTTY,0)"),
         format!("{pty}; os.dup2(s,1)"),
         "if not os.fork():\n    print(os.getpid(),file=open('old','w'))\n    signal.pause()".into(),
     ] {
-        let mut job = Job::start(&setup, &["python3", "-c", script], Stdio::null());
-        if setup.starts_with("if") {
+        let mode = if setup.starts_with("if") {
+            "old"
+        } else {
+            "tty"
+        };
+        let start = || Job::start(&setup, &["python3", "-c", script, mode], Stdio::null());
+        let mut job = start();
+        if mode == "old" {
             job.track("old");
         }
         drop(job.host.stdin.take());
         job.finish(0);
         if let Some(old) = job.pins.get(1) {
             pidfd_send_signal(old, Signal::KILL).unwrap();
+        } else {
+            drop(job);
+            let mut stopped = start();
+            stopped.track("command");
+            stopped.send(Signal::TERM);
+            stopped.finish(143);
+            assert!(reaped(&stopped.pins[1]));
         }
     }
 }

@@ -13,9 +13,9 @@ names the old key and its replacement.
 - A new tab now stays in place when you try to move it left or right before choosing a folder (eon-m599l).
 - On Linux, when many agents finish together, Eon takes turns checking which ones still have work running in the background. (eon-zvo18)
 - `slot ls` no longer repeats running jobs as waiters. Failed queue writes
-  preserve other jobs' lines. For a local job without a terminal, a stop
-  signal still works while the grant message waits on a full error pipe
-  or socket. If rota cannot reopen the pipe, it can skip the message.
+  preserve other jobs' lines. For a local job, a stop signal still works
+  while the grant message waits on a full pipe or socket or a paused
+  terminal. If rota cannot reopen the pipe or terminal, it can skip the message.
   The quiet scheduler retries read errors and `slot quiet status` reports
   them as JSON with exit 2. To fix loose Quarry log permissions, run
   `chmod 600 quarry-quiet-pass.jsonl` in the fleet state directory or,
@@ -47,14 +47,17 @@ names the old key and its replacement.
   nothing. Invalid times are refused and changing the requested duration
   leaves the original wait intact. `slot quiet run` now rejects `--now` and
   `slot quiet book` rejects `--booked-start` (`eon-mswqu`, `eon-ru825`).
-- For plain local runs without a terminal, `rota slot run` and
-  `eon agent slot run` now forward TERM, INT and HUP to the command and
-  adopted children and hold the slot until they exit. This requires
-  `/dev/tty` to fail with `ENXIO`, no terminal on any standard stream and
-  a wrapper able to supervise its own children. The first handled signal
-  sets the exit code to 128 plus its number. A signal sent only to the
-  wrapper in a terminal (`eon-gnb9g`), or KILL sent to the wrapper
-  (`eon-a66un`), can still leave the command running after release (`eon-unoxy`).
+- For plain local runs, the `rota slot run` or `eon agent slot run` wrapper
+  now forwards TERM, INT and HUP to the command and keeps the slot until
+  it exits, including in a terminal (`eon-gnb9g`). If a command in the
+  wrapper's foreground group handles Ctrl+C and continues, the wrapper
+  waits and returns the command's exit status. In a terminal, processes
+  the command started can keep running after it exits and the slot is free.
+  Without a terminal, the wrapper also stops and waits for adopted children
+  (`eon-unoxy`). The first cancellation sets the logged status, and
+  normally the shell status, to 128 plus the signal number.
+  Sending KILL to the wrapper (`eon-a66un`) or running where it cannot
+  supervise children can still leave work in a released slot.
 - A late answer to a scroll no longer disconnects the pane after a copy, key or
   selection was refused while a program held its output. In a rare case at the
   end of a selection the pane reconnects by itself instead. That selection is

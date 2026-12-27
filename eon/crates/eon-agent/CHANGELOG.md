@@ -6,9 +6,9 @@ see.
 ## Unreleased
 
 - `slot ls` no longer repeats running jobs as waiters. Failed queue writes
-  preserve other jobs' lines. For a local job without a terminal, a stop
-  signal still works while the grant message waits on a full error pipe
-  or socket. If rota cannot reopen the pipe, it can skip the message.
+  preserve other jobs' lines. For a local job, a stop signal still works
+  while the grant message waits on a full pipe or socket or a paused
+  terminal. If rota cannot reopen the pipe or terminal, it can skip the message.
   The quiet scheduler retries read errors and `slot quiet status` reports
   them as JSON with exit 2. To fix loose Quarry log permissions, run
   `chmod 600 quarry-quiet-pass.jsonl` in the fleet state directory or,
@@ -22,13 +22,15 @@ see.
   leaves the original wait intact. `slot quiet run` now rejects `--now` and
   `slot quiet book` rejects `--booked-start` (`eon-mswqu`, `eon-ru825`).
 
-- Without a terminal, `rota slot run` now forwards TERM, INT and HUP to
-  the command and adopted children and holds the slot until they exit
-  (`eon-unoxy`). This requires `ENXIO` opening `/dev/tty`, no terminal on
-  any standard stream and a wrapper able to supervise its own children.
-  Allow 60 seconds for cleanup before escalation to KILL. Signalling only
-  the wrapper in a terminal (`eon-gnb9g`) or sending KILL to the wrapper
-  (`eon-a66un`) can still leave work running after the slot is released.
+- In a terminal, `rota slot run` now passes TERM, INT and HUP sent to the
+  wrapper to its direct command and holds the slot until the command exits
+  (`eon-gnb9g`). A command that handles Ctrl+C can continue and return its
+  own status. In a terminal, processes the command started can keep running
+  after it exits and the slot is free. Without a terminal, the wrapper also
+  stops and waits for adopted children (`eon-unoxy`). Allow 60 seconds before
+  escalation to KILL.
+  Killing the wrapper with KILL (`eon-a66un`) or running where it cannot
+  supervise children can still leave work running after the slot is released.
 
 - `retire` no longer refuses because an unrelated process has mapped an io_uring
   or has a name that is not valid UTF-8, or, as root, because of kernel threads

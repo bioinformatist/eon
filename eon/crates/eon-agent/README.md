@@ -215,30 +215,47 @@ its exit status, or 128 plus the signal that ended it. If rota cannot register
 a ticket, it exits 3 and prints
 the queue directory that needs write access.
 
-For a plain local run without a terminal, send TERM, INT or HUP to the
-wrapper to stop the job. This applies when opening `/dev/tty` fails with
-`ENXIO` and none of the three standard streams is a terminal. The wrapper
-checks for cancellation just before spawning. A signal during launch can
-reach the command only after it starts. The first signal the wrapper handles
-sets the exit code to 128 plus its number. A signal after the final check
-before logging the exit takes effect after unlock and leaves that record intact.
+For a plain local run, send TERM, INT or HUP to the wrapper to stop the job.
+The wrapper checks for cancellation just before spawning. A signal during
+launch can reach the command only after it starts. The first cancellation
+sets the logged and shell status to 128 plus the signal number. A signal
+after the final check before logging the exit takes effect after unlock
+and leaves that record intact.
 Signals the wrapper inherited as ignored or blocked, such as HUP under
-`nohup`, do not trigger a stop.
+`nohup`, do not trigger a stop. With or without a terminal, signalling the
+whole process group can deliver the signal twice to the command.
 
-The wrapper signals its command and any children it adopts, even in another
+With a terminal, the wrapper forwards a stop only to its direct command.
+Processes started by that command can keep running after it exits and
+the slot is free. When the wrapper's group is in the foreground, the wrapper
+forwards Ctrl+C to a command that has left the group. A command that takes
+the foreground itself receives Ctrl+C directly. If the command stays in
+the wrapper's foreground group and handles Ctrl+C, the wrapper waits for
+its exit status. If the wrapper leads the session, it passes a terminal
+hangup to the command.
+
+In a terminal, if the final status is INT and the wrapper inherited the
+default, unblocked INT action, it dies by INT after cleanup so Bash stops
+the loop. An INT sent directly to the wrapper and observed during cleanup
+counts even if the command already exited normally. If TERM started
+cancellation first, the logged status is 143 and the wrapper normally exits
+with it.
+
+Without a terminal (`ENXIO` opening `/dev/tty` and no terminal on standard
+streams), the wrapper also signals any children it adopts, even in another
 session. A waiting shell can delay delivery to its children until it exits.
-Signalling the whole process group, as `timeout` can do, may deliver the
-signal twice to the command (directly and through the wrapper), cutting
-short cleanup in programs that exit immediately on a second signal.
+A stop can also end a server that the job itself started.
+
 Sending the same signal to the wrapper again does not reach the command a
 second time. Send another of the three signals, or wait for KILL.
-A stop also ends a server that the job itself started. A stop can take up
-to 60 seconds before the wrapper sends KILL. Wait longer than that before
-sending KILL to the wrapper itself. The wrapper keeps waiting and reports
+A stop can take up to 60 seconds before the wrapper sends KILL. Wait longer
+than that before sending KILL to the wrapper itself. The wrapper keeps waiting and reports
 children still present five seconds after KILL when stderr is writable.
 A job running as another user may hold the slot until it ends on its own.
+After the command exits, the wrapper can still wait for the queue lock to
+finish cleanup. Ctrl+C and TERM do not end that wait.
 
-With a terminal, or when the wrapper cannot safely supervise (for example,
+When the wrapper cannot safely supervise (for example,
 it already has children or cannot read its own child list), the wrapper
 still waits only for the command. Signalling just the wrapper in those
 cases, or killing it with KILL in any case, can leave work running in a

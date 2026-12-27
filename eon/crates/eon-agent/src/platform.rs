@@ -1,5 +1,5 @@
 //! Operations without a behavior-equivalent safe std/rustix 1.1.4 API.
-use rustix::process::{Pid, Signal};
+use rustix::process::{Pid, Signal, getpgid, getpgrp};
 use std::fs::File;
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, IntoRawFd};
@@ -30,11 +30,15 @@ pub(crate) struct SlotSignals {
     mask: libc::sigset_t,
     child: libc::sigaction,
     previous: Option<Pid>,
+    pub(crate) terminal: bool,
+    pub(crate) started: bool,
+    session_leader: bool,
+    pub(crate) direct: Option<Pid>,
     pub(crate) first: Option<Signal>,
 }
 
 impl SlotSignals {
-    pub(crate) fn block() -> Option<Self> {
+    pub(crate) fn block(terminal: bool) -> Option<Self> {
         use std::mem::zeroed;
         use std::ptr::{null, null_mut};
         let ok = |rc| (rc == 0).then_some(());
@@ -48,6 +52,10 @@ impl SlotSignals {
                 child,
                 set: zeroed(),
                 first: None,
+                terminal,
+                started: false,
+                session_leader: terminal && libc::getsid(0) == libc::getpid(),
+                direct: None,
                 previous: rustix::process::child_subreaper().ok()?,
             };
             let mut action: libc::sigaction = zeroed();
@@ -60,7 +68,9 @@ impl SlotSignals {
             }
             ok(libc::sigprocmask(libc::SIG_BLOCK, &s.set, null_mut()))?;
             ok(libc::sigaction(libc::SIGCHLD, &zeroed(), null_mut()))?;
-            rustix::process::set_child_subreaper(Some(Pid::INIT)).ok()?;
+            if !terminal {
+                rustix::process::set_child_subreaper(Some(Pid::INIT)).ok()?;
+            }
             Some(s)
         }
     }
@@ -68,9 +78,29 @@ impl SlotSignals {
     pub(crate) fn next(&self, nanos: Option<libc::c_long>) -> Option<Signal> {
         let timeout = nanos.map(|tv_nsec| libc::timespec { tv_sec: 0, tv_nsec });
         let limit = timeout.as_ref().map_or(std::ptr::null(), |t| t);
-        // SAFETY: blocked signals and live timeout (null waits indefinitely on Linux).
-        let sig = unsafe { libc::sigtimedwait(&self.set, std::ptr::null_mut(), limit) };
-        Signal::from_named_raw(sig).filter(|s| *s != Signal::CHILD)
+        loop {
+            let mut info = std::mem::MaybeUninit::zeroed();
+            // SAFETY: live buffers, blocked signals and a null or live Linux timeout.
+            let sig = unsafe { libc::sigtimedwait(&self.set, info.as_mut_ptr(), limit) };
+            let signal = Signal::from_named_raw(sig)?;
+            // SAFETY: sigtimedwait filled info on success.
+            let code = unsafe { info.assume_init() }.si_code;
+            // VINTR reaches only the foreground group. HUP can target the session leader alone.
+            if self.terminal
+                && self.started
+                && code == libc::SI_KERNEL
+                && (sig == libc::SIGINT || (sig == libc::SIGHUP && !self.session_leader))
+                && self
+                    .direct
+                    .is_none_or(|pid| getpgid(Some(pid)) == Ok(getpgrp()))
+            {
+                if nanos == Some(0) {
+                    continue;
+                }
+                return None;
+            }
+            return (signal != Signal::CHILD).then_some(signal);
+        }
     }
 
     pub(crate) fn on_exec(&self, cmd: &mut Command) {

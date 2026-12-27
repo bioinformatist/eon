@@ -19,14 +19,18 @@ fn warn(pids: &HashSet<i32>) -> bool {
 pub(super) fn arm() -> Option<SlotSignals> {
     let status = fs::read_to_string("/proc/thread-self/status").ok()?;
     let pid = format!("NSpid:\t{}", process::id());
-    (File::open("/dev/tty").err()?.raw_os_error()? == libc::ENXIO
-        && !io::stdin().is_terminal()
-        && !io::stdout().is_terminal()
-        && !io::stderr().is_terminal()
-        && status.lines().any(|s| s == "Threads:\t1")
+    let terminal = io::stdin().is_terminal()
+        || io::stdout().is_terminal()
+        || io::stderr().is_terminal()
+        || match File::open("/dev/tty") {
+            Ok(_) => true,
+            Err(e) if e.raw_os_error() == Some(libc::ENXIO) => false,
+            Err(_) => return None,
+        };
+    (status.lines().any(|s| s == "Threads:\t1")
         && status.lines().any(|s| s == pid)
         && fs::read(CHILDREN).ok()?.is_empty())
-    .then(SlotSignals::block)?
+    .then(|| SlotSignals::block(terminal))?
 }
 
 impl SlotSignals {
@@ -36,9 +40,13 @@ impl SlotSignals {
             return Ok(self.stop(sig));
         }
         let leader = Pid::from_child(&cmd.spawn()?);
+        // A terminal key can still be pending after we reap the command it reached.
+        self.started = true;
+        self.direct = self.terminal.then_some(leader);
         loop {
             while let Ok(Some((pid, st))) = wait(WaitOptions::NOHANG) {
-                if pid == leader {
+                if pid == leader && (st.exited() || st.signaled()) {
+                    self.direct = None;
                     return Ok(ExitStatus::from_raw(st.as_raw()));
                 }
             }
@@ -55,19 +63,32 @@ impl SlotSignals {
         let mut sent = HashMap::<Pid, (usize, Option<Instant>)>::new();
         let mut warned = HashSet::new();
         loop {
+            if self.terminal && self.direct.is_none() {
+                return ExitStatus::from_raw(first.as_raw());
+            }
             match wait(WaitOptions::NOHANG) {
                 Err(rustix::io::Errno::CHILD) => return ExitStatus::from_raw(first.as_raw()),
-                Ok(Some((pid, _))) => {
+                Ok(Some((pid, st))) if st.exited() || st.signaled() => {
+                    if self.direct == Some(pid) {
+                        self.direct = None;
+                    }
                     sent.remove(&pid);
                     continue;
                 }
+                Ok(Some(_)) => continue,
                 _ => (),
             }
             // Only this thread reaps. Each child keeps its PID through this pass.
-            let children = fs::read_to_string(CHILDREN).unwrap_or_default();
+            let children =
+                (!self.terminal).then(|| fs::read_to_string(CHILDREN).unwrap_or_default());
             let mut survivors = HashSet::new();
-            let pids = children.split_whitespace().filter_map(|s| s.parse().ok());
-            for pid in pids.filter(|p| *p > 0).filter_map(Pid::from_raw) {
+            let adopted = children
+                .iter()
+                .flat_map(|s| s.split_whitespace())
+                .filter_map(|s| s.parse().ok())
+                .filter(|p| *p > 0)
+                .filter_map(Pid::from_raw);
+            for pid in self.direct.into_iter().chain(adopted) {
                 let (n, killed) = sent.entry(pid).or_default();
                 if Instant::now() >= until {
                     let _ = kill_process(pid, Signal::KILL);

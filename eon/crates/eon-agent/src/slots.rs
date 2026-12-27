@@ -954,22 +954,30 @@ fn slot_stderr(
     use rustix::fs::{FileType, OFlags, fcntl_getfl, fstat};
     use rustix::net::{SendFlags, send};
     let err = io::stderr();
-    let kind = FileType::from_raw_mode(fstat(&err).ok()?.st_mode);
+    let stat = fstat(&err).ok()?;
+    let kind = FileType::from_raw_mode(stat.st_mode);
     let blocking = !fcntl_getfl(&err).ok()?.contains(OFlags::NONBLOCK);
     if !blocking {
         signals = None;
     }
-    // A dup shares O_NONBLOCK. Only reopen a blocking pipe.
+    // A dup shares O_NONBLOCK. Reopening a PTY master would allocate another PTY.
     let pipe = blocking && kind == FileType::Fifo;
-    let writer = if pipe {
+    let tty = signals.is_some() && err.is_terminal();
+    if tty && stat.st_rdev == libc::makedev(5, 2) {
+        return None;
+    }
+    let writer = if pipe || tty {
         OpenOptions::new()
             .write(true)
-            .custom_flags(libc::O_NONBLOCK)
+            .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
             .open("/proc/self/fd/2")
             .ok()
     } else {
         None
     };
+    if tty && writer.is_none() {
+        return None;
+    }
     let mut bytes = line.as_bytes();
     if signals.is_none() && bytes.len() > libc::PIPE_BUF {
         bytes = b"slot: diagnostic too long\n";
@@ -1287,7 +1295,6 @@ fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Fail
                 }),
                 _ => child.status(),
             }
-            .map(exit_code)
             .map_err(|e| {
                 let failure = io_failure(format!("cannot start {}: {e}", options.argv[0]));
                 if holder.ticket.routed() {
@@ -1309,7 +1316,7 @@ fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Fail
             };
             if let Some(sig) = signals.next(Some(0)) {
                 drop(queue);
-                status = Ok(exit_code(signals.stop(sig)));
+                status = Ok(signals.stop(sig));
             } else if held? {
                 break queue?;
             }
@@ -1318,7 +1325,11 @@ fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Fail
             "exit",
             &holder.ticket,
             Some(slot),
-            Some(status.as_ref().map_or_else(|error| error.0, |code| *code)),
+            Some(
+                status
+                    .as_ref()
+                    .map_or_else(|error| error.0, |st| exit_code(*st)),
+            ),
         );
         if let Err(e) = quiet::record_job(slots.config, "end", &holder) {
             let p = slots.program;
@@ -1336,7 +1347,17 @@ fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Fail
             slots.program
         );
     }
-    status
+    // Bash stops a loop on death by SIGINT, but continues after a normal exit 130.
+    if local.as_ref().is_some_and(|signals| signals.terminal)
+        && status
+            .as_ref()
+            .is_ok_and(|st| st.signal() == Some(libc::SIGINT))
+    {
+        use rustix::process::{Signal, getpid, kill_process};
+        drop(local);
+        let _ = kill_process(getpid(), Signal::INT);
+    }
+    status.map(exit_code)
 }
 
 fn list(
