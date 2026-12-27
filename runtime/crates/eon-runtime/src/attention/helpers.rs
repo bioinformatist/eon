@@ -58,7 +58,7 @@ impl Worker {
     /// A worker that samples nothing: its results are what the returned
     /// sender delivers; holding the third value keeps `submit` open.
     #[cfg(test)]
-    pub(super) fn manual() -> (Self, SyncSender<(u64, bool)>, Box<dyn std::any::Any>) {
+    pub(super) fn manual() -> (Self, SyncSender<(u64, bool)>, impl Fn() -> Vec<u64>) {
         let (sender, jobs) = mpsc::sync_channel(16);
         let (results, receiver) = mpsc::sync_channel(16);
         (
@@ -69,7 +69,7 @@ impl Worker {
                 parked: false,
             },
             results,
-            Box::new(jobs),
+            move || jobs.try_iter().map(|(sample, _, _, _)| sample).collect(),
         )
     }
 

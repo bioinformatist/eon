@@ -214,6 +214,7 @@ impl Attention {
             helper_worker: None,
             helper_pending: Vec::new(),
             helper_sample: 0,
+            helper_last: Default::default(),
         })
     }
 }

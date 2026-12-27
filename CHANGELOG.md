@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- On Linux, when many agents finish together, Eon takes turns checking which ones still have work running in the background. (eon-zvo18)
 - `slot ls` no longer repeats running jobs as waiters. Failed queue writes
   preserve other jobs' lines. For a local job without a terminal, a stop
   signal still works while the grant message waits on a full error pipe

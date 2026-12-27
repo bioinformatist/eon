@@ -16,6 +16,7 @@ use orbit_protocol::management::{
 };
 use std::{
     cmp::Reverse,
+    collections::HashMap,
     ffi::OsStr,
     os::unix::ffi::OsStrExt,
     path::Path,
@@ -463,6 +464,7 @@ pub(super) struct Attention {
     helper_worker: Option<helpers::Worker>,
     helper_pending: Vec<HelperPending>,
     helper_sample: u64,
+    helper_last: HashMap<String, u64>,
 }
 
 struct HelperPending {
@@ -505,6 +507,7 @@ impl Attention {
             helper_worker: None,
             helper_pending: Vec::new(),
             helper_sample: 0,
+            helper_last: HashMap::new(),
         }
     }
 
@@ -594,7 +597,9 @@ impl Attention {
         if due {
             self.next_poll = now + POLL_INTERVAL;
         }
-        for session in sessions {
+        let mut replies = Vec::new();
+        let mut offers = Vec::new();
+        for (index, session) in sessions.iter_mut().enumerate() {
             if !targets.iter().any(|target| target.session == session.id)
                 || drain && !sessions::status_answered(session)
             {
@@ -628,33 +633,60 @@ impl Attention {
                 sessions::read_program_status(session)
             {
                 if helpers::needs_inspection(&status) && Instant::now() < deadline {
-                    if self.helper_worker.is_none() {
-                        self.helper_worker = helpers::Worker::start();
-                    }
-                    self.helper_sample += 1;
-                    if self.helper_worker.as_ref().is_some_and(|worker| {
-                        worker.submit(self.helper_sample, status.clone(), deadline)
-                    }) {
-                        // needs_inspection implies an Idle/Done OSC 7501 record: yield trust at once.
-                        if let Some(terminal) = self.terminals.iter_mut().find(|t| {
-                            t.session == session.id
-                                && t.run == session.run_id()
-                                && status.update >= t.update
-                        }) {
-                            terminal.clear_trust();
-                            terminal.trust_quiet = false;
-                        }
-                        self.helper_pending.push(HelperPending {
-                            sample: self.helper_sample,
-                            session: session.id.clone(),
-                            run: session.run_id().to_owned(),
-                            status,
-                            replied: observed,
-                            deadline,
-                        });
-                        continue;
-                    }
+                    // New contenders start behind anyone refused on an earlier pass.
+                    let last = self
+                        .helper_last
+                        .entry(session.id.clone())
+                        .or_insert(self.helper_sample);
+                    offers.push((*last, replies.len()));
                 }
+                replies.push((index, status, observed, deadline, None));
+            }
+        }
+        // Oldest admission first, with session order breaking ties.
+        offers.sort_unstable();
+        for (_, slot) in offers {
+            let (_, status, _, deadline, sample) = &mut replies[slot];
+            if Instant::now() >= *deadline {
+                continue;
+            }
+            if self.helper_worker.is_none() {
+                self.helper_worker = helpers::Worker::start();
+            }
+            self.helper_sample += 1;
+            if !self
+                .helper_worker
+                .as_ref()
+                .is_some_and(|worker| worker.submit(self.helper_sample, status.clone(), *deadline))
+            {
+                // A slot freed mid-pass must not let a later reply jump this one.
+                break;
+            }
+            *sample = Some(self.helper_sample);
+        }
+
+        for (index, status, observed, deadline, sample) in replies {
+            let session = &mut sessions[index];
+            if let Some(sample) = sample {
+                self.helper_last.insert(session.id.clone(), sample);
+                // needs_inspection implies an Idle/Done OSC 7501 record: yield trust at once.
+                if let Some(terminal) = self.terminals.iter_mut().find(|t| {
+                    t.session == session.id
+                        && t.run == session.run_id()
+                        && status.update >= t.update
+                }) {
+                    terminal.clear_trust();
+                    terminal.trust_quiet = false;
+                }
+                self.helper_pending.push(HelperPending {
+                    sample,
+                    session: session.id.clone(),
+                    run: session.run_id().to_owned(),
+                    status,
+                    replied: observed,
+                    deadline,
+                });
+            } else {
                 self.apply(targets, &session.id, session.run_id(), status, observed);
                 self.maybe_probe_trust(targets, session, now, drain);
             }
@@ -692,6 +724,8 @@ impl Attention {
 
     /// Drops the attention of removed targets and of ended or replaced runs.
     pub(super) fn retain(&mut self, targets: &[Target], sessions: &[RunningSession]) {
+        self.helper_last
+            .retain(|session, _| targets.iter().any(|target| target.session == *session));
         self.helper_pending.retain(|pending| {
             targets
                 .iter()
@@ -4030,6 +4064,123 @@ mod tests {
                 cfg!(target_os = "linux") && matches!(state, Done | Idle)
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    enum HelperPass {
+        Together,
+        Full,
+        Ended,
+        Staggered,
+    }
+
+    #[cfg(target_os = "linux")]
+    fn helper_batches(case: HelperPass) -> Vec<String> {
+        use orbit_protocol::management::{ProcessIdentity, ProgramProcesses};
+
+        let root = TempDir::new();
+        let mut sessions: Vec<_> = (1..=32)
+            .map(|n| {
+                sessions::tests::tombstoned_session(&root, n, TerminationReason::NaturalExit).0
+            })
+            .collect();
+        let panes: Vec<_> = sessions.iter().map(|s| s.id.as_str()).collect();
+        let (mut targets, _) = targets(&[snapshot("t", vec![tab("t", &panes, &[], None)])]);
+        let (worker, results, jobs) = helpers::Worker::manual();
+        let mut attention = Attention::new(true);
+        attention.helper_worker = Some(worker);
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(3600);
+        attention.next_poll = deadline;
+        let poll =
+            |att: &mut Attention, targets: &[Target], sessions: &mut [RunningSession], update| {
+                let mut reply = status(update, vec![record("", Done, Some(Working), update)]);
+                reply.background = 1;
+                reply.processes = ProgramProcesses {
+                    background: vec![ProcessIdentity { pid: 2, start: 1 }],
+                    complete: true,
+                    foreground: Some(ProcessIdentity { pid: 1, start: 1 }),
+                };
+                let ready = match (&case, update) {
+                    (HelperPass::Staggered, 2) => &mut sessions[17..],
+                    (HelperPass::Staggered, _) => &mut sessions[..17],
+                    _ => &mut *sessions,
+                };
+                for session in ready {
+                    sessions::tests::set_clock(session, now);
+                    sessions::tests::keep_status(session, &reply, deadline);
+                }
+                att.poll(targets, sessions, now);
+            };
+        let batch = |att: &Attention| {
+            jobs()
+                .into_iter()
+                .map(|sample| {
+                    let pending = att
+                        .helper_pending
+                        .iter()
+                        .find(|p| p.sample == sample)
+                        .unwrap();
+                    results.try_send((sample, false)).unwrap();
+                    pending.session.clone()
+                })
+                .collect::<Vec<_>>()
+        };
+
+        poll(&mut attention, &targets, &mut sessions, 1);
+        assert_eq!(
+            state(&attention, &targets, "terminal-17", now),
+            Some(State::Background)
+        );
+        // The worker takes nothing until the entire pass has finished.
+        if matches!(case, HelperPass::Full) {
+            let before = attention.helper_sample;
+            poll(&mut attention, &targets, &mut sessions, 2);
+            assert!(
+                attention.helper_sample - before <= 1,
+                "another offer after a refusal could skip the waiting terminal"
+            );
+        }
+        assert_eq!(batch(&attention), terminal_ids(1..=16));
+        if matches!(case, HelperPass::Staggered) {
+            poll(&mut attention, &targets, &mut sessions, 2);
+            assert_eq!(batch(&attention), terminal_ids(18..=32));
+        }
+        if matches!(case, HelperPass::Ended) {
+            let ended = sessions.remove(15);
+            targets.retain(|t| t.session != ended.id);
+        }
+        attention.retain(&targets, &sessions);
+        poll(&mut attention, &targets, &mut sessions, 3);
+        batch(&attention)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn terminal_ids(numbers: impl Iterator<Item = usize>) -> Vec<String> {
+        numbers.map(|n| format!("terminal-{n}")).collect()
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn slow_helper_worker_reaches_every_terminal_in_two_batches() {
+        for case in [HelperPass::Together, HelperPass::Full] {
+            assert_eq!(helper_batches(case), terminal_ids(17..=32));
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn helper_order_survives_the_last_served_terminal_ending() {
+        assert_eq!(helper_batches(HelperPass::Ended), terminal_ids(17..=32));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn staggered_replies_preserve_a_refused_terminals_turn() {
+        assert_eq!(
+            helper_batches(HelperPass::Staggered),
+            terminal_ids([17].into_iter().chain(1..=15))
+        );
     }
 
     #[test]
