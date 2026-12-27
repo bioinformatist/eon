@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Venus now checks only the window width before refusing a new column, so a
+  very low window can still open one (`eon-4jn0d`).
 - A startup animation style that starts with a hyphen is refused with an error naming `anima.style` (`eon-yroka`).
 - Action needed: for quiet windows, set `state_file` to `<dir>/boat-state/last-pick`,
   where `<dir>` is `slots.quiet.fleet_state_dir` or, if unset, `slots.legacy_dir`.

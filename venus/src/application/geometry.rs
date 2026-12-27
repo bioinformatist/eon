@@ -192,9 +192,15 @@ pub(super) fn admits_column(
     if columns == 0 || columns >= MAX_COLUMNS {
         return true;
     }
-    let width = workspace_column_width(content.width as f32, columns + 1, metrics);
-    surface_size(PhysicalSize::new(width as u32, content.height), metrics)
-        .is_some_and(|size| size.cols >= MIN_COLUMN_CELLS)
+    let cell = metrics.width.round() as u32;
+    let Some(padding) = (metrics.padding.round() as u32).checked_mul(2) else {
+        return false;
+    };
+    let width = workspace_column_width(content.width as f32, columns + 1, metrics) as u32;
+    width <= u32::from(u16::MAX)
+        && padding < width
+        && cell != 0
+        && (width - padding) / cell >= u32::from(MIN_COLUMN_CELLS)
 }
 
 pub(super) fn surface_size(screen: PhysicalSize<u32>, metrics: CellMetrics) -> Option<SurfaceSize> {
@@ -490,5 +496,36 @@ mod tests {
         let narrow = PhysicalSize::new(column - 1, 600);
         assert!(admits_column(narrow, 0, metrics));
         assert!(admits_column(narrow, MAX_COLUMNS, metrics));
+    }
+
+    #[test]
+    fn low_window_admits_column_by_width_alone() {
+        // Tall cells leave no full row in a 20 pixel high content area.
+        let metrics = CellMetrics {
+            height: 18.0,
+            padding: 4.0,
+            ..CellMetrics::for_scale(1.0)
+        };
+        let column = u32::from(MIN_COLUMN_CELLS) * metrics.width.round() as u32
+            + 2 * metrics.padding.round() as u32;
+        // The card gap at this padding.
+        let gap = 3;
+        let existing = 1;
+        let count = existing as u32 + 1;
+        let window = column * count + gap * (count + 1);
+        assert!(surface_size(PhysicalSize::new(column, 800), metrics).is_some());
+        assert!(surface_size(PhysicalSize::new(column, 20), metrics).is_none());
+        for height in [800, 20] {
+            assert!(admits_column(
+                PhysicalSize::new(window, height),
+                existing,
+                metrics
+            ));
+            assert!(!admits_column(
+                PhysicalSize::new(window - 1, height),
+                existing,
+                metrics
+            ));
+        }
     }
 }
