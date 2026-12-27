@@ -3375,6 +3375,7 @@ impl Workspace {
     }
 
     fn move_direction(&mut self, tab_index: usize, direction: Direction) -> Result<(), Failure> {
+        self.require_established(tab_index)?;
         match direction {
             Direction::Left | Direction::Right => {
                 let neighbor = if direction == Direction::Left {
@@ -3393,7 +3394,6 @@ impl Workspace {
                 }
             }
             Direction::Up | Direction::Down => {
-                self.require_established(tab_index)?;
                 let tab = &mut self.tabs[tab_index];
                 if tab.selected_popup.is_some() {
                     return Err(action_error(
@@ -10994,6 +10994,63 @@ pub(crate) mod tests {
             "choose-directory-first"
         );
         assert_eq!(workspace.snapshot(), pending);
+    }
+
+    #[test]
+    fn pending_tabs_refuse_moves_in_both_directions_even_at_edges() {
+        use crate::events::{Events, Projection};
+
+        let mut set = WorkspaceSet::pending(
+            "/runtime".into(),
+            "/".into(),
+            Some("/".into()),
+            catalog(),
+            prepared,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let send = |set: &mut WorkspaceSet, id, action| {
+            set.dispatch(id, None, Action::Workspace(action), prepared, |_| Ok(()))
+        };
+        send(&mut set, "new2", WorkspaceAction::CreateTab).unwrap();
+        send(&mut set, "new3", WorkspaceAction::CreateTab).unwrap();
+        for tab in ["t2", "t1", "t3"] {
+            send(&mut set, tab, WorkspaceAction::FocusId(tab.into())).unwrap();
+            assert_eq!(set.snapshot().active_tab, tab);
+            for direction in [Direction::Left, Direction::Right] {
+                let mut moved = set.clone();
+                let result = send(&mut moved, "move", WorkspaceAction::Move(direction));
+                assert_eq!(result.unwrap_err().code, "choose-directory-first");
+                assert_eq!(moved, set);
+
+                let mut events = Events::new("test");
+                events.publish(Projection::new(&[set.snapshot()], vec![]), |_| 0);
+                let seq = events.seq();
+                events.publish(Projection::new(&[moved.snapshot()], vec![]), |_| 0);
+                assert_eq!(events.seq(), seq);
+            }
+        }
+    }
+
+    #[test]
+    fn a_finished_caller_tab_can_move_both_ways_while_the_active_tab_waits() {
+        let mut set = one_terminal_set();
+        set.workspaces[0].home = Some("/".into());
+        let create = Action::Workspace(WorkspaceAction::CreateTab);
+        set.dispatch("new", None, create, prepared, |_| Ok(()))
+            .unwrap();
+        for (id, direction, order) in [
+            ("right", Direction::Right, ["t2", "t1"]),
+            ("left", Direction::Left, ["t1", "t2"]),
+        ] {
+            let action = Action::Workspace(WorkspaceAction::Move(direction));
+            set.dispatch(id, Some("terminal-1"), action, prepared, |_| Ok(()))
+                .unwrap();
+            let snapshot = set.snapshot();
+            assert_eq!(snapshot.active_tab, "t2");
+            assert!(snapshot.tabs.iter().any(|t| t.id == "t2" && t.pending));
+            assert!(set.tab_ids().map(String::as_str).eq(order));
+        }
     }
 
     #[test]

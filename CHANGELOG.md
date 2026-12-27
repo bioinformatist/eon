@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- A new tab now stays in place when you try to move it left or right before choosing a folder (eon-m599l).
 - On Linux, when many agents finish together, Eon takes turns checking which ones still have work running in the background. (eon-zvo18)
 - `slot ls` no longer repeats running jobs as waiters. Failed queue writes
   preserve other jobs' lines. For a local job without a terminal, a stop
