@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Eon now preserves the reason when an editor sends a long error with accented
+  characters and accepts complete Neovim replies already read at the deadline (`eon-xa293`).
 - Close prompts and column close warnings now escape characters in names that
   could split a line or change how the question reads (`eon-cqq5l`).
 - On non-NixOS Linux hosts without NVIDIA, the Nix package now uses only its

@@ -8,7 +8,7 @@ use super::{
     sessions::{self, RunningSession},
     supervisor::{effective_uid, prepare_runtime, validate_private_directory},
 };
-use eon_workspace_protocol::v52::Failure;
+use eon_workspace_protocol::v52::{Failure, MAX_DETAIL_BYTES};
 use std::{
     ffi::OsString,
     fs,
@@ -50,6 +50,13 @@ fn failure(code: &str, detail: impl Into<String>) -> Failure {
         code: code.into(),
         detail: detail.into(),
     }
+}
+
+fn reply_detail(mut detail: String, suffix: &str) -> String {
+    let suffix = &suffix[..suffix.floor_char_boundary(MAX_DETAIL_BYTES)];
+    detail.truncate(detail.floor_char_boundary(MAX_DETAIL_BYTES - suffix.len()));
+    detail.push_str(suffix);
+    detail
 }
 
 /// The marker preserves transport identity across recovery and Ready-before-bind.
@@ -197,9 +204,8 @@ fn exchange(
             } else {
                 format!("press {shortcut} to reveal Editor")
             };
-            error
-                .detail
-                .push_str(&format!("; Editor may be waiting for input; {advice}"));
+            let suffix = format!("; Editor may be waiting for input; {advice}");
+            error.detail = reply_detail(error.detail, &suffix);
         }
         error
     })
@@ -239,11 +245,22 @@ fn answer(
             Err(error) => return Err(io_failure(error)),
         }
     }
+    read_answer(kind, id, remaining, |chunk, timeout| {
+        sessions::bound_io(stream, stream.set_read_timeout(Some(timeout))).map_err(io_failure)?;
+        Ok(stream.read(chunk))
+    })
+}
+
+fn read_answer(
+    kind: ListenerKind,
+    id: &str,
+    remaining: impl Fn() -> Result<Duration, Failure>,
+    mut read: impl FnMut(&mut [u8], Duration) -> Result<io::Result<usize>, Failure>,
+) -> Result<(), Failure> {
     let mut reply = Vec::new();
     let mut consumed = 0;
     let mut notifications = 0;
     loop {
-        remaining()?;
         if kind == ListenerKind::Neovim {
             loop {
                 match neovim_reply(&reply[consumed..]) {
@@ -262,10 +279,8 @@ fn answer(
                 }
             }
         }
-        sessions::bound_io(stream, stream.set_read_timeout(Some(remaining()?)))
-            .map_err(io_failure)?;
         let mut chunk = [0; 4096];
-        let count = match stream.read(&mut chunk) {
+        let count = match read(&mut chunk, remaining()?)? {
             Ok(0) => {
                 return Err(failure(
                     "editor-unavailable",
@@ -359,14 +374,12 @@ fn parse_reply(bytes: &[u8], id: &str) -> Result<(), Failure> {
             if detail.is_empty() {
                 return Err(invalid());
             }
-            Err(failure(
-                code,
-                if error.class == "timeout" {
-                    format!("{detail}; queued open was abandoned")
-                } else {
-                    detail
-                },
-            ))
+            let suffix = if error.class == "timeout" {
+                "; queued open was abandoned"
+            } else {
+                ""
+            };
+            Err(failure(code, reply_detail(detail, suffix)))
         }
         _ => Err(invalid()),
     }
@@ -625,7 +638,7 @@ fn neovim_reply(bytes: &[u8]) -> Result<(usize, NeovimReply), Decode> {
         } else {
             detail
         };
-        Err(failure("editor-rejected", detail))
+        Err(failure("editor-rejected", reply_detail(detail, "")))
     };
     if !value.is_empty() {
         return Err(Decode::Invalid);
@@ -1460,6 +1473,74 @@ mod tests {
             b"\xda\0".as_slice(),
         ] {
             assert_eq!(skip_value(&mut &*bytes, 0), Err(Decode::Incomplete));
+        }
+    }
+
+    #[test]
+    fn editor_failure_details_survive_eonw_byte_limits() {
+        use eon_workspace_protocol::v52::{Response, decode_response};
+        let helix = |class: &str, message: &str| {
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "version":1,"id":"r1","status":"error","error":{"class":class,"message":message}
+            }))
+            .unwrap();
+            parse_reply(&bytes, "r1").unwrap_err()
+        };
+        let long = "ế".repeat(342);
+        let mut reply = b"\x94\x01\x01\x92\0".to_vec();
+        rmp::encode::write_str(&mut reply, &long).unwrap();
+        reply.push(0xc0);
+        let (_, NeovimReply::Answer(Err(nvim))) = neovim_reply(&reply).unwrap() else {
+            panic!("expected refusal");
+        };
+        let full = "é".repeat(512);
+        let prefix = "é".repeat(498);
+        let exact = format!("{prefix}a");
+        let actual = [
+            nvim,
+            helix("rejected", &long),
+            helix("rejected", &full),
+            helix("timeout", &full),
+            helix("timeout", &exact),
+        ]
+        .map(|error| {
+            let (tx, mut rx) = std::os::unix::net::UnixStream::pair().unwrap();
+            let response = Response::Failure(error);
+            control::complete(tx, control::ControlResponse::Workspace(response));
+            decode_response(&control::test_read_paced(&mut rx, FRAME_LIMIT, 0)).unwrap()
+        });
+        let timeout = "editor-unresponsive";
+        let expected = [
+            failure("editor-rejected", "ế".repeat(341)),
+            failure("editor-rejected", "ế".repeat(341)),
+            failure("editor-rejected", full),
+            failure(timeout, format!("{prefix}; queued open was abandoned")),
+            failure(timeout, format!("{exact}; queued open was abandoned")),
+        ];
+        assert_eq!(actual, expected.map(Response::Failure));
+    }
+
+    #[test]
+    fn neovim_complete_reply_wins_at_the_answer_deadline() {
+        let reply = b"\x94\x01\x01\xc0\xc3";
+        for late in [Duration::ZERO, Duration::from_nanos(1)] {
+            let run = |bytes: &[u8]| {
+                let clock = std::cell::Cell::new(Instant::now());
+                let deadline = clock.get() + ANSWER_TIMEOUT;
+                let remaining = || {
+                    (clock.get() < deadline)
+                        .then(|| deadline - clock.get())
+                        .ok_or_else(|| failure("editor-unresponsive", "expired"))
+                };
+                read_answer(ListenerKind::Neovim, "r1", remaining, |buf, left| {
+                    assert_eq!(left, ANSWER_TIMEOUT);
+                    assert!(clock.replace(deadline + late) < deadline);
+                    buf[..bytes.len()].copy_from_slice(bytes);
+                    Ok(Ok(bytes.len()))
+                })
+            };
+            assert_eq!(run(&reply[..4]).unwrap_err().code, "editor-unresponsive");
+            run(reply).unwrap();
         }
     }
 
