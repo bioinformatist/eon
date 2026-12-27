@@ -18,7 +18,12 @@ const POLL: Duration = Duration::from_secs(2);
 const NO_START: &str = "cannot start eon";
 const MAYBE: &str = "Eon may still have created a pane. Check eon session before trying again, because a retry can start a second agent";
 type ReadFn<'a> = dyn FnMut(&Backend, &Path, QuotaMode, &Ledger) -> Reading + 'a;
-type CliOut = Result<(Option<u8>, Vec<u8>), String>;
+#[derive(Clone, Debug)]
+enum CliFailure {
+    ReapedTimeout(String),
+    Other(String),
+}
+type CliOut = Result<(Option<u8>, Vec<u8>), CliFailure>;
 type CliFn<'a> = dyn FnMut(&[String], Duration) -> CliOut + 'a;
 /// Exit status, Eon's own error code when it gave one, and the detail.
 type CliErr = (u8, Option<String>, String);
@@ -122,7 +127,7 @@ fn created_nothing((exit, code, d): &CliErr) -> bool {
         code.as_deref(),
         Some("caller-required" | "choose-directory-first")
     );
-    matches!(exit, 2 | 3) || refused || d.starts_with(NO_START)
+    matches!(exit, 2 | 3) || refused || (code.is_none() && d.starts_with(NO_START))
 }
 
 fn sv(items: &[&str]) -> Vec<String> {
@@ -159,7 +164,10 @@ fn locate(
     left: &dyn Fn() -> Option<Duration>,
 ) -> Result<Option<Place>, CliErr> {
     let Some(lim) = left() else { return Ok(None) };
-    let snap = call(cli, &sv(&["session", "--json"]), lim)?;
+    let snap = match cli(&sv(&["session", "--json"]), lim) {
+        Err(CliFailure::ReapedTimeout(_)) if lim < CLI_LIMIT => return Ok(None),
+        reply => decode(reply)?,
+    };
     if let Some(here) = find_pane(&snap, id, false) {
         return Ok(Some(here));
     }
@@ -167,7 +175,7 @@ fn locate(
         return Ok(None);
     };
     let ask = sv(&["events", "--json", "--target", id]);
-    let (_, out) = cli(&ask, lim).map_err(|d| (1, None, d))?;
+    let (_, out) = cli(&ask, lim).map_err(cli_failure)?;
     let Some(end) = out.iter().position(|b| *b == b'\n') else {
         return Ok(None);
     };
@@ -216,7 +224,7 @@ fn verdict(pane: &Value, id: &str) -> Result<Poll, String> {
     }
 }
 
-fn exec_eon(eon: &Path, args: &[String], lim: Duration) -> Result<(Option<u8>, Vec<u8>), String> {
+fn exec_eon(eon: &Path, args: &[String], lim: Duration) -> CliOut {
     let mut cmd = Command::new(eon);
     cmd.args(args);
     let sub = args.first().map_or("", |s| s);
@@ -229,19 +237,33 @@ fn exec_eon(eon: &Path, args: &[String], lim: Duration) -> Result<(Option<u8>, V
         _ => child::run(&mut cmd, lim, false, child::kill_group),
     };
     let (st, out) = ran.map_err(|(why, gone)| {
+        let reaped_timeout = gone && matches!(why, child::Why::Timeout);
         let problem = match why {
             child::Why::Spawn(e) => format!("{NO_START}: {e}"),
             child::Why::Timeout => format!("eon {sub} timed out"),
             child::Why::TooLarge => "eon output exceeds 1 MiB".into(),
             child::Why::Io(e) => format!("cannot wait for eon: {e}"),
         };
-        child::report(gone, &problem, "; ")
+        if reaped_timeout {
+            CliFailure::ReapedTimeout(problem)
+        } else {
+            CliFailure::Other(child::report(gone, &problem, "; "))
+        }
     })?;
     Ok((st.code().map(|c| c.clamp(0, 255) as u8), out))
 }
 
+fn cli_failure(e: CliFailure) -> CliErr {
+    let (CliFailure::ReapedTimeout(d) | CliFailure::Other(d)) = e;
+    (1, None, d)
+}
+
 fn call(cli: &mut CliFn<'_>, args: &[String], lim: Duration) -> Result<Value, CliErr> {
-    let (code, out) = cli(args, lim).map_err(|d| (1, None, d))?;
+    decode(cli(args, lim))
+}
+
+fn decode(reply: CliOut) -> Result<Value, CliErr> {
+    let (code, out) = reply.map_err(cli_failure)?;
     if code == Some(0) {
         return serde_json::from_slice(&out).map_err(|e| (1, None, format!("bad eon JSON: {e}")));
     }
@@ -575,11 +597,11 @@ mod tests {
     use std::cell::{Cell, RefCell};
     use std::os::unix::ffi::OsStrExt;
 
-    fn okj(v: Value) -> Result<(Option<u8>, Vec<u8>), String> {
+    fn okj(v: Value) -> CliOut {
         Ok((Some(0), v.to_string().into_bytes()))
     }
     /// An `eon` failure: its JSON, or plain text when it gives no code.
-    fn errj(e: u8, c: &str, d: &str) -> Result<(Option<u8>, Vec<u8>), String> {
+    fn errj(e: u8, c: &str, d: &str) -> CliOut {
         if c.is_empty() {
             return Ok((Some(e), d.into()));
         }
@@ -635,6 +657,15 @@ mod tests {
         sess: &readings::SessionReader<'_>,
         cli: &mut CliFn<'_>,
     ) -> (Result<(), Failure>, Vec<String>, Vec<String>, Vec<u64>) {
+        drive_at(p, args, sess, cli, &Cell::new(Instant::now()))
+    }
+    fn drive_at(
+        p: &[PathBuf; 5],
+        args: &str,
+        sess: &readings::SessionReader<'_>,
+        cli: &mut CliFn<'_>,
+        clk: &Cell<Instant>,
+    ) -> (Result<(), Failure>, Vec<String>, Vec<String>, Vec<u64>) {
         let mut a = sv(&sp(args));
         if !a.iter().any(|x| x == "--brief") {
             a.extend(sv(&["--brief", p[3].to_str().unwrap()]));
@@ -654,7 +685,7 @@ mod tests {
                 cp.clone(),
             ))
         };
-        let (clk, slp) = (Cell::new(Instant::now()), RefCell::new(Vec::new()));
+        let slp = RefCell::new(Vec::new());
         let (outs, errs) = (RefCell::new(Vec::new()), RefCell::new(Vec::new()));
         let mut rd = |b: &Backend, c: &Path, m: QuotaMode, l: &Ledger| {
             readings::check_quota_only(b, c, m, l, sess)
@@ -743,7 +774,7 @@ mod tests {
                 launch::write_outcome(op, &rec);
             }
         }
-        fn step(&mut self, a: &[String], lim: Duration) -> Result<(Option<u8>, Vec<u8>), String> {
+        fn step(&mut self, a: &[String], lim: Duration) -> CliOut {
             self.calls.push(a.to_vec());
             if a.first().map(String::as_str) == Some("pane")
                 && a.get(1).map(String::as_str) == Some("close")
@@ -823,6 +854,7 @@ mod tests {
 
     #[test]
     fn pane_launch_tab_discovery_name_tag_and_focus() {
+        use CliFailure::{Other, ReapedTimeout};
         let (_d, p) = mk_env(OK_B, true);
         let cwds = p[2].to_str().unwrap();
         let mut m = Mock::new(&p[1], vec![wk("t2", &p[1], "p9")]);
@@ -901,20 +933,22 @@ mod tests {
             (&tab_c.map(String::from)[..], &["p10".into()][..])
         );
 
+        let broken = Err(Other("cannot wait for eon: broken pipe".into()));
         // Only a refusal before anything starts promises that no pane exists.
         let ind = "pane-create-indeterminate";
         let (caller, choose) = ("caller-required", "choose-directory-first");
-        let cases: [(CliOut, u8, &str); 12] = [
+        let cases: [(CliOut, u8, &str); 13] = [
             (errj(1, "terminal-start", "x"), 1, ind),
+            (errj(1, "terminal-start", "cannot start eon here"), 1, ind),
             (errj(1, caller, "x"), 1, caller),
             (errj(1, choose, "x"), 1, choose),
             (errj(2, "invalid-arguments", "x"), 2, "invalid-arguments"),
             (errj(2, "", "x"), 2, "eon-cli-failed"),
-            (Err("eon pane timed out".into()), 1, ind),
+            (Err(ReapedTimeout("eon pane timed out".into())), 1, ind),
             (okj(json!({})), 1, ind),
             (Ok((Some(0), b"{".to_vec())), 1, ind),
             (Ok((None, Vec::new())), 1, ind),
-            (Err("cannot wait for eon: broken pipe".into()), 1, ind),
+            (broken, 1, ind),
             (errj(3, "unknown-tab", "x"), 3, "unknown-tab"),
             (
                 errj(4, "supervisor-unavailable", "x"),
@@ -922,7 +956,7 @@ mod tests {
                 "supervisor-unavailable",
             ),
         ];
-        let spawn = Err(format!("{NO_START}: no such file"));
+        let spawn = Err(Other(format!("{NO_START}: no such file")));
         for (bad, ex, code) in cases.into_iter().chain([(spawn, 1, "eon-cli-failed")]) {
             let mut mt = Mock::new(&p[1], vec![]);
             mt.create_res = Some(bad);
@@ -1008,6 +1042,19 @@ mod tests {
         )
         .unwrap();
         let (d69, p69) = mk_env(&format!("catalog='{}'\n{cx}", cat.display()), false);
+        let opts = OK_B
+            .replace("guard=", "add_dir=['{dir}']\nguard=")
+            .replace("'codex',", "'codex','{model}','{effort}','{add_dirs}',");
+        let (_dir, paths) = mk_env(&format!("catalog='{}'\n{opts}", cat.display()), false);
+        let (a, b) = (paths[1].display(), paths[2].display());
+        let dirs = format!("--add-dir {a} --add-dir {b}");
+        let flags = "--model m1 --effort high --only b1";
+        let cmd = format!("--pane --name opts --project eon {flags} {dirs}");
+        let mut m = Mock::new(&paths[1], vec![wk("t2", &paths[1], "p9")]);
+        run_m(&paths, &cmd, &mut m).0.unwrap();
+        for pair in sp(&format!("{flags} {dirs}")).as_chunks::<2>().0 {
+            assert!(m.calls[1].windows(2).any(|w| w == pair), "{pair:?}");
+        }
         let cases = [
             "--project missing",
             "--project eon --only no",
@@ -1068,6 +1115,19 @@ mod tests {
         .0
         .unwrap();
         assert!(!dcl.path().join("s/d").exists());
+        let (_, f15l) = mk(15 * 60, 5);
+        let start = Instant::now();
+        let clk = Cell::new(start);
+        let quota = |_: Instant| Ok((if clk.get() == start { &f15l } else { &f15 }).clone());
+        let mut m = Mock::new(&pcl[1], vec![wk("t2", &pcl[1], "p9")]);
+        let cmd = "--pane --project eon --name waited --wait 12s";
+        let mut step = |a: &[String], l| {
+            assert!(clk.get() > start);
+            m.step(a, l)
+        };
+        drive_at(&pcl, cmd, &quota, &mut step, &clk).0.unwrap();
+        assert_eq!(m.calls.iter().filter(|a| a[1] == "create").count(), 1);
+        assert!(!m.calls[1].iter().any(|a| a == "--wait"));
         Ledger::load(&dcl.path().join("s/a"))
             .record("cl", o15)
             .unwrap();
@@ -1081,7 +1141,6 @@ mod tests {
         };
         let r3 = drive(&pcl, "--pane --project eon --name c3", &s31, &mut no_cli).0;
         assert_eq!((r3.unwrap_err().0, reads.replace(0)), (wait::HOLD, 2));
-        let (_, f15l) = mk(15 * 60, 5);
         let r4 = drive(
             &pcl,
             "--pane --project eon --name c4",
@@ -1108,20 +1167,51 @@ mod tests {
     #[test]
     fn launch_check_verdicts_budget_bound_and_inner_hold() {
         let no_s = |_: Instant| Err("no".into());
-        for (secs, want) in [(5u64, vec![4u64, 2]), (2, vec![1])] {
-            let ex = format!(
-                "[pane]\ncheck_seconds={secs}\n[[backends]]\nname='b1'\nroles=['implement']\nguard=['true']\nallow_unknown_quota=true\n[backends.commands]\nmedium=['codex','{{prompt}}']\nhigh=['codex','{{prompt}}']\n"
-            );
-            let (_d, p) = mk_env(&ex, false);
+        let setup = |secs| {
+            let cfg = OK_B.replace("[pane]", &format!("[pane]\ncheck_seconds={secs}"));
+            let (d, p) = mk_env(&cfg, false);
             let bg = s1(
                 "t2",
                 &p[1],
                 json!([pj("p9", true, json!({"state":"background"}))]),
             );
-            let mut m = Mock::new(&p[1], vec![bg]);
+            let m = Mock::new(&p[1], vec![bg]);
+            (d, p, m)
+        };
+        for (secs, want) in [(5u64, vec![4u64, 2]), (2, vec![1])] {
+            let (_d, p, mut m) = setup(secs);
             let (r, out, _, _) = run_m(&p, "--pane --project eon --name b1 --json", &mut m);
             assert_eq!((r.unwrap_err().0, m.limits, out.len()), (1, want, 1));
             assert_eq!(jv(&out[0])["error"]["code"], "agent-not-working");
+        }
+        for (secs, limit) in [(30, CLI_LIMIT), (5, Duration::from_millis(15))] {
+            let (_d, p, mut m) = setup(secs);
+            let clk = Cell::new(Instant::now());
+            let mut cli = |a: &[String], l| {
+                let reply = m.step(a, l);
+                if m.calls.len() == 4 {
+                    clk.set(clk.get() + Duration::from_millis(1985));
+                } else if m.calls.len() == 5 {
+                    assert_eq!(a, ["session", "--json"]);
+                    assert_eq!(l, limit);
+                    clk.set(clk.get() + l);
+                    // Force the child deadline on its first drain, even if it already exited.
+                    return exec_eon(Path::new("true"), a, Duration::ZERO);
+                }
+                reply
+            };
+            let cmd = "--pane --project eon --name slow --json";
+            let (r, out, _, _) = drive_at(&p, cmd, &no_s, &mut cli, &clk);
+            let e = &jv(&out[0])["error"];
+            assert_eq!((r.unwrap_err().0, m.closes, m.calls.len()), (1, 0, 5));
+            assert_eq!(e["pane"], "p9");
+            if limit == CLI_LIMIT {
+                assert_eq!(e["code"], "eon-cli-failed");
+                assert_eq!(e["detail"], "pane p9: eon session timed out");
+            } else {
+                assert_eq!(e["code"], "agent-not-working");
+                assert!(e["detail"].as_str().unwrap().contains("background"));
+            }
         }
 
         let (_d, p) = mk_env(OK_B, false);
@@ -1361,7 +1451,7 @@ mod tests {
         // `yes events` prints endless lines, soon more than the cap on what is read.
         let ask = |lim| exec_eon(Path::new("yes"), &sv(&["events"]), lim);
         assert!(ask(CLI_LIMIT).unwrap().1.starts_with(b"events\n"));
-        assert_eq!(ask(Duration::ZERO), Ok((None, Vec::new())));
+        assert_eq!(ask(Duration::ZERO).unwrap(), (None, Vec::new()));
     }
 
     #[test]

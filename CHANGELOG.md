@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon agent launch --pane` reports the last known agent state when the readiness
+  deadline cuts the final session check short (eon-99d8k).
+
 - The install guides now check the signature and the exact archive before
   extraction and build the replacement before removing a tagged version (eon-tikvj).
 
