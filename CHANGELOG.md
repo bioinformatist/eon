@@ -10,6 +10,27 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Action needed: for quiet windows, set `state_file` to `<dir>/boat-state/last-pick`,
+  where `<dir>` is `slots.quiet.fleet_state_dir` or, if unset, `slots.legacy_dir`.
+  Set the first if neither is set. If you have state to keep, stop the scheduler,
+  all jobs and every other `rota` or `eon agent` command, such as `eon agent run`,
+  before changing `state_file`. Move rota's state from the old directory,
+  including hidden files, into `<dir>/boat-state/` (mode `0700`) without
+  overwriting existing files. The scheduler and jobs must
+  use the same queue lock. If the lock is missing or the locks differ, grants
+  are refused and bookings stay queued. `slot quiet grant` also returns `busy`
+  if a job took a slot after the drain and still holds it (eon-qctf2).
+
+- Queue and audit logs separate new entries from partial lines, and after two seconds waiting
+  for a log lock, jobs skip the event with a warning while explicit `record-start` and
+  `record-end` commands return an error (eon-qctf2).
+
+- If booking stops after raising the quiet deadline but before saving the grant, a direct replacement
+  no longer inherits that deadline, and if replacement stops just after releasing a waiting booking,
+  the booking returns to the queue (eon-mg4ya).
+
+- An unannounced quiet window that ended while the scheduler was down stays expired when it restarts (eon-9j83z).
+
 - A new tab now stays in place when you try to move it left or right before choosing a folder (eon-m599l).
 - On Linux, when many agents finish together, Eon takes turns checking which ones still have work running in the background. (eon-zvo18)
 - `slot ls` no longer repeats running jobs as waiters. Failed queue writes

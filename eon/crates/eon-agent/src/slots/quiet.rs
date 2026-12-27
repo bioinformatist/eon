@@ -191,15 +191,18 @@ pub(super) fn is_quarry_cwd(c: &SlotConfig, r: &Path, cwd: Option<&str>) -> bool
     has_root(wd, &super::legacy::priority_roots(c, Some(r)))
 }
 
-fn append_quarry(r: &Path, ev: &str, rk: &str, p: (u32, Option<u64>, u64)) -> Result<(), String> {
+const AUDIT: &str = "quarry-quiet-pass.jsonl";
+
+fn append_quarry(r: &Path, ev: &str, rk: &str, p: (u32, Option<u64>, u64)) -> Result<bool, String> {
     let err = |e: io::Error| e.to_string();
-    let f = private::lockfile(&r.join("quarry-quiet-pass.jsonl"), Access::Append, false);
-    let mut f = f.map_err(err)?.ok_or("quarry-log-unavailable")?;
+    let f = private::lockfile(&r.join(AUDIT), Access::Append, false);
+    let f = f.map_err(err)?.ok_or("quarry-log-unavailable")?;
     let mut v = json!({"event": ev, "run_key": rk, "pid": p.0, "ts": p.2});
     if let Some(s) = p.1 {
         v["proc_start"] = s.into();
     }
-    f.write_all(format!("{v}\n").as_bytes()).map_err(err)
+    let line = format!("{v}\n");
+    super::append_log(f, AUDIT, |f, _| f.write_all(line.as_bytes())).map_err(err)
 }
 
 pub(super) fn record_job(c: &SlotConfig, ev: &str, h: &super::Holder) -> Result<(), String> {
@@ -207,7 +210,9 @@ pub(super) fn record_job(c: &SlotConfig, ev: &str, h: &super::Holder) -> Result<
     let r = r.or(c.legacy_dir.as_deref());
     if let Some(r) = r.filter(|r| is_quarry_cwd(c, r, h.ticket.cwd.as_deref())) {
         let p = (h.ticket.pid, Some(h.process_start), now());
-        append_quarry(r, ev, &h.ticket.run_key(), p)?;
+        if !append_quarry(r, ev, &h.ticket.run_key(), p)? {
+            super::slot_stderr(format!("{AUDIT}: lock timed out, skipped {ev}\n"), None);
+        }
     }
     Ok(())
 }
@@ -215,8 +220,7 @@ pub(super) fn record_job(c: &SlotConfig, ev: &str, h: &super::Holder) -> Result<
 fn quarry_info(r: &Path, w: Span, now: u64, alive: Live<'_>) -> Result<QInfo, String> {
     let err = |e: io::Error| e.to_string();
     const LIMIT: u64 = 16 * 1024 * 1024;
-    let name = "quarry-quiet-pass.jsonl";
-    let f = private::lockfile(&r.join(name), Access::Read, false);
+    let f = private::lockfile(&r.join(AUDIT), Access::Read, false);
     let Some(f) = f.map_err(err)? else {
         return Ok((false, 0, 0, 0, 0));
     };
@@ -225,13 +229,12 @@ fn quarry_info(r: &Path, w: Span, now: u64, alive: Live<'_>) -> Result<QInfo, St
     if bytes.len() as u64 > LIMIT {
         let size = f.metadata().map_err(err)?.len().max(bytes.len() as u64);
         return Err(format!(
-            "{name} is {size} bytes (limit {LIMIT}). Wait until no job runs, then move the file away."
+            "{AUDIT} is {size} bytes (limit {LIMIT}). Wait until no job runs, then move the file away."
         ));
     }
-    let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
     let (mut open, mut sp, mut live, mut unc) = (HashMap::<String, _>::new(), Vec::new(), false, 0);
-    for l in text.lines() {
-        let Ok(v) = serde_json::from_str::<Value>(l) else {
+    for l in bytes.split(|&b| b == b'\n') {
+        let Ok(v) = serde_json::from_slice::<Value>(l) else {
             continue;
         };
         match (v["event"].as_str(), v["run_key"].as_str(), v["ts"].as_u64()) {
@@ -489,6 +492,7 @@ fn save_rows(book: &Path, rows: &[SlotRow]) -> Result<(), String> {
 #[derive(Clone, Copy)]
 struct Ctx<'a> {
     root: &'a Path,
+    slots: Option<&'a Slots<'a>>,
     cfg: &'a QuietConfig,
     now: u64,
     alive: Live<'a>,
@@ -513,6 +517,25 @@ impl Ctx<'_> {
         }
         let p = self.root.join("boat-state/slots/queue/.lock");
         flock(&p, Access::Read, false)
+    }
+
+    fn grant_lock(&self) -> Result<File, String> {
+        let admission = self.lock()?;
+        if let Some(slots) = self.slots {
+            let mismatch = "Quiet grants require fleet_state_dir (or legacy_dir) and state_file to use the same queue lock.";
+            let queue = private::lockfile(&slots.queue.join(".lock"), Access::Read, true)
+                .map_err(|e| e.to_string())?
+                .ok_or(mismatch)?;
+            let id = |f: &File| {
+                f.metadata()
+                    .map(|m| super::lock_id(&m))
+                    .map_err(|e| e.to_string())
+            };
+            if id(&admission)? != id(&queue)? {
+                return Err(mismatch.into());
+            }
+        }
+        Ok(admission)
     }
 
     fn state_dir(&self) -> Result<PathBuf, String> {
@@ -551,7 +574,12 @@ impl Ctx<'_> {
     fn write_hold(&self, hp: &Path, rec: &HoldRecord) -> Result<(), String> {
         save_json(hp, rec)?;
         let txt = format!("{}\n", rec.until);
-        atomic_write(&self.root.join("quiet-until"), txt.as_bytes()).map_err(|e| e.to_string())
+        atomic_write(&self.root.join("quiet-until"), txt.as_bytes()).map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        if fs::remove_file(self.root.join("stop-after-fence")).is_ok() {
+            panic!("fence written");
+        }
+        Ok(())
     }
 
     // Commit the booking only after the admission reads, under both locks.
@@ -588,7 +616,8 @@ impl Ctx<'_> {
         if owner.is_empty() {
             return Err("invalid-quiet-hold".into());
         }
-        let (cur, hp) = (self.read_until()?, self.state_dir()?.join("hold.json"));
+        let (cur, st) = (self.read_until()?, self.state_dir()?);
+        let hp = st.join("hold.json");
         let prev: Option<HoldRecord> = read_json(&hp)?;
         let mk = |before, until, owner: &str, token| HoldRecord {
             schema: 1,
@@ -611,9 +640,13 @@ impl Ctx<'_> {
             }
             return Ok(mk(cur, cur, "preserved", String::new()));
         }
-        let before = prev
-            .filter(|p| p.owner == "released" && p.until == cur)
-            .map_or(cur, |p| p.before);
+        let before = if let Some(p) = prev.filter(|p| p.owner == "released" && p.until == cur) {
+            // A manual hold may be the first operation after an interrupted replacement.
+            self.recover_active(&st)?;
+            p.before
+        } else {
+            cur
+        };
         let rec = mk(before, until, owner, random().map_err(|e| e.1)?);
         self.save_pending()?;
         self.write_hold(&hp, &rec)?;
@@ -674,6 +707,7 @@ impl Ctx<'_> {
                     rec.phase = "issued".into();
                     save_json(&p, &rec)?;
                 }
+                Ok(false) if self.now >= rec.end => self.finish_grant(&p, &mut rec, "expired")?,
                 Ok(false) => self.finish_grant(&p, &mut rec, "abandoned")?,
                 Err(_) if !self.expired(&rec) => return Ok(false),
                 Err(e) => {
@@ -684,6 +718,20 @@ impl Ctx<'_> {
             }
         } else if rec.phase == "waiting" && self.expired(&rec) {
             self.finish_grant(&p, &mut rec, "expired")?;
+        } else if rec.phase == "waiting"
+            && let Some(h) = &rec.hold
+            && h.owner == rec.id
+            && !h.token.is_empty()
+            && h.until == rec.end
+            && let Some(back) = read_json::<HoldRecord>(&st.join("hold.json"))?
+            && back.owner == "released"
+            && back.before == back.until
+            && h.before <= back.until
+            && back.until < rec.end
+            && self.read_until()? == back.until
+        {
+            // Supersession can stop after release but before the journal changes.
+            self.finish_grant(&p, &mut rec, "abandoned")?;
         }
         if rec.phase != act.phase || rec.rebook_start != act.rebook_start {
             if rec.phase == "ended" {
@@ -729,6 +777,16 @@ impl Ctx<'_> {
             }
         }
         Ok(None)
+    }
+
+    fn restore_orphan(&self, st: &Path, r: &SlotRow) -> Result<(), String> {
+        if let Some(h) = read_json::<HoldRecord>(&st.join("hold.json"))?
+            && h.owner == grant_key(r.start, r.minutes, &r.agent)
+            && h.until == window_end(r.start, r.minutes)?
+        {
+            self.restore_hold(&h)?;
+        }
+        Ok(())
     }
 
     fn supersede(&self, path: &Path, rec: &mut GrantRecord) -> Result<&'static str, String> {
@@ -866,7 +924,8 @@ impl Ctx<'_> {
             st.join("grants").join(id)
         });
         let (key, path) = {
-            let (_g, land, quarry) = (self.lock()?, self.landing_waiting()?, self.quarry(0, 0)?.0);
+            let _g = self.grant_lock()?;
+            let (land, quarry) = (self.landing_waiting()?, self.quarry(0, 0)?.0);
             if end <= self.now
                 && read_json::<GrantRecord>(&gpath(&grant_key(start, minutes, agent)))?.is_none()
             {
@@ -945,6 +1004,14 @@ impl Ctx<'_> {
                     Ok(()) => error,
                     Err(e) => format!("{error} (booking rollback failed: {e})"),
                 };
+                // A direct grant must not inherit a booking's unjournaled fence.
+                if self.pending.is_none() {
+                    for row in read_rows(&self.root.join("quiet-slots.txt"))? {
+                        if row.state == "pending" && self.find_grant(&st, &row)?.is_none() {
+                            self.restore_orphan(&st, &row)?;
+                        }
+                    }
+                }
                 let hold = Some(self.extend_hold(end, &key).map_err(rollback)?);
                 let r = GrantRecord {
                     schema: 1,
@@ -990,7 +1057,7 @@ impl Ctx<'_> {
                 now: self.now_at(),
                 ..*self
             };
-            let (_g, land) = (pctx.lock()?, pctx.landing_waiting()?);
+            let (_g, land) = (pctx.grant_lock()?, pctx.landing_waiting()?);
             if !pctx.recover_active(&st)? {
                 return Ok(jres(1, "busy", &key, end, "publishing"));
             }
@@ -1025,6 +1092,12 @@ impl Ctx<'_> {
                 let phase = if retry { "abandoned" } else { "expired" };
                 pctx.finish_grant(&path, &mut rec, phase)?;
                 return Ok(jres(c, s, &key, end, r));
+            }
+            // A job can take a slot after the drain and time out writing its audit start.
+            if let Some(slots) = pctx.slots
+                && let Some(reason) = slots.observe_drain_locked()?
+            {
+                return Ok(jres(1, "busy", &key, end, &reason));
             }
             let (st_s, until, rd) = (utc(pctx.now), utc(end), pctx.root.display());
             let tag = format!("[quiet-grant:{key}]");
@@ -1226,11 +1299,7 @@ impl Ctx<'_> {
                         _ => None,
                     }
                 } else {
-                    if let Some(h) = read_json::<HoldRecord>(&st.join("hold.json"))?
-                        && h.owner == grant_key(r.start, r.minutes, &r.agent)
-                    {
-                        self.restore_hold(&h)?;
-                    }
+                    self.restore_orphan(&st, r)?;
                     Some("queued")
                 };
                 if let Some(s) = next {
@@ -1352,7 +1421,9 @@ pub(crate) fn run(slots: Option<&Slots<'_>>, args: &[String]) -> Result<u8, Fail
             let p: u32 = pid.unwrap_or("").parse().map_err(|_| bad("bad --pid"))?;
             if is_quarry_cwd(sc, root, cwd) {
                 let info = (p, super::proc_start(p).ok().flatten(), ts);
-                append_quarry(root, &s[7..], rk, info).map_err(err)?;
+                if !append_quarry(root, &s[7..], rk, info).map_err(err)? {
+                    return Err(bad(&format!("{AUDIT}: lock timed out, skipped {s}")));
+                }
             }
             return Ok(0);
         }
@@ -1377,6 +1448,7 @@ pub(crate) fn run(slots: Option<&Slots<'_>>, args: &[String]) -> Result<u8, Fail
     let slots = slots.ok_or_else(bad_arg)?;
     let mut ctx = Ctx {
         root,
+        slots: Some(slots),
         cfg: &sc.quiet,
         now: ts,
         wake_limit: Duration::from_secs(30),
@@ -1515,6 +1587,7 @@ mod tests {
     fn cx<'a>(root: &'a Path, cfg: &'a QuietConfig, now: u64) -> Ctx<'a> {
         Ctx {
             root,
+            slots: None,
             cfg,
             now,
             alive: &live_pid,
@@ -2169,7 +2242,7 @@ mod tests {
     }
 
     fn qev(r: &Path, ev: &str, k: &str, p: (u32, Option<u64>, u64)) {
-        append_quarry(r, ev, k, p).unwrap();
+        assert!(append_quarry(r, ev, k, p).unwrap());
     }
     fn qspan(r: &Path, k: &str, a: u64, b: u64) {
         qev(r, "start", k, (1, None, a));
@@ -2334,11 +2407,162 @@ mod tests {
     }
 
     #[test]
+    fn audit_start_after_partial_line_blocks_grant() {
+        let (td, root) = setup();
+        let (cfg, t) = (QuietConfig::default(), 1_796_460_000);
+        let c = cx(&root, &cfg, t);
+        let path = root.join("quarry-quiet-pass.jsonl");
+        let pid = std::process::id();
+        for tail in [b"{\"event\":".as_slice(), b"{\"run_key\":\"\xc3"] {
+            fs::write(&path, tail).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+            qev(&root, "start", "live", (pid, None, t));
+            let (_, v) = c.ok(10, "agent-a", t);
+            assert_eq!(v["reason"], "quarry-active");
+            assert!(inb(&td).is_empty());
+            let data = fs::read(&path).unwrap();
+            let line = data
+                .strip_prefix(tail)
+                .unwrap()
+                .strip_prefix(b"\n")
+                .unwrap();
+            let event: Value = serde_json::from_slice(line).unwrap();
+            assert_eq!(
+                event,
+                json!({"event":"start","run_key":"live","pid":pid,"ts":t})
+            );
+        }
+    }
+
+    #[test]
+    fn queue_grant_after_partial_line_keeps_running_slot_visible() {
+        let (td, root) = setup();
+        let cfg = SlotConfig::default();
+        let dir = root.join("boat-state/slots/queue");
+        let slots = crate::slots::tests::test_slots(&cfg, &dir);
+        let file = slots.open_slot(1).unwrap();
+        file.lock().unwrap();
+        let path = dir.join("log.jsonl");
+        fs::write(&path, b"{\"event\":").unwrap();
+        let ticket = mk_ticket(1, "run", "/", "build");
+        slots
+            .append_event("grant", &ticket, Some(1), None, None)
+            .unwrap();
+        let c = cx(&root, &cfg.quiet, 1_796_460_000);
+        let (code, v) = c
+            .execute_grant(10, "agent-a", "p1", "tier2-gate", None, || {
+                slots.observe_drain()
+            })
+            .unwrap();
+        assert_eq!(code, 1);
+        assert_eq!(v["reason"], "held-slot-1");
+        assert!(inb(&td).is_empty());
+        let data = fs::read(&path).unwrap();
+        let event: Value =
+            serde_json::from_slice(data.strip_prefix(b"{\"event\":\n").unwrap()).unwrap();
+        assert_eq!(event["event"], "grant");
+        assert_eq!(event["run_key"], ticket.run_key());
+        assert_eq!(event["slot"], 1);
+    }
+
+    #[test]
+    fn linked_job_state_uses_legacy_quiet_root() {
+        let (td, root) = setup();
+        let cfg = SlotConfig {
+            legacy_dir: Some(root.clone()),
+            ..Default::default()
+        };
+        let alias = td.path().join("alias");
+        std::os::unix::fs::symlink(root.join("boat-state"), &alias).unwrap();
+        let mut slots = crate::slots::tests::test_slots(&cfg, &alias.join("slots"));
+        slots.queue = slots.root.join("queue");
+        let args = ws("grant 10 agent-a p1 --kind tier2-gate --now 1796460000");
+        assert_eq!(run(Some(&slots), &args), Ok(0));
+        assert!(inb(&td).contains("[quiet-grant:"));
+    }
+
+    #[test]
+    fn split_job_queue_keeps_booking_waiting() {
+        let (td, root) = setup();
+        let mut cfg = SlotConfig::default();
+        cfg.quiet.fleet_state_dir = Some(root.clone());
+        let mut slots = crate::slots::tests::test_slots(&cfg, &root.join("state/slots"));
+        slots.queue = slots.root.join("queue");
+        fs::create_dir_all(&slots.queue).unwrap();
+        File::create(slots.queue.join(".lock")).unwrap();
+        let rows = [row(1, 10, "agent-a")];
+        put(&root, &rows);
+        let result = run(Some(&slots), &ws("run --once"));
+        let (code, msg) = result.unwrap_err();
+        assert_eq!(code, 2);
+        assert!(
+            msg.contains("fleet_state_dir")
+                && msg.contains("state_file")
+                && msg.lines().count() == 1
+        );
+        assert_eq!(rows_of(&root), rows);
+        assert!(inb(&td).is_empty() && !root.join("quiet-until").exists());
+    }
+
+    #[test]
+    fn skipped_start_after_drain_blocks_publication() {
+        use crate::slots::{Listing, tests};
+        let (td, root) = setup();
+        let mut cfg = SlotConfig::default();
+        cfg.quiet.fleet_state_dir = Some(root.clone());
+        cfg.quiet.priority_roots.push("/".into());
+        let path = root.join("quarry-quiet-pass.jsonl");
+        let log = private::lockfile(&path, Access::Append, false)
+            .unwrap()
+            .unwrap();
+        log.lock().unwrap();
+        let holder = crate::slots::Holder {
+            slot: 1,
+            granted_ns: 1,
+            process_start: 1,
+            pid_namespace: crate::slots::pid_namespace(42),
+            nesting_token_hash: None,
+            ticket: mk_ticket(1, "run", "/", "build"),
+        };
+        let mut slots = tests::test_slots(&cfg, &root.join("boat-state/slots"));
+        slots.queue = slots.root.join("queue");
+        let queue = File::open(slots.queue.join(".lock")).unwrap();
+        let slot = slots.open_slot(1).unwrap();
+        let scans = std::cell::Cell::new(0);
+        let route = tests::Listed(|| {
+            assert!(matches!(
+                queue.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+            scans.set(scans.get() + 1);
+            // The local drain snapshot is already clear. Start before publication.
+            if scans.get() == 1 {
+                slot.lock().unwrap();
+                record_job(&cfg, "start", &holder).unwrap();
+            }
+            let mut listing = Listing::default();
+            listing
+                .fields
+                .insert("boat_lease_held".into(), false.into());
+            listing
+        });
+        slots.route = Some(&route);
+        let args = ws("grant 10 agent-a p1 --kind tier2-gate --now 1796460000");
+        assert_eq!(run(Some(&slots), &args), Ok(1));
+        assert!(inb(&td).is_empty());
+        assert_eq!(log.metadata().unwrap().len(), 0);
+        slot.unlock().unwrap();
+        assert_eq!(run(Some(&slots), &args), Ok(0));
+        assert_eq!(scans.get(), 3); // First drain, retry drain and final scan.
+        assert!(inb(&td).contains("[quiet-grant:"));
+    }
+
+    #[test]
     fn quarry_mode() {
         let (_td, root) = setup();
         let replay = || quarry_info(&root, (0, 1), 1, &live_pid);
         assert!(replay().is_ok());
-        append_quarry(&root, "start", "key", (1, None, 0)).unwrap();
+        assert!(append_quarry(&root, "start", "key", (1, None, 0)).unwrap());
         assert!(replay().is_ok());
         let path = root.join("quarry-quiet-pass.jsonl");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
@@ -2616,6 +2840,81 @@ mod tests {
         c2(t0 + 731).tk();
         let (a2, r2u) = (read_act(&r2), c2(t0 + 731).ru());
         assert!(a2.phase == "ended" && r2u == 0 && rows_of(&r2).len() == 2);
+    }
+
+    #[test]
+    fn direct_grant_after_interrupted_placement() {
+        let (cfg, t) = (QuietConfig::default(), 1_796_460_000);
+        let results = [10, 30].map(|minutes| {
+            let (td, root) = setup();
+            let c = cx(&root, &cfg, t);
+            put(&root, &[row(t, 20, "agent-a")]);
+            stop_after_fence(&root, || c.tk());
+            let st = c.state_dir().unwrap();
+            let a = &rows_of(&root)[0];
+            assert_eq!((a.state.as_str(), c.ru()), ("pending", t + 1200));
+            assert!(c.find_grant(&st, a).unwrap().is_none());
+            assert_eq!(c.ok(minutes, "agent-b", t).0, 0);
+            c.tk();
+            assert_eq!(rows_of(&root)[0].state, "queued");
+            assert!(inb(&td).is_empty());
+            let held = c.ru();
+            c.end_grant("agent-b", None).unwrap();
+            (held, c.ru())
+        });
+        assert_eq!(results, [(t + 600, 0), (t + 1800, 0)]);
+    }
+
+    fn stop_after_fence(root: &Path, op: impl FnOnce()) {
+        fs::write(root.join("stop-after-fence"), "").unwrap();
+        let err = std::panic::catch_unwind(std::panic::AssertUnwindSafe(op)).unwrap_err();
+        assert_eq!(err.downcast_ref::<&str>(), Some(&"fence written"));
+    }
+
+    #[test]
+    fn interrupted_replacement_keeps_booking() {
+        check_interrupted_replacement(false);
+    }
+
+    #[test]
+    fn manual_hold_after_interrupted_replacement_keeps_booking() {
+        check_interrupted_replacement(true);
+    }
+
+    fn check_interrupted_replacement(manual: bool) {
+        let (td, root) = setup();
+        let (cfg, t) = (QuietConfig::default(), 1_796_460_000);
+        let c = cx(&root, &cfg, t);
+        put(&root, &[row(t, 20, "agent-a")]);
+        c.tick(|| Ok(Some("busy".into()))).unwrap();
+        stop_after_fence(&root, || {
+            c.ok(10, "agent-b", t);
+        });
+        let st = c.state_dir().unwrap();
+        let (_, a) = c.find_grant(&st, &rows_of(&root)[0]).unwrap().unwrap();
+        assert_eq!((a.phase.as_str(), c.ru()), ("waiting", 0));
+        let deadline = if manual {
+            let mut sc = SlotConfig::default();
+            sc.quiet.fleet_state_dir = Some(root.clone());
+            let slots = crate::slots::tests::test_slots(&sc, &root.join("boat-state/slots/queue"));
+            let args = ws(&format!("hold {} manual --now {t}", t + 300));
+            assert_eq!(run(Some(&slots), &args), Ok(0));
+            t + 300
+        } else {
+            0
+        };
+        c.tk();
+        assert_eq!(
+            (rows_of(&root)[0].state.as_str(), c.ru()),
+            ("queued", deadline)
+        );
+        assert!(inb(&td).is_empty());
+        assert_eq!(
+            fs::read(td.path().join("agent-b-work/INBOX.md"))
+                .unwrap()
+                .len(),
+            0
+        );
     }
 
     #[test]
@@ -2916,6 +3215,43 @@ mod tests {
             assert_eq!((a.phase.as_str(), a.end), ("ended", t + 60));
             assert!(!c(t + 90).end_grant("agent-a", None).unwrap());
             assert_eq!(inb(&td).matches("[quiet-ended:").count(), 1);
+        }
+    }
+
+    #[test]
+    fn missing_notice_respects_booking_end() {
+        use crate::slots::legacy;
+        let start = 1_796_460_000;
+        let end = start + 1800;
+        for (now, phase, state) in [
+            (end - 1, "abandoned", "queued"),
+            (end + 1, "expired", "expired"),
+            (end, "expired", "expired"),
+        ] {
+            let (td, root) = setup();
+            let mut cfg = SlotConfig::default();
+            cfg.quiet.fleet_state_dir = Some(root.clone());
+            let c = |t| cx(&root, &cfg.quiet, t);
+            put(&root, &[row(start, 30, "agent-a")]);
+            c(start).tick(|| Ok(Some("busy".into()))).unwrap();
+            let id = read_act(&root).id;
+            set_phase(&root, &id, "publishing");
+            c(now).tk();
+            let r = &rows_of(&root)[0];
+            let path = c(now).state_dir().unwrap().join("grants").join(id);
+            let g: GrantRecord = read_json(&path).unwrap().unwrap();
+            assert_eq!(
+                (g.phase.as_str(), r.state.as_str(), c(now).ru()),
+                (phase, state, 0)
+            );
+            if now < end {
+                assert_eq!(r.start, end);
+            } else {
+                c(now + 3600).tk();
+                assert!(inb(&td).is_empty());
+            }
+            let policy = legacy::policy_with(&cfg, || unreachable!()).unwrap();
+            assert!(policy.admits(&mk_ticket(1, "run", "/", "build"), now));
         }
     }
 

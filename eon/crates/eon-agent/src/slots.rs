@@ -24,7 +24,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, IsTerminal, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, ExitStatus};
@@ -582,6 +582,36 @@ pub(crate) struct Slots<'a> {
     warned: HashSet<PathBuf>,
 }
 
+// False means lock contention. A failed audit write still has to stop a job at start.
+fn append_log(
+    mut file: File,
+    name: &str,
+    write: impl FnOnce(&mut File, u64) -> io::Result<()>,
+) -> io::Result<bool> {
+    if !private::lock(&file, Some(Duration::from_secs(2)))? {
+        return Ok(false);
+    }
+    let mut end = file.metadata()?.len();
+    let mut last = *b"\n";
+    if end > 0 {
+        file.read_exact_at(&mut last, end - 1)?;
+    }
+    let separated = last[0] != b'\n';
+    if separated {
+        file.write_all(b"\n")?;
+        end += 1;
+    }
+    let result = write(&mut file, end);
+    drop(file);
+    if separated {
+        slot_stderr(
+            format!("{name}: previous line lacked a newline, added one\n"),
+            None,
+        );
+    }
+    result.map(|()| true)
+}
+
 impl Slots<'_> {
     fn failure(&self, ticket: &Ticket, error: impl std::fmt::Display) -> Failure {
         let code = if ticket.remote || ticket.kind == Some(Kind::Returned) {
@@ -831,22 +861,25 @@ impl Slots<'_> {
         }
         let mut line = serde_json::to_vec(&entry)?;
         line.push(b'\n');
-        let mut file = OpenOptions::new()
+        let file = OpenOptions::new()
+            .read(true)
             .append(true)
             .create(true)
             .mode(0o600)
             .open(self.root.join("log.jsonl"))?;
-        if !private::lock(&file, Some(Duration::from_secs(2)))? {
-            return Err(ErrorKind::TimedOut.into());
-        }
-        let end = file.metadata()?.len();
-        #[cfg(test)]
-        let written = tests::write_event(&mut file, &line, &self.root, event);
-        #[cfg(not(test))]
-        let written = file.write_all(&line);
-        if let Err(error) = written {
-            let _ = file.set_len(end);
-            return Err(error);
+        if !append_log(file, "log.jsonl", |file, end| {
+            #[cfg(test)]
+            let written = tests::write_event(file, &line, &self.root, event);
+            #[cfg(not(test))]
+            let written = file.write_all(&line);
+            written.inspect_err(|_| {
+                let _ = file.set_len(end);
+            })
+        })? {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "log.jsonl lock timed out",
+            ));
         }
         Ok(())
     }
@@ -882,6 +915,10 @@ impl Slots<'_> {
 
     pub(super) fn observe_drain(&self) -> Result<Option<String>, String> {
         let _q = self.queue_lock(Access::Read).map_err(|_| "queue-lock")?;
+        self.observe_drain_locked()
+    }
+
+    fn observe_drain_locked(&self) -> Result<Option<String>, String> {
         let locks = observed_flocks().map_err(|_| "proc-locks")?;
         if let Some((slot, _)) = self.local_holders(&locks).map_err(|(_, e)| e)?.first() {
             return Ok(Some(format!("held-slot-{slot}")));

@@ -7,7 +7,8 @@
 # These commands do not request permission bypass. Custom bypass choices and their
 # status labels are described in README.md#configuration.
 # Anchors the state directory (its lock, admissions.json, runs, sessions, slots).
-state_file = "/PATH/TO/state/last-pick"
+# For quiet windows, put state_file in the quiet folder's boat-state directory.
+state_file = "/PATH/TO/state/boat-state/last-pick"
 log_file = "/PATH/TO/state/decisions.jsonl"
 fallback = "main"
 # Optional: keep popup resume on main's store; omitted means dynamic selection.
@@ -39,7 +40,7 @@ nice = 19
 # extra slot last. The legacy directory requires these shared paths and supplies
 # the old queue and policy files.
 # lock_files = ["/PATH/TO/first.lock", "/PATH/TO/second.lock", "/PATH/TO/extra.lock"]
-# legacy_dir = "/PATH/TO/legacy-state"
+# legacy_dir = "/PATH/TO/state"
 [slots.env]
 CARGO_BUILD_JOBS = "6"
 [[slots.classes]]
@@ -51,8 +52,10 @@ name = "run"
 slots = [1, 2]
 # [slots.boat] configures Eon's Boat build route, which only `eon agent` runs; see
 # Eon's configuration reference.
-# [slots.quiet] (fleet/experimental, Linux-only) configures quiet-slot paths:
-# fleet_state_dir = "/PATH/TO/fleet-state"
+# Quiet windows (fleet/experimental, Linux-only) use fleet_state_dir or, if
+# unset, legacy_dir. Keep state_file under <dir>/boat-state/ as shown above.
+# [slots.quiet]
+# fleet_state_dir = "/PATH/TO/state"
 # priority_roots = []
 # wake_command = ["/PATH/TO/nudge", "{pane}"]
 

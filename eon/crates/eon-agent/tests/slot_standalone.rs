@@ -484,6 +484,53 @@ fn writing(call: &str) -> bool {
 }
 
 #[test]
+fn locked_audit_skips_job_events() {
+    let mut job = Job::start("os.read(0,1)", &["touch", "started"], Stdio::piped());
+    let path = "fleet/quarry-quiet-pass.jsonl";
+    let audit = File::create(job.file(path)).unwrap();
+    audit
+        .set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+    audit.lock().unwrap();
+    let start = Instant::now();
+    drop(job.host.stdin.take());
+    job.completes();
+    assert!(start.elapsed() >= Duration::from_secs(4));
+    job.free();
+    assert!(job.host.wait().unwrap().success() && job.file("started").exists());
+    let warnings = io::read_to_string(job.host.stderr.take().unwrap()).unwrap();
+    for ev in ["start", "end"] {
+        assert!(
+            warnings
+                .lines()
+                .any(|line| line.contains("quarry-quiet-pass.jsonl")
+                    && line.contains(&format!("skipped {ev}"))),
+            "{warnings}"
+        );
+    }
+    let mut record = || {
+        job.host = command(job.root.path(), env!("CARGO_BIN_EXE_rota"))
+            .args(["slot", "quiet", "record-start"])
+            .args(["--run-key", "retry", "--pid", "1"])
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        job.pins
+            .push(pidfd_open(Pid::from_child(&job.host), PidfdFlags::empty()).unwrap());
+        job.completes();
+        let stderr = io::read_to_string(job.host.stderr.take().unwrap()).unwrap();
+        (job.host.wait().unwrap(), stderr)
+    };
+    let (status, stderr) = record();
+    assert_eq!(status.code(), Some(2));
+    assert!(stderr.contains("skipped record-start"));
+    assert_eq!(audit.metadata().unwrap().len(), 0);
+    drop(audit);
+    assert!(record().0.success());
+    assert_eq!(records(job.root.path(), path)[0]["run_key"], "retry");
+}
+
+#[test]
 fn locked_log_cannot_hold_slot() {
     let mut job = Job::start("os.read(0,1)", &["touch", "started"], Stdio::piped());
     let log = File::create(job.file("state/slots/log.jsonl")).unwrap();

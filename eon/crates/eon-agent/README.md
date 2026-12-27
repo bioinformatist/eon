@@ -282,6 +282,22 @@ the slot until the command and all adopted children are gone.
 Fleet/experimental quiet-slot scheduling lives under `slot quiet` (Linux-only,
 hidden from user `--help`; chosen inside `eon-agent` over external Python/shell
 scripts so native `slot run` and legacy fleet helpers share one lock-safe policy).
+
+For quiet windows, set `state_file` to `<dir>/boat-state/last-pick`. Use
+`slots.quiet.fleet_state_dir` for `<dir>`, or `slots.legacy_dir` if unset.
+Set the first if neither is set. To use another folder for one command, run
+`eon agent slot --config FILE quiet ... --dir DIR`. Without `--config`, `--dir`
+works only with `record-start`, `record-end` and `quarry-overlap`.
+
+If you have state to keep, stop the scheduler, all jobs and every other `rota`
+or `eon agent` command, such as `eon agent run`, before changing `state_file`.
+Move rota's state from the old directory, including hidden files, into
+`<dir>/boat-state/` (mode `0700`) without overwriting existing files.
+
+The scheduler uses `<dir>/boat-state/slots/queue/.lock` and jobs use
+`slots/queue/.lock` beside `state_file`. If these paths do not refer to the
+same file, grants are refused and bookings stay queued.
+
 Duty-cycle invariants are fixed in policy (30 min minimum open gap, 50% rolling
 2-hour cap, 60 min max booking, 900 s drain timeout, 9 canonical timing kinds,
 and Rule 7 Quarry protection: `record-start`/`record-end`/`quarry-overlap` via
@@ -290,8 +306,12 @@ post-drain interval revalidation, and early end + single rebook past 50% Quarry
 overlap). An unsafe audit file prevents both reading and `record-start`.
 In the fleet state directory (`fleet_state_dir`, or `legacy_dir` if unset),
 run `chmod 600 quarry-quiet-pass.jsonl` to restrict access. If the file
-exceeds 16 MiB, reads fail. Move it aside while no job is running. A failed
-start prevents execution. Messages about failed record writes are best effort.
+exceeds 16 MiB, reads fail. Move it aside while no job is running. An audit
+open or write error at start prevents execution. If a log lock stays busy for
+two seconds, `slot run` skips that event and continues. The held slot still
+blocks a quiet grant while the job runs, but the audit can miss the overlap.
+Explicit `record-start` and `record-end` return an error on timeout.
+Messages about failed record writes are best effort.
 A failed `record-end` does not change the command's exit status. Unclosed Quarry
 entries whose PID is no longer live do not hold future grants as active, but
 retain recorded-start contamination (`[start, start + 1)`) and report `unclosed`
