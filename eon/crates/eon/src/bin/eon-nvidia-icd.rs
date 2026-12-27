@@ -680,6 +680,15 @@ mod linux {
                     if self.driver().as_deref() != Some(driver) {
                         return Err("driver_changed");
                     }
+                    // Opening for append can copy up a lower-layer lock on OverlayFS.
+                    let lock = root.join("lock");
+                    let path = match fs::symlink_metadata(&lock) {
+                        Ok(meta) if meta.is_file() => &lock,
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => &root,
+                        _ => return Err("cache_create_failed"),
+                    };
+                    rustix::fs::access(path, rustix::fs::Access::WRITE_OK)
+                        .map_err(|_| "cache_create_failed")?;
                     return Ok(target);
                 }
                 let parent = root
@@ -715,9 +724,13 @@ mod linux {
             let lock = fs::OpenOptions::new()
                 .create(true)
                 .append(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
                 .mode(0o600)
                 .open(root.join("lock"))
                 .map_err(|_| "cache_create_failed")?;
+            if !lock.metadata().is_ok_and(|meta| meta.is_file()) {
+                return Err("cache_create_failed");
+            }
             rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive)
                 .map_err(|_| "cache_create_failed")?;
             match self.committed(&target, sources) {
@@ -790,7 +803,7 @@ mod linux {
                 return (
                     verdict("not-applicable", Some("missing_host_icd")),
                     None,
-                    device,
+                    true,
                 );
             }
             if !device {

@@ -172,20 +172,40 @@ in pkgs.runCommand "eon-venus-vulkan-drivers-check" {
   test "$(reason)" = missing_nvidia_device
   test "$(stage prepare)" = -
   test ! -e "$XDG_CACHE_HOME"
-  touch "$host/dev/nvidiactl"
-  touch "$host/etc/NIXOS"
-  test "$(reason)" = nixos
-  test -z "$(stage prepare)"
-  rm "$host/etc/NIXOS"
-  mkdir "$host/run/opengl-driver"
-  test "$(reason)" = nixos
-  rmdir "$host/run/opengl-driver"
-  for variable in VK_DRIVER_FILES VK_ICD_FILENAMES VK_ADD_DRIVER_FILES; do
-    export "$variable=${drivers}/share/vulkan/icd.d/intel_icd.x86_64.json"
-    test "$(reason)" = nix_vulkan_override
+  mv "$host/etc/vulkan/icd.d" "$host/etc/vulkan/saved"
+  # Observe the environment at the packaged wrapper's exec without starting Venus.
+  # The wrapper uses exec -a "$0", so multi-call coreutils needs the name printenv.
+  substitute ${venusPackage}/bin/eon-venus "$TMPDIR/printenv" \
+    --replace-fail 'prepare / ' "prepare \"$host\" " \
+    --replace-fail '${venusPackage}/bin/.eon-venus-wrapped' '${pkgs.coreutils}/bin/printenv'
+  expected=${pkgs.lib.escapeShellArg (pkgs.lib.concatMapStringsSep ":" (name: "${drivers}/share/vulkan/icd.d/${name}_icd.x86_64.json") driverNames)}
+  if ! actual=$(VK_DRIVER_FILES=/usr/share/vulkan/icd.d/host.json bash "$TMPDIR/printenv" VK_DRIVER_FILES 2>"$TMPDIR/launch.err") ||
+     ! grep -Fq missing_host_icd "$TMPDIR/launch.err" ||
+     ! diff -u <(echo "$expected") <(echo "$actual"); then
+    cat "$TMPDIR/launch.err" >&2
+    exit 1
+  fi
+
+  check_exemptions() {
+    local variable
+    touch "$host/etc/NIXOS"
+    test "$(reason)" = nixos
     test -z "$(stage prepare)"
-    unset "$variable"
-  done
+    rm "$host/etc/NIXOS"
+    mkdir "$host/run/opengl-driver"
+    test "$(reason)" = nixos
+    rmdir "$host/run/opengl-driver"
+    for variable in VK_DRIVER_FILES VK_ICD_FILENAMES VK_ADD_DRIVER_FILES; do
+      export "$variable=${drivers}/share/vulkan/icd.d/intel_icd.x86_64.json"
+      test "$(reason)" = nix_vulkan_override
+      test -z "$(stage prepare)"
+      unset "$variable"
+    done
+  }
+  check_exemptions
+  mv "$host/etc/vulkan/saved" "$host/etc/vulkan/icd.d"
+  touch "$host/dev/nvidiactl"
+  check_exemptions
   test "$(reason)" = cache_not_staged
   test ! -e "$XDG_CACHE_HOME"
 
@@ -248,6 +268,52 @@ in pkgs.runCommand "eon-venus-vulkan-drivers-check" {
   test "$(stage diagnose | jq -r .state)" = staged
   test "$(stage diagnose | jq -r .driver_version)" = 123.7
   test "$(stage prepare)" = "$first"
+  check_cache_fallback() {
+    local prepared
+    prepared=$(stage prepare "$$" 2>"$TMPDIR/cache.err")
+    cat "$TMPDIR/cache.err" >&2
+    test "$prepared" = -
+    grep -Fq "$1" "$TMPDIR/cache.err"
+    diff -u <(echo "fallback $1") \
+      <(stage diagnose | jq -r '"\(.state) \(.fallback_reason)"')
+  }
+  root="$XDG_CACHE_HOME/eon/nvidia-icd"
+  lock="$root/lock"
+  chmod 400 "$lock"
+  check_cache_fallback cache_create_failed
+  chmod 600 "$lock"
+  chmod 500 "$root"
+  test -w "$lock"
+  check_cache_fallback unsafe_cache_dir
+  chmod 700 "$root"
+  test "$(stage diagnose | jq -r .state)" = staged
+  rm "$lock"
+  outside="$TMPDIR/outside-lock"
+  echo untouched > "$outside"
+  for target in "$outside" missing-lock removed-directory/lock /dev/null; do
+    echo "Checking refusal of lock -> $target"
+    ln -s "$target" "$lock"
+    check_cache_fallback cache_create_failed
+    test "$(readlink "$lock")" = "$target"
+    cmp "$outside" <(echo untouched)
+    test ! -e "$root/missing-lock"
+    test ! -e "$root/removed-directory"
+    rm "$lock"
+  done
+  mkfifo "$lock"
+  check_cache_fallback cache_create_failed
+  # An active reader lets the writer open the FIFO, exercising the descriptor check.
+  exec {reader}<>"$lock"
+  check_cache_fallback cache_create_failed
+  exec {reader}>&-
+  rm "$lock"
+  mkdir "$lock"
+  check_cache_fallback cache_create_failed
+  rmdir "$lock"
+  test "$(stage diagnose | jq -r .state)" = staged
+  test ! -e "$lock"
+  test "$(stage prepare)" = "$first"
+  test -f "$lock"
   test "$(find "$XDG_CACHE_HOME/eon/nvidia-icd" -maxdepth 1 -type d -name '.stage-*' | wc -l)" = 0
 
   # Same driver and runpath, even from a different helper executable.
@@ -320,7 +386,6 @@ in pkgs.runCommand "eon-venus-vulkan-drivers-check" {
   test -f "$fourth/libGLX_nvidia.so.0"
 
   # The same non-dumpable process now holds a lease without any NVIDIA mapping.
-  root="$XDG_CACHE_HOME/eon/nvidia-icd"
   test "$(stage prepare "$holder_pid")" = "$fourth"
   lease_files=("$root/lease-$(basename "$fourth")-$holder_pid-"*)
   test "''${#lease_files[@]}" = 1

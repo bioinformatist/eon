@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- On non-NixOS Linux hosts without NVIDIA, the Nix package now uses only its
+  pinned Mesa drivers unless you set an explicit Nix Vulkan override (eon-vb6oj).
+
 - `eon agent launch --pane` reports the last known agent state when the readiness
   deadline cuts the final session check short (eon-99d8k).
 
@@ -29,6 +32,9 @@ names the old key and its replacement.
   use the same queue lock. If the lock is missing or the locks differ, grants
   are refused and bookings stay queued. `slot quiet grant` also returns `busy`
   if a job took a slot after the drain and still holds it (eon-qctf2).
+
+- `eon doctor` now reports the Mesa fallback when the lock for a cached NVIDIA
+  driver is read-only or a dangling symlink (eon-vcqcy).
 
 - Queue and audit logs separate new entries from partial lines, and after two seconds waiting
   for a log lock, jobs skip the event with a warning while explicit `record-start` and
