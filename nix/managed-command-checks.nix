@@ -314,9 +314,28 @@ pkgs.runCommand "eon-managed-command-path-check" { } ''
   }
   export TAIL=$tail HOST=$host/atuin
   cd "$TMPDIR/cwd"
-  # Carapace adds its own directory to PATH.
-  printf '[shell]\ncarapace = false\n' > "$EON_CONFIG_HOME/config.toml"
 
+  # With default integrations and no Carapace bin, keep the pins from ~/.bashrc.
+  printf '#!${pkgs.runtimeShell}\necho ordinary\n' > "$HOME/plain/pin-probe"
+  printf '#!${pkgs.runtimeShell}\necho pinned\n' > "$HOME/directory/pin-probe"
+  ${pkgs.coreutils}/bin/chmod +x "$HOME/plain/pin-probe" "$HOME/directory/pin-probe"
+  EON_CHECK_RC='
+    unset XDG_CONFIG_HOME
+    [[ $(type -P pin-probe) == "$HOME/plain/pin-probe" ]] || exit 1
+    hash -p "$HOME/directory/pin-probe" pin-probe
+    hash -p "$HOME/directory/pin-probe" atuin
+  ' managed_bash "$PATH:$HOME/plain:$tail" '
+    [[ $(hash -t pin-probe) == "$HOME/directory/pin-probe" && $(pin-probe) == pinned ]] || exit 1
+    [[ $(hash -t atuin) == "$HOME/directory/pin-probe" && $(atuin) == pinned ]] || exit 1
+    [[ $PATH == "$EON_CHECK_PATH" ]]' \
+    || fail "managed Bash lost commands pinned by ~/.bashrc with Atuin already last"
+  ${pkgs.coreutils}/bin/mkdir -p "$HOME/xdg config/carapace/bin"
+  XDG_CONFIG_HOME="$HOME/xdg config" EON_CHECK_RC='export -n PATH; set -eu' \
+    managed_bash "$PATH:$tail" '
+      [[ $(${pkgs.coreutils}/bin/printenv PATH) == "$XDG_CONFIG_HOME/carapace/bin:$EON_CHECK_PATH" ]]' \
+    || fail "managed Bash did not export the existing Carapace directory first on PATH"
+
+  printf '[shell]\ncarapace = false\n' > "$EON_CONFIG_HOME/config.toml"
   bash_fallback='
     declare -F __atuin_history >/dev/null && [[ $_eon_atuin -ef $TAIL/atuin ]] || exit 1
     [[ $PATH == "$WANT" && ( $PATH == *::* || $(type -P atuin) -ef $TAIL/atuin ) ]]'

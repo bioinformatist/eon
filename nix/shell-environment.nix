@@ -62,7 +62,7 @@ let
         > "$out/carapace-$shell"
     done
     sed -i \
-      '1c export PATH="''${XDG_CONFIG_HOME:-$HOME/.config}/carapace/bin:$PATH"' \
+      '1c [[ -z ''${XDG_CONFIG_HOME:-''${HOME-}} || ! -d "''${XDG_CONFIG_HOME:-$HOME/.config}/carapace/bin" ]] || export PATH="''${XDG_CONFIG_HOME:-$HOME/.config}/carapace/bin''${PATH+:$PATH}"' \
       "$out/carapace-bash"
     sed -i \
       's|xargs carapace |xargs "$_eon_carapace" |g' \
@@ -231,7 +231,11 @@ let
       _eon_entry=''${_eon_rest%%:*} _eon_rest=''${_eon_rest#*:}
       [[ -n $_eon_entry && $_eon_entry -ef $_eon_tail ]] || _eon_path+=$_eon_entry:
     done
-    [[ $_eon_path == "''${PATH-}:" ]] || PATH=$_eon_path$_eon_tail
+    if [[ $_eon_path != "''${PATH-}:" ]]; then
+      _eon_path+=$_eon_tail
+      # Even assigning the same PATH clears commands pinned with hash -p.
+      [ "$_eon_path" = "''${PATH-}" ] || PATH=$_eon_path
+    fi
     if [[ $EON_SHELL_STARSHIP == 1 && $PS1 == "$_eon_default_ps1" \
         && $PS2 == "$_eon_default_ps2" && -z ''${PROMPT_COMMAND[*]-} ]] \
       && ! declare -F starship_precmd >/dev/null; then

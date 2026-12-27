@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Eon's Bash keeps commands pinned by `hash -p` in `~/.bashrc` when the bundled Atuin is already last on `PATH` and you have no `carapace/bin` folder of your own (`eon-s8wec`).
 - If a pane or tab switch succeeds before its updated view arrives, or its
   answer is lost, Alt+W and Alt+Shift+W wait for that view instead of closing
   the previous selection (`eon-iarra`).
