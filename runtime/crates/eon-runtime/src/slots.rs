@@ -5,8 +5,7 @@
 )]
 
 use crate::{
-    control::socket_identity_from,
-    private_file::{self, Access, PrivateLock},
+    private_file::{self, Access, PrivateLock, revalidate_lock},
     supervisor::{prepare_runtime, validate_private_directory},
 };
 use serde::{Deserialize, Serialize};
@@ -772,7 +771,7 @@ impl HostPaths {
 
     fn lock_state(&self, create: bool) -> Result<(PrivateLock, PersistedState, Slots), String> {
         let adm = self.acquire_admission(create, || {})?;
-        let (st, slots) = self.load_state(!create, true)?;
+        let (st, slots) = self.load_state(!create, Some(&adm))?;
         if st.queue.last_sequence > 0 {
             mark_initialized(&self.state.join("admission.lock"), &adm)?;
         }
@@ -823,7 +822,11 @@ impl HostPaths {
         adm.ok_or_else(|| "admission lock busy".into())
     }
 
-    fn load_state(&self, required: bool, reclaim: bool) -> Result<(PersistedState, Slots), String> {
+    fn load_state(
+        &self,
+        required: bool,
+        admission: Option<&PrivateLock>,
+    ) -> Result<(PersistedState, Slots), String> {
         #[derive(Deserialize)]
         struct Version {
             version: u32,
@@ -836,7 +839,9 @@ impl HostPaths {
         };
         let (st, missing) = match private_file::read(&s.join("queue.json"), MAX_STATE_BYTES)? {
             None if required => return Err("slot queue state missing".into()),
-            None if private_file::object(s)?.is_none() => return Ok((empty, Slots::new())),
+            None if admission.is_none() && private_file::object(s)?.is_none() => {
+                return Ok((empty, Slots::new()));
+            }
             None => (empty, true),
             Some((bytes, _)) => {
                 let bad = |e| format!("invalid slot state: {e}");
@@ -864,11 +869,21 @@ impl HostPaths {
                 (st, false)
             }
         };
-        let adm_init = missing
-            && private_file::read(&s.join("admission.lock"), 1)?
-                .is_some_and(|(b, _)| !b.is_empty());
-        if adm_init {
-            return Err("lock files present without slot state".into());
+        if missing {
+            let path = s.join("admission.lock");
+            let initialized = if let Some(lock) = admission {
+                let parent = private_file::object(s)?;
+                validate_private_directory(s)?;
+                let n = lock.read_at(&mut [0], 0).map_err(|e| err(&path, e))?;
+                revalidate_lock(&path, lock)?;
+                private_file::revalidate_directory(s, parent)?;
+                n != 0
+            } else {
+                private_file::read(&path, 1)?.is_some_and(|(b, _)| !b.is_empty())
+            };
+            if initialized {
+                return Err("lock files present without slot state".into());
+            }
         }
         for &seq in st.queue.tickets.keys() {
             let path = self.lock_path("ticket", seq);
@@ -907,7 +922,7 @@ impl HostPaths {
         if missing && !slots.is_empty() {
             return Err("lock files present without slot state".into());
         }
-        for seq in orphans.into_iter().filter(|_| reclaim) {
+        for seq in orphans.into_iter().filter(|_| admission.is_some()) {
             let path = self.lock_path("ticket", seq);
             remove_locked(&path, &orphan_lock(&path)?)?;
         }
@@ -950,14 +965,6 @@ fn lock_file(path: &Path, access: Access, until: Instant) -> Result<Option<Priva
     check_lock(path, PrivateLock::acquire(path, access, false, until))
 }
 
-fn revalidate_lock(path: &Path, lock: &PrivateLock) -> Result<(), String> {
-    let meta = lock.metadata().map_err(|e| err(path, e))?;
-    if !private_file::owned(&meta, private_file::Kind::File) {
-        return Err(err(path, "must be owned mode-0600"));
-    }
-    private_file::revalidate(path, Some(socket_identity_from(&meta)))
-}
-
 fn remove_locked(path: &Path, lock: &PrivateLock) -> Result<(), String> {
     revalidate_lock(path, lock)?;
     fs::remove_file(path).map_err(|e| err(path, e))
@@ -985,7 +992,7 @@ fn orphan_lock(path: &Path) -> Result<PrivateLock, String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::{
         host::{Sample, tests::calm},
         *,
@@ -1318,7 +1325,7 @@ max_seconds = 1000";
     }
 
     fn load(p: &HostPaths, req: bool) -> R<PersistedState> {
-        p.load_state(req, false).map(|(s, _)| s)
+        p.load_state(req, None).map(|(s, _)| s)
     }
 
     fn phase(p: &HostPaths, seq: u64) -> Phase {
@@ -1565,6 +1572,54 @@ max_seconds = 1000";
         assert!(load(&z, true).is_err() && load(&z, false).is_err());
         assert!(try_enq(&z, "r", 3).is_err() && fs::read(&zqp).unwrap() == zraw);
         assert_eq!(private_file::object(&ztp).unwrap(), zino);
+    }
+
+    thread_local! {
+        static CREATOR: std::cell::Cell<Option<(File, bool)>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) fn finish_creation(path: &Path, held: &fs::Metadata) {
+        use crate::control::socket_identity_from as identity;
+        let Some((file, marker)) = CREATOR.take() else {
+            return;
+        };
+        if marker {
+            CREATOR.set(Some((file, false)));
+            return;
+        }
+        assert!(path.ends_with("admission.lock") && !path.with_file_name("queue.json").exists());
+        let before = identity(held);
+        // Some filesystems coalesce status changes within a clock tick.
+        for _ in 0..100_000 {
+            file.set_permissions(held.permissions()).unwrap();
+            let after = identity(&file.metadata().unwrap());
+            assert_eq!((before.0, before.1), (after.0, after.1));
+            if before != after {
+                return;
+            }
+        }
+        panic!("fchmod(0600) did not advance ctime after 100000 attempts: {before:?}");
+    }
+
+    #[test]
+    fn first_enqueue_survives_creator_chmod_at_lock_and_marker_checks() {
+        use std::os::unix::fs::OpenOptionsExt;
+        for marker in [false, true] {
+            let root = TempDir::new();
+            let p = HostPaths::in_test_home(root.join("home"));
+            prepare_runtime(&p.state).unwrap();
+            let mut options = File::options();
+            let file = options
+                .create_new(true)
+                .append(true)
+                .mode(0o600)
+                .open(p.state.join("admission.lock"))
+                .unwrap();
+            CREATOR.set(Some((file, marker)));
+            let ticket = try_enq(&p, "first", 1).unwrap_or_else(|e| panic!("marker={marker}: {e}"));
+            assert_eq!(ticket.0, 1);
+            assert!(CREATOR.take().is_none());
+        }
     }
 
     #[test]

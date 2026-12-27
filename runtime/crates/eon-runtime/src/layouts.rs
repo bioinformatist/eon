@@ -70,7 +70,7 @@ impl<'a> Folder<'a> {
     fn lock(&self, deadline: Instant) -> io::Result<PrivateLock> {
         let path = self.path.join(".lock");
         let lock = PrivateLock::acquire(&path, Access::Create, false, deadline)?;
-        private_file::validate(&lock, &path, effective_uid()).map_err(io::Error::other)?;
+        private_file::revalidate_lock(&path, &lock).map_err(io::Error::other)?;
         self.check()?;
         Ok(lock)
     }

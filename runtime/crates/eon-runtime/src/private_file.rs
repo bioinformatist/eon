@@ -150,6 +150,29 @@ pub(super) fn revalidate(path: &Path, expected: Option<SocketIdentity>) -> Resul
     Ok(())
 }
 
+pub(super) fn revalidate_lock(path: &Path, lock: &PrivateLock) -> Result<(), String> {
+    let shown = path.display();
+    let held = lock.metadata().map_err(|e| format!("{shown}: {e}"))?;
+    if !owned(&held, Kind::File) {
+        return Err(format!("{shown}: must be owned mode-0600"));
+    }
+    revalidate_lock_path(path, &held)
+}
+
+fn revalidate_lock_path(path: &Path, held: &fs::Metadata) -> Result<(), String> {
+    #[cfg(test)]
+    crate::slots::tests::finish_creation(path, held);
+    let shown = path.display();
+    // The open descriptor pins the inode, but the creator's fchmod can still change ctime.
+    match fs::symlink_metadata(path) {
+        Ok(m) if owned(&m, Kind::File) && (m.dev(), m.ino()) == (held.dev(), held.ino()) => Ok(()),
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            Err(format!("cannot inspect {shown}: {e}"))
+        }
+        _ => Err(format!("{shown} changed before publication or cleanup")),
+    }
+}
+
 pub(super) fn revalidate_directory(
     path: &Path,
     expected: Option<SocketIdentity>,
@@ -375,10 +398,13 @@ mod tests {
         let path = root.join("identity");
         publish(&path, b"old").unwrap();
         let (opened, _) = open(&path).unwrap().unwrap();
+        let opened = PrivateLock::hold(opened, false, Instant::now()).unwrap();
+        let original = opened.metadata().unwrap();
         let expected = object(&path).unwrap();
         assert!(validate(&opened, &path, effective_uid().wrapping_add(1)).is_err());
         fs::rename(&path, root.join("old")).unwrap();
         publish(&path, b"replacement").unwrap();
+        assert!(revalidate_lock_path(&path, &original).is_err());
         assert!(validate(&opened, &path, effective_uid()).is_err());
         assert!(revalidate(&path, expected).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"replacement");
@@ -397,7 +423,11 @@ mod tests {
         );
         std::os::unix::fs::symlink(&lock, root.join("link")).unwrap();
         assert!(PrivateLock::acquire(&root.join("link"), Read, false, now).is_err());
+        let held = PrivateLock::acquire(&lock, Read, false, now).unwrap();
+        let original = held.metadata().unwrap();
         fs::set_permissions(&lock, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(revalidate_lock_path(&lock, &original).is_err());
+        drop(held);
         assert!(PrivateLock::acquire(&lock, Read, false, now).is_err());
         let absent = PrivateLock::acquire(&root.join("absent"), Read, false, now).err();
         assert_eq!(absent.unwrap().kind(), io::ErrorKind::NotFound);
