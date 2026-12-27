@@ -273,10 +273,13 @@ fn nvidia_gpu_check(mut check: Check, icd: &serde_json::Value) -> Check {
     if reason == "unmanaged_launch" || (driver == "none" && state != "fallback") {
         return check;
     }
+    let nvidia_named = check.message.to_ascii_lowercase().contains("nvidia");
+    let keep_result =
+        state == "fallback" && reason == "stager_unavailable" && driver == "none" && !nvidia_named;
     check.message.push_str(&format!(
         " NVIDIA ICD {state}, driver {driver}, fallback {reason}."
     ));
-    if state == "fallback" {
+    if state == "fallback" && !keep_result {
         check.status = Status::Warn;
         let fix = match reason {
             "driver_version_mismatch" | "driver_changed" => {
@@ -744,6 +747,65 @@ mod tests {
             assert_eq!(install.fix.as_deref(), Some(verify));
             assert_eq!(update.fix.as_deref(), Some(target));
         }
+    }
+
+    #[test]
+    fn unavailable_nvidia_stager_keeps_passing_amd_check() {
+        let message = "Eon draws on AMD Radeon RX 7900 XTX (DiscreteGpu, vulkan, driver radv).";
+        let check = nvidia_gpu_check(
+            Check::pass("gpu", message),
+            &json!({"state":"fallback", "driver_version":null, "fallback_reason":"stager_unavailable"}),
+        );
+        assert_eq!(check.status.label(), "PASS");
+        assert_eq!(
+            check.message,
+            format!("{message} NVIDIA ICD fallback, driver none, fallback stager_unavailable.")
+        );
+    }
+
+    #[test]
+    fn nvidia_stager_unavailable_with_driver_version_warns() {
+        let check = nvidia_gpu_check(
+            Check::pass("gpu", "Eon draws on AMD Radeon RX 7900 XTX."),
+            &json!({"state":"fallback", "driver_version":"550.54.14", "fallback_reason":"stager_unavailable"}),
+        );
+        assert_eq!(check.status.label(), "WARN");
+    }
+
+    #[test]
+    fn nvidia_fallback_with_driver_evidence_warns() {
+        let check = nvidia_gpu_check(
+            Check::pass(
+                "gpu",
+                "Eon draws on NVIDIA GeForce RTX 4090 (DiscreteGpu, vulkan, driver nvidia).",
+            ),
+            &json!({"state":"fallback", "driver_version":"550.54.14", "fallback_reason":"patchelf_failed"}),
+        );
+        assert_eq!(check.status.label(), "WARN");
+    }
+
+    #[test]
+    fn nvidia_adapter_without_driver_version_warns() {
+        let check = nvidia_gpu_check(
+            Check::pass(
+                "gpu",
+                "Eon draws on NVIDIA GeForce RTX 4090 (DiscreteGpu, vulkan, driver nvidia).",
+            ),
+            &json!({"state":"fallback", "driver_version":null, "fallback_reason":"stager_unavailable"}),
+        );
+        assert_eq!(check.status.label(), "WARN");
+    }
+
+    #[test]
+    fn other_nvidia_fallback_reasons_still_warn() {
+        let check = nvidia_gpu_check(
+            Check::pass(
+                "gpu",
+                "Eon draws on AMD Radeon RX 7900 XTX (DiscreteGpu, vulkan, driver radv).",
+            ),
+            &json!({"state":"fallback", "driver_version":null, "fallback_reason":"cache_not_staged"}),
+        );
+        assert_eq!(check.status.label(), "WARN");
     }
 
     #[test]

@@ -246,6 +246,8 @@ names the old key and its replacement.
   and macOS, and disconnects during replies on macOS (`eon-kt6zd`).
 - A large paste into a busy program no longer ends the terminal when the program
   asks for a color or a status at the same moment (`eon-vdiok`).
+- `eon doctor` keeps a working AMD or Intel graphics card at PASS when the
+  NVIDIA check cannot run and nothing shows an NVIDIA driver (`eon-3yiiu`).
 
 ## v0.2.1 (2026-12-26)
 
