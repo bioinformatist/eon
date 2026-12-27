@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- A startup animation style that starts with a hyphen is refused with an error naming `anima.style` (`eon-yroka`).
 - Action needed: for quiet windows, set `state_file` to `<dir>/boat-state/last-pick`,
   where `<dir>` is `slots.quiet.fleet_state_dir` or, if unset, `slots.legacy_dir`.
   Set the first if neither is set. If you have state to keep, stop the scheduler,

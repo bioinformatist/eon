@@ -951,7 +951,7 @@ fn configuration_metadata() -> &'static [ConfigKey] {
             "anima.style", "string",
                 "Startup animation style.", FRESH,
                 bounds: {"min_length": 1, "max_length": 128},
-                rules: &["Trimmed style name without controls; availability is owned by Anima."];
+                rules: &["Trimmed style name without controls that must not start with a hyphen; availability is owned by Anima."];
             "anima.duration_seconds", "integer",
                 "Startup animation duration in seconds.", FRESH,
                 bounds: {"minimum": 1, "maximum": 30};
@@ -1678,9 +1678,10 @@ fn resolve_animation(
     if anima.style.is_empty()
         || anima.style.trim() != anima.style
         || anima.style.len() > 128
+        || anima.style.starts_with('-')
         || anima.style.chars().any(char::is_control)
     {
-        return Err("anima.style must be a nonempty trimmed name of at most 128 UTF-8 bytes without controls".into());
+        return Err("anima.style must be a nonempty trimmed name of at most 128 UTF-8 bytes without controls or a leading '-'".into());
     }
     if !(1..=30).contains(&anima.duration_seconds) {
         return Err("anima.duration_seconds must be from 1 through 30".into());
@@ -4850,6 +4851,9 @@ nested = { value = true }
             ("[anima]\nduration_seconds = 0\n", "anima.duration_seconds"),
             ("[anima]\nduration_seconds = 31\n", "anima.duration_seconds"),
             ("[anima]\nstyle = ' '\n", "anima.style"),
+            ("[anima]\nstyle = \"--help\"\n", "anima.style"),
+            ("[anima]\nstyle = \"--\"\n", "anima.style"),
+            ("[anima]\nstyle = \"-h\"\n", "anima.style"),
             ("[anima]\nstyle = \"bad\\nstyle\"\n", "anima.style"),
             ("[anima]\nenabled = 'yes'\n", "enabled"),
         ] {
