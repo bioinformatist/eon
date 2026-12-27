@@ -14814,15 +14814,19 @@ fn active_lifetime_launch_keeps_old_eonw_windows_selectable() {
 
 #[test]
 fn retained_lifetime_attach_recovers_exact_hosts_with_distinct_build_roles() {
-    for (independent, parent, delegated) in [
-        (false, "generations", false),
-        (false, "generations", true),
-        (true, "generations", false),
-        (true, "g", false),
-        (true, "g", true),
-    ] {
-        recover_retained_lifetime(independent, parent, delegated);
-    }
+    recover_retained_lifetime(false, "generations", true);
+    recover_retained_lifetime(true, "g", true);
+}
+
+#[test]
+fn independent_recovery_from_outside_eon() {
+    recover_retained_lifetime(true, "generations", false);
+    recover_retained_lifetime(true, "g", false);
+}
+
+#[test]
+fn default_recovery_from_an_independent_window() {
+    recover_retained_lifetime(false, "generations", false);
 }
 
 fn recover_retained_lifetime(independent: bool, parent: &str, delegated: bool) {
@@ -14833,6 +14837,7 @@ fn recover_retained_lifetime(independent: bool, parent: &str, delegated: bool) {
         window
     };
     let root = window.window_runtime();
+    dump_terminal_environments(&window, &window.root.join("dump-environment"));
     fs::create_dir_all(root.join(parent)).unwrap();
     let lifetime = "g1-11111111111111111111111111111111";
     let full = format!("w-{lifetime}");
@@ -14922,8 +14927,29 @@ fn recover_retained_lifetime(independent: bool, parent: &str, delegated: bool) {
         );
         record_window_identity(root, lifetime, creation, OTHER_BUILD, Some(&decoy));
     }
-    let recovered = window
-        .command_with_arguments(&["window", "attach", selector])
+    // Keep the caller's group alive after attach exits, even when recovery detaches.
+    let group = ManagedChild(
+        Command::new("cat")
+            .stdin(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .unwrap(),
+    );
+    let caller = Pid::from_child(&group.0);
+    let mut attach = window.command_with_arguments(&["window", "attach", selector]);
+    if independent {
+        attach.env_remove("EON_WINDOW_RUNTIME_DIR");
+    } else {
+        let other = root.join("w/abcd1001");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&other)
+            .unwrap();
+        attach.env("EON_WINDOW_RUNTIME_DIR", other);
+    }
+    let recovered = attach
+        .process_group(i32::try_from(group.0.id()).unwrap())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -14933,6 +14959,29 @@ fn recover_retained_lifetime(independent: bool, parent: &str, delegated: bool) {
         stdout(&recovered),
         if delegated { "recovered\n" } else { "" }
     );
+    let peer = || process::peer_pid(&UnixStream::connect(window.control()).unwrap());
+    let pid = peer();
+    let supervisor = Pid::from_raw(i32::try_from(pid).unwrap()).unwrap();
+    let sid = rustix::process::getsid(Some(supervisor)).unwrap();
+    let pgid = rustix::process::getpgid(Some(supervisor)).unwrap();
+    let caller_sid = rustix::process::getsid(Some(caller)).unwrap();
+    let created = window.eon(&["pane", "create", "--json"]);
+    assert!(created.status.success(), "{created:?}");
+    let original = snapshot_sessions(&decoded);
+    let added = snapshot_sessions(&window.inspect("new-terminal"))
+        .into_iter()
+        .find(|session| !original.contains(session))
+        .unwrap();
+    let environment = dumped_environment(&window, &added);
+    let namespace = environment
+        .lines()
+        .find_map(|line| line.strip_prefix("EON_WINDOW_RUNTIME_DIR="));
+    drop(group);
+    let expected = independent.then(|| root.to_str().unwrap());
+    assert_eq!((sid, pgid, namespace), (supervisor, supervisor, expected));
+    assert_ne!(sid, caller_sid);
+    assert_ne!(pgid, caller);
+    assert_eq!(peer(), pid);
     assert_eq!(window.generation().file_name().unwrap(), lifetime);
     assert_eq!(live_identity(&window.generation().join("orbit.sock")), host);
     let recovered = window.inspect("after-exact-attach");
@@ -19304,6 +19353,55 @@ impl Drop for GenerationStopFixture {
     }
 }
 
+#[test]
+fn old_cleanup_retry_stops_only_the_refusing_lifetime() {
+    let old = "window cleanup is incomplete; retry `eon window stop w-01234567`";
+    let exact = format!(
+        "window cleanup is incomplete; retry `eon window stop w-01234567 --generation {GEN_STOP_A}`"
+    );
+    let other = format!("{old} later");
+    for (reason, expected, named) in [
+        (other.as_str(), &other, true),
+        (old, &exact, true),
+        (old, &exact, false),
+    ] {
+        let mut fixture = GenerationStopFixture::new(&[], &[]);
+        let mut reply = previous_runtime(GEN_STOP_A);
+        if !named {
+            reply.name = None;
+        }
+        reply.attach = Availability {
+            available: false,
+            reason: reason.into(),
+        };
+        let dir = fixture.window_dir();
+        fixture
+            .servers
+            .push(serving_supervisor(&dir, reply, None, &fixture.stops));
+        if !named {
+            record_window_identity(&dir, GEN_STOP_A, OTHER_BUILD, OTHER_BUILD, None);
+        }
+        let attach = fixture.run(&["window", "attach", "w-01234567"]);
+        assert!(!attach.status.success(), "{attach:?}");
+        let human = String::from_utf8(attach.stderr).unwrap();
+        let listed = fixture.run(&["window", "ls", "--json"]);
+        let rows = collection(&listed, "windows");
+        let advice = rows[0]["attach"]["reason"].as_str().unwrap();
+        assert_eq!(advice, expected, "{human}");
+        assert!(human.trim_end().ends_with(expected), "{human}");
+        if reason == old {
+            let sibling = fixture.spawn_window(GEN_STOP_B);
+            fixture.servers.push(sibling);
+            let command = advice.split('`').nth(1).unwrap();
+            let args = command.split_whitespace().skip(1);
+            let stopped = quit_with_answers(fixture.command().args(args), b"y\n");
+            assert!(stopped.status.success(), "{stopped:?}");
+            assert_eq!(*fixture.stops.lock().unwrap(), [GEN_STOP_A]);
+            assert_eq!(fixture.listed_gens(), [GEN_STOP_B]);
+        }
+    }
+}
+
 /// Generation-bound Stop targets only the confirmed lifetime and leaves newly
 /// started siblings running in both JSON advice and human-confirmation flows.
 #[test]
@@ -20393,9 +20491,18 @@ fn owning_supervisor(
     owner: Option<(&str, &Snapshot)>,
     stops: &Arc<Mutex<Vec<String>>>,
 ) -> thread::JoinHandle<()> {
-    let listener = generation_listener(runtime, id);
+    serving_supervisor(runtime, previous_runtime(id), owner, stops)
+}
+
+fn serving_supervisor(
+    runtime: &Path,
+    reply: Runtime,
+    owner: Option<(&str, &Snapshot)>,
+    stops: &Arc<Mutex<Vec<String>>>,
+) -> thread::JoinHandle<()> {
+    let listener = generation_listener(runtime, &reply.generation);
     let (server_id, owner, stops) = (
-        id.to_owned(),
+        reply.generation.clone(),
         owner.map(|(caller, snapshot)| (caller.to_owned(), snapshot.clone())),
         Arc::clone(stops),
     );
@@ -20417,9 +20524,7 @@ fn owning_supervisor(
             let request = decode_request(&bytes).unwrap();
             let response = match request.action {
                 ProtocolAction::Workspace(Action::InspectPresentation | Action::InspectRuntime) => {
-                    encode_lifecycle_response(&LifecycleResponse::Runtime(previous_runtime(
-                        &server_id,
-                    )))
+                    encode_lifecycle_response(&LifecycleResponse::Runtime(reply.clone()))
                 }
                 ProtocolAction::Workspace(Action::Inspect)
                     if let Some((caller, snapshot)) = &owner

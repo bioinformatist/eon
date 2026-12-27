@@ -94,6 +94,10 @@ names the old key and its replacement.
   normally the shell status, to 128 plus the signal number.
   Sending KILL to the wrapper (`eon-a66un`) or running where it cannot
   supervise children can still leave work in a released slot.
+- When this build handles recovery itself during `eon window attach`, the
+  window survives the end of the caller's process group and new terminals
+  in the default window no longer inherit an unnecessary
+  `EON_WINDOW_RUNTIME_DIR` (`eon-8kew8`).
 - A late answer to a scroll no longer disconnects the pane after a copy, key or
   selection was refused while a program held its output. In a rare case at the
   end of a selection the pane reconnects by itself instead. That selection is
@@ -101,9 +105,11 @@ names the old key and its replacement.
   the pane is back, can be lost (`eon-aauwo`, VEN-C7).
 - Stop commands in notifications, retry messages and `eon quit` now target
   only the listed lifetime, even when you run them after an update
-  (`eon-azsnc`). A window that 0.2.1 started and that still runs can show
-  its old retry command without `--generation`. Add it before you run the
-  command (`eon-xafqg`).
+  (`eon-azsnc`).
+- When `eon window attach` or `eon window ls --json` sees the 0.2.1 cleanup
+  refusal during its own inspection of an independent window, it now adds
+  `--generation` to the retry command. `docs/USAGE.md` names the cases where
+  an older version can still omit it (`eon-xafqg`).
 - For default windows started by this version, the Linux detach notice
   gives a command with a short window ID so you can return after an update
   (`eon-4448t`).

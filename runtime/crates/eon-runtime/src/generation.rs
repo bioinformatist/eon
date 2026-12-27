@@ -76,6 +76,10 @@ impl<'a> Namespace<'a> {
         Self { base: root, root }
     }
 
+    fn window_override(self) -> Option<&'a Path> {
+        (self.root != self.base).then_some(self.root)
+    }
+
     pub(super) fn window(self) -> Option<&'a str> {
         let id = self.root.file_name()?.to_str()?;
         (self.root != self.base && self.root.parent()?.ends_with("w") && valid_window_id(id))
@@ -195,10 +199,17 @@ fn typed_ids_restart(
 fn delegation(namespace: Namespace<'_>, generation: &str) -> Delegation {
     let argument = canonical_window_id(namespace.window_id().as_deref(), generation);
     Delegation {
-        window: (namespace.root != namespace.base).then(|| namespace.root.to_owned()),
+        window: namespace.window_override().map(Path::to_owned),
         generation: generation.to_owned(),
         arguments: vec!["window".into(), "attach".into(), argument],
     }
+}
+
+fn set_window_runtime(command: &mut Command, root: Option<&Path>) {
+    match root {
+        Some(root) => command.env(WINDOW_RUNTIME, root),
+        None => command.env_remove(WINDOW_RUNTIME),
+    };
 }
 
 impl Delegation {
@@ -208,10 +219,7 @@ impl Delegation {
         command
             .args(&self.arguments)
             .env(DELEGATION_MARKER, &self.generation);
-        match &self.window {
-            Some(root) => command.env(WINDOW_RUNTIME, root),
-            None => command.env_remove(WINDOW_RUNTIME),
-        };
+        set_window_runtime(&mut command, self.window.as_deref());
         command
     }
 }
@@ -925,7 +933,15 @@ fn inspect_generation(
             ),
         ),
         Ok(mut info) => {
-            // A supervisor that refuses presentation itself keeps its reason.
+            // v0.2.1 sends a retry that would stop every lifetime in this window.
+            if !info.attach.available
+                && let Some(window) = window
+                && info.attach.reason
+                    == format!("window cleanup is incomplete; retry `eon window stop {window}`")
+            {
+                let retry = super::windows::stop_command(Some(window), id);
+                info.attach.reason = format!("window cleanup is incomplete; retry `{retry}`");
+            }
             let other_build =
                 cleanup && info.component_report != current_components && info.attach.available;
             if other_build {
@@ -1316,14 +1332,14 @@ pub(super) fn attach_generation(
             let error = delegation(namespace, target).command(&launcher).exec();
             return Err(format!("cannot run {}: {error}", launcher.display()).into());
         }
-        // Recovery becomes a normal supervisor child; the attaching CLI still returns.
         let mut command = inputs.supervisor_command()?;
         command
             .args([super::supervisor::RECOVER_LIFETIME, target])
-            .env(WINDOW_RUNTIME, namespace.root)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        set_window_runtime(&mut command, namespace.window_override());
+        crate::platform::detach_session(&mut command);
         let mut child = command
             .spawn()
             .map_err(|error| format!("cannot recover {subject}: {error}"))?;

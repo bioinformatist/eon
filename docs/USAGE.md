@@ -654,10 +654,13 @@ quits, Esc cancels, and Alt+Shift+D detaches instead; closing again leaves the p
 does not finish, the window says `Quit did not finish; press Alt+Shift+Q to
 retry.` The first failed Stop reports what went wrong. If cleanup is
 incomplete, use the [steps for one window](#stop-terminals) to retry.
-After 0.2.1, the retry command includes `--generation GEN` for an
-independent window. A window that 0.2.1 started can still show its old
-command without it, also in a newer `eon`. Take `GEN` from
-`eon window ls --json` and add it, so that only that window stops.
+When this version of `eon` sees the 0.2.1 cleanup refusal while inspecting an
+independent window for `window attach` or `window ls --json`, it adds
+`--generation GEN` to the retry command. An older version can still omit it
+when it takes over during attach or answers another command such as
+`eon --window ID pane create --json`. If a Stop command for an independent
+window lacks `--generation`, copy `id` and `generation` from the same row of
+`eon window ls --json` and run `eon window stop ID --generation GEN`.
 A terminal started for an explicit command, such as `pane create -- COMMAND`,
 counts as running. Files and Git count as idle. An Agent popup counts as
 idle when a fresh Orbit report says its agent is idle, or when a fresh
