@@ -2974,7 +2974,7 @@ fn close_question(
                         .iter()
                         .any(|(session, _)| *session == item.target.terminal)
                 })
-                .map(|item| item.name.as_str())
+                .map(|item| prompt_text(&item.name))
                 .collect::<Vec<_>>();
             (!running.is_empty())
                 .then(|| format!("{} still running: {}", running.len(), running.join(", ")))
@@ -2983,7 +2983,7 @@ fn close_question(
             "busy state unknown: {}",
             affected
                 .iter()
-                .map(|(_, label)| label.as_str())
+                .map(|(_, label)| prompt_text(label))
                 .collect::<Vec<_>>()
                 .join(", ")
         )),
@@ -3195,7 +3195,11 @@ fn final_close_prompt(
         "Close the last tab? This {ends} and stops {} terminal{} [{}]{busy}. [y/N] ",
         terminals.len(),
         if terminals.len() == 1 { "" } else { "s" },
-        terminals.join(", ")
+        terminals
+            .iter()
+            .map(|name| prompt_text(name))
+            .collect::<Vec<_>>()
+            .join(", ")
     );
     let cancelled = workspace.map_or_else(
         || "cancelled; the window stays open\n".into(),
@@ -3431,7 +3435,7 @@ fn column_close_human(scope: &CloseScope, changed: bool) -> String {
     let count = scope.terminals.len() + scope.untracked.len();
     let consequence = match scope.end {
         CloseEnd::Column => "stop".into(),
-        CloseEnd::Session => format!("close session {} and stop", scope.session),
+        CloseEnd::Session => format!("close session {} and stop", prompt_text(&scope.session)),
         CloseEnd::Window => "quit the window and stop".into(),
     };
     let mut output = format!(
@@ -3452,7 +3456,7 @@ fn column_close_human(scope: &CloseScope, changed: bool) -> String {
         };
         output.push_str(&format!(
             "  {kind} {id}    {}{}\n",
-            terminal.name,
+            prompt_text(&terminal.name),
             if terminal.busy { "    running" } else { "" }
         ));
     }
@@ -4992,6 +4996,11 @@ mod tests {
         );
     }
 
+    const PANE_LABEL: &str = "p2  A\u{2028}\u{301}B";
+    const PANE_DISPLAY: &str = r"p2  A\u{2028}\u{301}B";
+    const DISPLAY_NAME: &str = "A\u{2028}\u{202e}\u{301}B";
+    const ESCAPED_NAME: &str = r"A\u{2028}\u{202e}\u{301}B";
+
     #[test]
     fn column_close_refusals_show_runtimes_scope() {
         use eon_workspace_protocol::v52::{CloseTerminal, TerminalTarget, UntrackedRun};
@@ -5063,6 +5072,40 @@ mod tests {
             serde_json::Value::Null
         );
         assert_eq!(value["close"]["untracked"][0]["run"], "run-b");
+
+        scope.end = CloseEnd::Session;
+        scope.session = DISPLAY_NAME.into();
+        scope.untracked.clear();
+        scope.terminals[0].name = PANE_LABEL.into();
+        let mut popup = scope.terminals[0].clone();
+        popup.target.id = TargetId::Popup("u1".into());
+        popup.target.terminal = "terminal-2".into();
+        popup.run = "run-b".into();
+        popup.name = DISPLAY_NAME.into();
+        scope.terminals.push(popup);
+        let close = "{\"close\":{\"end\":\"session\",\"generation\":\"g1\",\"pane\":\"p3\",\"session\":\"A\u{2028}\u{202e}\u{301}B\",\
+                     \"terminals\":[{\"busy\":true,\"name\":\"p2  A\u{2028}\u{301}B\",\"pane\":\"p3\",\"popup\":null,\"run\":\"run-a\",\
+                     \"session\":\"s1\",\"tab\":\"t1\",\"terminal\":\"terminal-1\"},{\"busy\":true,\"name\":\"A\u{2028}\u{202e}\u{301}B\",\
+                     \"pane\":null,\"popup\":\"u1\",\"run\":\"run-b\",\"session\":\"s1\",\"tab\":\"t1\",\"terminal\":\"terminal-2\"}],\
+                     \"untracked\":[]},\"error\":";
+        for changed in [false, true] {
+            let error = column_close_failure(&scope.pane, changed);
+            let value = column_close_json(&scope, &error);
+            let end = if changed {
+                "{\"code\":\"close-changed\",\"detail\":\"what closing the column of pane p3 stops \
+                 changed before it ran; nothing was closed; rerun\"},\"schema_version\":1}\n"
+            } else {
+                "{\"code\":\"not-confirmed\",\"detail\":\"close of the column of pane p3 requires \
+                 confirmation; rerun with --yes\"},\"schema_version\":1}\n"
+            };
+            assert_eq!(format!("{value}\n"), [close, end].concat());
+            let text = column_close_human(&scope, changed);
+            let rows = format!(
+                "close session {ESCAPED_NAME} and stop 2 terminals:\n  \
+                 pane p3    {PANE_DISPLAY}    running\n  popup u1    {ESCAPED_NAME}    running\n"
+            );
+            assert!(text.contains(&rows), "{text:?}");
+        }
     }
 
     #[test]
@@ -5571,6 +5614,21 @@ mod tests {
         ] {
             assert_eq!(parse(bad).unwrap_err().status, 2, "{bad}");
         }
+    }
+
+    #[test]
+    fn final_close_prompt_escapes_terminal_labels() {
+        let terminals = [format!("{PANE_LABEL} Cafe\u{301}"), "agent".into()];
+        let (question, cancel) = final_close_prompt(&terminals, Some(DISPLAY_NAME), None);
+        let expected = format!(
+            "Close the last tab? This closes session {ESCAPED_NAME} and stops 2 terminals \
+             [{PANE_DISPLAY} Cafe\u{301}, agent]. [y/N] "
+        );
+        assert_eq!(question, expected);
+        assert_eq!(
+            cancel,
+            format!("cancelled; session {ESCAPED_NAME} stays open\n")
+        );
     }
 
     #[test]
@@ -7098,6 +7156,32 @@ mod tests {
             )))
         );
 
+        snap.tabs[1].columns[0].panes[0].label = PANE_LABEL.into();
+        snap.entries[0].label = DISPLAY_NAME.into();
+        let busy = snap.busy.as_mut().unwrap();
+        busy.terminals[0].name = PANE_LABEL.into();
+        busy.terminals[1].name = DISPLAY_NAME.into();
+        let expected = "{\"focus\":null,\"created_build\":\"g1-00000000000000000000000000000001\",\"active_build\":\"g1-00000000000000000000000000000001\",\
+             \"active_tab\":\"t1\",\"input_locked\":false,\"geometry\":{\"side_margin\":0,\"vertical_margin\":0},\
+             \"entries\":[{\"id\":\"git\",\"label\":\"A\u{2028}\u{202e}\u{301}B\",\"keybinding\":null,\"overridden_by\":null,\"default_keybinding\":null}],\
+             \"tabs\":[{\"id\":\"t1\",\"directory\":\"/\",\"pending\":false,\"selected_pane\":\"p1\",\"selected_popup\":null,\"attention_rollup\":null,\
+             \"panes\":[{\"id\":\"p1\",\"column\":1,\"expanded\":true,\"terminal\":\"s1\",\"live\":true,\"label\":\"p1\",\
+             \"pinned_name\":null,\"tag\":null,\"attention\":null}],\"popups\":[]},{\"id\":\"t2\",\"directory\":\"/\",\"pending\":false,\
+             \"selected_pane\":\"p2\",\"selected_popup\":null,\"attention_rollup\":null,\"panes\":[{\"id\":\"p2\",\"column\":1,\"expanded\":true,\
+             \"terminal\":\"s2\",\"live\":true,\"label\":\"p2  A\u{2028}\u{301}B\",\"pinned_name\":null,\"tag\":null,\"attention\":null},\
+             {\"id\":\"p3\",\"column\":1,\"expanded\":false,\"terminal\":\"s3\",\"live\":true,\"label\":\"p3\",\"pinned_name\":null,\"tag\":null,\"attention\":null}],\
+             \"popups\":[{\"id\":\"u1\",\"entry\":\"git\",\"terminal\":\"s4\",\"chosen\":false,\"attention\":null}]}],\"sidebar\":\"off\",\
+             \"codex_quota\":null,\"claude_quota\":null,\"google_quota\":null,\"codex_quota_failure\":null,\"claude_quota_failure\":null,\
+             \"google_quota_failure\":null,\"attention_queue\":[],\"running\":null,\"busy\":{\"terminals\":[{\"session\":\"s1\",\"tab\":\"t2\",\
+             \"pane\":\"p2\",\"popup\":null,\"terminal\":\"s2\",\"name\":\"p2  A\u{2028}\u{301}B\"},{\"session\":\"s1\",\"tab\":\"t2\",\
+             \"pane\":null,\"popup\":\"u1\",\"terminal\":\"s4\",\"name\":\"A\u{2028}\u{202e}\u{301}B\"}],\"omitted\":0}}\n";
+        assert_eq!(json_line(&json_output(&snap)), expected);
+        let question = close_question(&snap, &close_t2, true, true);
+        let expected = format!(
+            "Close tab t2? This stops 3 terminals; 2 still running: {PANE_DISPLAY}, {ESCAPED_NAME}. [y/N] "
+        );
+        assert_eq!(question.unwrap().unwrap().0, expected);
+
         // snapshot.busy == None -> busy state unknown.
         let mut snap = base_snapshot();
         snap.busy = None;
@@ -7374,6 +7458,21 @@ mod tests {
                 "cancelled; pane p1 stays open\n".into(),
             )))
         );
+
+        let mut unusual = snap.clone();
+        unusual.tabs[0].columns[0].panes[0].label = PANE_LABEL.into();
+        unusual.entries[0].label = DISPLAY_NAME.into();
+        for busy in [None, snap.busy.clone()] {
+            unusual.busy = busy;
+            let ask = |a| close_question(&unusual, a, true, false).unwrap().unwrap().0;
+            let expected = format!(
+                "Close the last tab? This quits the window and stops 2 terminals \
+                 [{PANE_DISPLAY}, agent]; busy state unknown: {PANE_DISPLAY}, {ESCAPED_NAME}. [y/N] "
+            );
+            assert_eq!(ask(&close_t1), expected);
+            let suffix = format!("busy state unknown: {PANE_DISPLAY}. [y/N] ");
+            assert!(ask(&close_p1).ends_with(&suffix));
+        }
 
         // While other workspaces remain, the question names the workspace it
         // closes, escaped, and its busy terminals.

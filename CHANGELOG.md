@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Close prompts and column close warnings now escape characters in names that
+  could split a line or change how the question reads (`eon-cqq5l`).
 - On non-NixOS Linux hosts without NVIDIA, the Nix package now uses only its
   pinned Mesa drivers unless you set an explicit Nix Vulkan override (eon-vb6oj).
 
