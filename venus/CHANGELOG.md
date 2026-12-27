@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- VEN-C8: after automatic dismissal of the final-close prompt, Venus consumes
+  Enter for 400 ms and through release (eon-6wcyj, approved by eon-desk 2026-12-26).
+
+- VEN-C8: an answered selection with a snapshot frees new close keys from
+  later requests. Keys already waiting still follow those requests (eon-61jnc).
+
+- VEN-C8: close keys wait for the next workspace snapshot when a selection
+  is accepted without one or its answer is lost (eon-iarra).
+
 - VEN-C7: a scroll outcome that matches no waiting request no longer ends the
   attachment. Its frame is applied after the normal checks. A terminal-owned
   outcome carries no frame and still ends synthetic scrolling. While a selection

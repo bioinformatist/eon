@@ -265,11 +265,8 @@ fn macos_quit_follows_the_close_policy_and_quits_only_an_exiting_venus() {
                 detail: "window cleanup is incomplete".into(),
             },
         )));
-    host.app.handle_workspace(WorkspaceEvent::Answered {
-        ticket: 1,
-        accepted: false,
-        popup: None,
-    });
+    host.app
+        .handle_workspace(WorkspaceEvent::answered(1, false, false));
     assert!(host.app.window.is_some() && host.app.workspace_model.unavailable());
     assert!(host.app.quit == QuitProgress::Idle && ended.calls().is_empty());
     assert_eq!(on_quit_request(&mut host, &mut tx), QuitResponse::Quit);
@@ -387,11 +384,8 @@ fn native_close_detaches_when_runtime_cannot_complete_stop() {
         h.app.workspace_transport = Some(workspace);
         if failed_stop {
             h.app.quit = QuitProgress::Stopping(7);
-            h.app.handle_workspace(WorkspaceEvent::Answered {
-                ticket: 7,
-                accepted: false,
-                popup: None,
-            });
+            h.app
+                .handle_workspace(WorkspaceEvent::answered(7, false, false));
             h.app
                 .handle_workspace(WorkspaceEvent::Response(Response::Failure(
                     eon_workspace_protocol::v52::Failure {
@@ -1678,11 +1672,10 @@ fn a_rune_modal_unmount_keeps_a_pending_stack_close_and_terminal_focus() {
         .state
         .app
         .handle_workspace(WorkspaceEvent::Response(Response::Confirm(scope.clone())));
-    rig.rt.state.app.handle_workspace(WorkspaceEvent::Answered {
-        ticket: first,
-        accepted: false,
-        popup: None,
-    });
+    rig.rt
+        .state
+        .app
+        .handle_workspace(WorkspaceEvent::answered(first, false, false));
     rig.frames(3);
     let close_req = |runs: &[&str]| {
         Outgoing::Action(WorkspaceAction::CloseColumn {
@@ -1730,11 +1723,10 @@ fn a_rune_modal_unmount_keeps_a_pending_stack_close_and_terminal_focus() {
         .state
         .app
         .handle_workspace(WorkspaceEvent::Response(Response::Confirm(updated.clone())));
-    rig.rt.state.app.handle_workspace(WorkspaceEvent::Answered {
-        ticket,
-        accepted: false,
-        popup: None,
-    });
+    rig.rt
+        .state
+        .app
+        .handle_workspace(WorkspaceEvent::answered(ticket, false, false));
     let Some(PromptTarget::CloseColumn {
         changed: true,
         scope: shown,
@@ -1772,11 +1764,10 @@ fn a_rune_modal_unmount_keeps_a_pending_stack_close_and_terminal_focus() {
     dialog_enter(&mut rig.rt.state.app);
     let (reconfirmed, ticket) = queued.try_recv().expect("reconfirmed request");
     assert_eq!(reconfirmed, close_req(&["run-p1-next", "run-p2"]));
-    rig.rt.state.app.handle_workspace(WorkspaceEvent::Answered {
-        ticket: ticket.unwrap(),
-        accepted: true,
-        popup: None,
-    });
+    rig.rt
+        .state
+        .app
+        .handle_workspace(WorkspaceEvent::answered(ticket.unwrap(), true, false));
 
     // Genuine AT focus still moves Venus's focus to the heading outside a modal unmount.
     rig.frames(4);
@@ -5834,11 +5825,7 @@ fn rune_heading_accessibility_matches_winit_and_routes_only_admitted_actions() {
             }));
             waiting.rt.state.app.render_notice = None;
         }
-        let rejected = WorkspaceEvent::Answered {
-            ticket,
-            accepted: false,
-            popup: None,
-        };
+        let rejected = WorkspaceEvent::answered(ticket, false, false);
         waiting.rt.state.app.handle_workspace(rejected);
         waiting.frames(4);
         assert_eq!(has_ring(&waiting), start == heading);
@@ -8081,6 +8068,181 @@ fn show_tab(rig: &mut HeadingRig, count: usize, shown: &str, frames: usize) {
     rig.frames(frames);
 }
 
+fn close_rig() -> (HeadingRig, mpsc::Receiver<(Outgoing, Option<u64>)>) {
+    let mut rig = HeadingRig::new(busy_host(|| {}));
+    let (transport, queued) = WorkspaceTransport::capture();
+    rig.rt.state.app.workspace_transport = Some(transport);
+    rig.rt.state.window_event(WindowEvent::Focused(true));
+    (rig, queued)
+}
+
+#[test]
+fn close_waits_for_the_snapshot_after_hidden_popups_overflow() {
+    use ModifiersState as M;
+    let cases = ["pane", "tab", "held"];
+    let stops = ["lost", "refused", "unavailable", "no worker"];
+    let retries = ["retry", "timeout", "later", "second"];
+    for case in cases.into_iter().chain(stops).chain(retries) {
+        let (mut rig, queued) = close_rig();
+        let tabs = matches!(case, "tab" | "held");
+        if tabs {
+            show_tab(&mut rig, 3, "t1", 4);
+        } else {
+            rig.rt
+                .state
+                .app
+                .handle_workspace(snapshot_event(heading_snapshot(1, 2, false, false)));
+            rig.frames(4);
+        }
+        let app = &mut rig.rt.state.app;
+        app.input.set_modifiers(M::ALT);
+        press_key(app, if tabs { KeyCode::Digit2 } else { KeyCode::KeyJ });
+        let ticket = queued.try_recv().unwrap().1.unwrap();
+        let mut reply = app.workspace_model.snapshot().unwrap().clone();
+        if tabs {
+            reply.active_tab = "t2".into();
+            app.input.set_modifiers(M::ALT | M::SHIFT);
+        } else {
+            reply.tabs[0].selected_pane = Some("p2".into());
+            reply.tabs[0].columns[0].expanded = "p2".into();
+        }
+        if case == "held" {
+            press_key(app, KeyCode::KeyW);
+        }
+        if matches!(case, "later" | "second") {
+            assert!(app.queue_workspace(if case == "later" {
+                WorkspaceAction::ToggleSidebar
+            } else {
+                WorkspaceAction::NextAttention
+            }));
+            queued.try_recv().unwrap();
+        }
+        app.handle_workspace(crate::transport::tests::overflow_answer(ticket, &reply));
+        if case != "held" {
+            press_key(app, KeyCode::KeyW);
+        }
+        assert_eq!(queued.try_recv().ok(), None, "{case}");
+        match case {
+            "held" => reply.active_tab = "t3".into(),
+            "lost" => app.handle_workspace(WorkspaceEvent::AnswersLostThrough(ticket + 1)),
+            "later" | "second" => {
+                app.handle_workspace(WorkspaceEvent::answered(ticket + 1, false, false))
+            }
+            "refused" | "retry" => app.handle_workspace(WorkspaceEvent::Response(
+                Response::Failure(eon_workspace_protocol::v52::Failure {
+                    code: "denied".into(),
+                    detail: "refused".into(),
+                }),
+            )),
+            "unavailable" | "timeout" => app.handle_workspace(link_down()),
+            "no worker" => app.handle_workspace(WorkspaceEvent::NoWorker {
+                detail: "gone".into(),
+            }),
+            _ => {}
+        }
+        if retries.contains(&case) {
+            press_key(app, KeyCode::KeyW);
+            assert!(queued.try_recv().is_err(), "{case}");
+        }
+        let tab = reply.active_tab.clone();
+        app.handle_workspace(snapshot_event(reply));
+        if !stops.contains(&case) {
+            let expected = if tabs {
+                WorkspaceAction::Workspace(CommonAction::CloseTab { tab })
+            } else {
+                WorkspaceAction::ClosePane { pane: "p2".into() }
+            };
+            assert_eq!(queued.try_recv().unwrap().0, Outgoing::Action(expected));
+        }
+        assert!(
+            queued.try_recv().is_err() && app.close_prompt.is_none(),
+            "{case}"
+        );
+    }
+}
+
+fn link_down() -> WorkspaceEvent {
+    WorkspaceEvent::Unavailable {
+        notice: "gone".into(),
+        detail: None,
+    }
+}
+
+#[test]
+fn earlier_unavailability_keeps_the_queued_selection() {
+    let (mut rig, queued) = close_rig();
+    show_tab(&mut rig, 2, "t1", 4);
+    let app = &mut rig.rt.state.app;
+    for _ in 0..2 {
+        assert!(app.queue_workspace(WorkspaceAction::Workspace(CommonAction::Inspect)));
+        queued.try_recv().unwrap();
+    }
+    app.input.set_modifiers(ModifiersState::ALT);
+    press_key(app, KeyCode::Digit2);
+    let ticket = queued.try_recv().unwrap().1.unwrap();
+    let mut reply = app.workspace_model.snapshot().unwrap().clone();
+    app.handle_workspace(link_down());
+    app.handle_workspace(WorkspaceEvent::answered(ticket - 2, false, false));
+    app.handle_workspace(snapshot_event(reply.clone()));
+    app.handle_workspace(WorkspaceEvent::answered(ticket - 1, true, true));
+    press_key(app, KeyCode::KeyW);
+    assert!(queued.try_recv().is_err());
+    reply.active_tab = "t2".into();
+    app.handle_workspace(snapshot_event(reply));
+    app.handle_workspace(WorkspaceEvent::answered(ticket, true, true));
+    assert_eq!(
+        queued.try_recv().unwrap().0,
+        Outgoing::Action(WorkspaceAction::ClosePane { pane: "p2".into() })
+    );
+}
+
+#[test]
+fn a_shown_selection_fixes_the_close_target_before_the_sidebar_answer() {
+    use ModifiersState as M;
+    for (tabs, early) in [(true, false), (false, false), (true, true)] {
+        let (mut rig, queued) = close_rig();
+        show_tab(&mut rig, 3, "t1", 4);
+        let app = &mut rig.rt.state.app;
+        let answer = |ticket| WorkspaceEvent::answered(ticket, true, true);
+        app.input.set_modifiers(M::ALT);
+        press_key(app, KeyCode::Digit2);
+        let selection = queued.try_recv().unwrap().1.unwrap();
+        app.input.set_modifiers(M::ALT | M::SHIFT);
+        press_key(app, KeyCode::KeyH);
+        let (action, sidebar) = queued.try_recv().unwrap();
+        assert_eq!(action, Outgoing::Action(WorkspaceAction::ToggleSidebar));
+        app.input
+            .set_modifiers(if tabs { M::ALT | M::SHIFT } else { M::ALT });
+        if early {
+            press_key(app, KeyCode::KeyW);
+        }
+        let mut reply = app.workspace_model.snapshot().unwrap().clone();
+        reply.active_tab = "t2".into();
+        app.handle_workspace(snapshot_event(reply.clone()));
+        app.handle_workspace(answer(selection));
+        if !early {
+            press_key(app, KeyCode::KeyW);
+        }
+        let immediate = queued.try_recv().ok();
+        reply.active_tab = "t3".into();
+        reply.sidebar = Sidebar::Open;
+        app.handle_workspace(snapshot_event(reply));
+        assert!(queued.try_recv().is_err());
+        app.handle_workspace(answer(sidebar.unwrap()));
+        let delayed = queued.try_recv().ok();
+        let expected = if tabs {
+            let tab = if early { "t3" } else { "t2" };
+            WorkspaceAction::Workspace(CommonAction::CloseTab { tab: tab.into() })
+        } else {
+            WorkspaceAction::ClosePane { pane: "p2".into() }
+        };
+        assert_eq!(immediate.is_none(), early, "{delayed:?}");
+        assert_eq!(delayed.is_some(), early);
+        assert_eq!(immediate.or(delayed).unwrap().0, Outgoing::Action(expected));
+        assert!(queued.try_recv().is_err());
+    }
+}
+
 #[test]
 fn close_shortcuts_wait_for_the_selection_answer() {
     use CommonAction::{CloseTab, CreateTab, Focus, FocusId, Inspect};
@@ -8104,7 +8266,9 @@ fn close_shortcuts_wait_for_the_selection_answer() {
     let shift = M::ALT | M::SHIFT;
     let mut failures = Vec::new();
     let selections = ["click", "direction", "tab", "create", "other", "quit"];
-    let interruptions = ["refused", "lost", "stale", "cancel", "access", "hidden"];
+    let interruptions = [
+        "refused", "lost", "socket", "stale", "cancel", "access", "hidden",
+    ];
     let closes = ["twice", "prompt", "no warning", "last tab", "last pane"];
     let common = |action| Outgoing::Action(Workspace(action));
     let ordering = ["inbox", "refused first", "lost first", "older", "middle"];
@@ -8116,10 +8280,7 @@ fn close_shortcuts_wait_for_the_selection_answer() {
         .map(|case| (case, false))
         .chain([("refused first", true), ("lost first", true)])
     {
-        let mut rig = HeadingRig::new(busy_host(|| {}));
-        let (transport, queued) = WorkspaceTransport::capture();
-        rig.rt.state.app.workspace_transport = Some(transport);
-        rig.rt.state.window_event(WindowEvent::Focused(true));
+        let (mut rig, queued) = close_rig();
         let tabs = matches!(case, "tab" | "create" | "last tab" | "quit");
         let failed_selection = matches!(case, "refused first" | "lost first");
         if tabs {
@@ -8213,7 +8374,7 @@ fn close_shortcuts_wait_for_the_selection_answer() {
             app.pane_button("p1", PaneHeaderAction::Close, true);
             assert_eq!(next(), Some(pane("p1")));
         }
-        let close_tab = tabs || matches!(case, "prompt" | "no warning" | "twice");
+        let close_tab = tabs || matches!(case, "prompt" | "no warning" | "twice" | "stale");
         app.input
             .set_modifiers(if close_tab { shift } else { M::ALT });
         assert!(key(app, KeyW, Pressed, false));
@@ -8234,10 +8395,8 @@ fn close_shortcuts_wait_for_the_selection_answer() {
             assert!(!key(app, KeyA, Pressed, false));
         }
         let mut reply = app.workspace_model.snapshot().unwrap().clone();
-        let answer = |ticket, accepted| WorkspaceEvent::Answered {
-            ticket,
-            accepted,
-            popup: None,
+        let answer = |ticket, accepted| {
+            WorkspaceEvent::answered(ticket, accepted, accepted && case != "stale")
         };
         if case == "access" {
             app.accessibility_action(AccessibilityTarget::Pane("p3".into()), true);
@@ -8273,7 +8432,7 @@ fn close_shortcuts_wait_for_the_selection_answer() {
             reply.tabs[0].columns[0].expanded = "p2".into();
         }
         let tab = reply.active_tab.clone();
-        if !failed_selection && !matches!(case, "refused" | "stale" | "lost") {
+        if !failed_selection && !matches!(case, "refused" | "stale" | "lost" | "socket") {
             app.handle_workspace(snapshot_event(reply.clone()));
             assert_eq!(next(), None, "{case}");
         }
@@ -8283,11 +8442,15 @@ fn close_shortcuts_wait_for_the_selection_answer() {
             assert_eq!((app.selection_ticket, app.close_barrier), waiting);
             assert_eq!(app.quit, QuitProgress::Pending);
         }
-        app.handle_workspace(if matches!(case, "lost" | "lost first") {
-            WorkspaceEvent::AnswersLostThrough(ticket)
+        if matches!(case, "lost" | "lost first") {
+            app.handle_workspace(link_down());
+            app.handle_workspace(WorkspaceEvent::AnswersLostThrough(ticket));
+        } else if case == "socket" {
+            app.handle_workspace(link_down());
+            app.handle_workspace(answer(ticket, false));
         } else {
-            answer(ticket, !matches!(case, "refused" | "refused first"))
-        });
+            app.handle_workspace(answer(ticket, !matches!(case, "refused" | "refused first")));
+        }
         if case == "middle" {
             assert_eq!(next(), None);
             app.handle_workspace(answer(ticket + 1, false));
@@ -8308,23 +8471,21 @@ fn close_shortcuts_wait_for_the_selection_answer() {
             } else if failed_selection {
                 if retry {
                     press(app, M::ALT, KeyW);
-                    assert_eq!(next(), None);
+                    assert_eq!(next(), (case == "refused first").then(|| pane("p1")));
                 }
                 reply.sidebar = Sidebar::Open;
             } else {
                 reply.tabs[0].selected_pane = Some("p3".into());
                 reply.tabs[0].columns[0].expanded = "p3".into();
             }
-            app.handle_workspace(snapshot_event(reply));
+            app.handle_workspace(snapshot_event(reply.clone()));
             if failed_selection && retry {
-                assert_eq!(next(), None, "{case}");
+                assert_eq!(next(), (case == "lost first").then(|| pane("p1")), "{case}");
             }
             app.handle_workspace(answer(ticket + 1, true));
         }
         let tab_close = Workspace(CloseTab { tab });
-        if retry {
-            assert_eq!(next(), Some(pane("p1")), "{case}");
-        } else if interruptions.contains(&case) || failed_selection || case == "quit" {
+        if interruptions.contains(&case) || failed_selection || case == "quit" {
             if next().is_some() || app.close_prompt.is_some() {
                 failures.push(case);
             }
@@ -8349,11 +8510,143 @@ fn close_shortcuts_wait_for_the_selection_answer() {
         assert_eq!(next(), None, "{case}");
         match case {
             "direction" => immediate(app, "p2"),
-            "refused" | "lost" | "stale" => immediate(app, "p1"),
+            "refused" => immediate(app, "p1"),
+            "socket" => {
+                press(app, M::ALT, KeyW);
+                assert_eq!(next(), None, "{case}");
+                app.handle_workspace(snapshot_event(reply));
+                assert_eq!(next(), Some(pane("p2")));
+                assert_eq!(next(), None);
+                immediate(app, "p2");
+            }
+            "lost" | "stale" => {
+                press(app, M::ALT, KeyW);
+                let old = app.workspace_model.snapshot().unwrap().clone();
+                app.handle_workspace(WorkspaceEvent::PopupHidden(old));
+                assert_eq!(next(), None);
+                app.handle_workspace(snapshot_event(reply));
+                assert_eq!(next(), Some(pane("p2")));
+                assert_eq!(next(), None);
+            }
             _ => {}
         }
     }
     assert!(failures.is_empty(), "wrong close behavior: {failures:?}");
+}
+
+#[test]
+fn enter_for_a_retired_last_tab_warning_never_reaches_the_shell() {
+    use ElementState::{Pressed, Released};
+    use KeyCode::{Enter, KeyW, KeyX};
+    use eon_workspace_protocol::v52::Failure;
+    use winit::keyboard::{KeyLocation::Standard, NamedKey};
+    let freeze_guard = |app: &mut Application, before: Instant| {
+        let at = app.final_prompt_retired.unwrap();
+        assert!(at >= before);
+        assert!(app.guards_enter(at + Duration::from_millis(399)));
+        assert!(!app.guards_enter(at + Duration::from_millis(400)));
+        app.final_prompt_retired = Some(Instant::now() + Duration::from_secs(3600));
+    };
+    for case in ["refused", "lost", "escape", "confirm", "gone", "offline"] {
+        let (mut rig, queued) = close_rig();
+        let mut snapshot = heading_snapshot(2, 1, false, false);
+        let app = &mut rig.rt.state.app;
+        app.handle_workspace(snapshot_event(snapshot.clone()));
+        let sent = Transport::capture_next();
+        app.set_orbit_attachment(app.terminal.active_endpoint.clone(), true);
+        app.handle_transport(TransportEvent::Server(ServerMessage::Attached));
+        rig.frames(4);
+        let app = &mut rig.rt.state.app;
+        let key = |app: &mut Application, code, state, repeat| {
+            let physical_key = PhysicalKey::Code(code);
+            let logical = if code == Enter {
+                Key::Named(NamedKey::Enter)
+            } else {
+                Key::Character("x".into())
+            };
+            let event = ShortcutKey {
+                physical_key,
+                state,
+                repeat,
+            };
+            app.handle_native_key(event, &logical, Standard, None, logical.clone());
+        };
+        let keys = || sent.try_iter().any(|m| matches!(m, ClientMessage::Key(_)));
+        let type_x = |app: &mut Application| {
+            key(app, KeyX, Pressed, false);
+            key(app, KeyX, Released, false);
+            assert!(keys());
+            sent.try_iter().for_each(drop);
+        };
+        type_x(app);
+        app.pane_button("p1", PaneHeaderAction::Close, true);
+        let ticket = queued.try_recv().unwrap().1.unwrap();
+        app.input.set_modifiers(ModifiersState::ALT);
+        press_key(app, KeyW);
+        app.input.set_modifiers(ModifiersState::empty());
+        rig.frames(3);
+        let app = &mut rig.rt.state.app;
+        assert!(app.close_prompt.is_some());
+        let before = Instant::now();
+        match case {
+            "gone" | "offline" => {
+                if case == "gone" {
+                    snapshot.tabs[0].columns.pop();
+                    snapshot.tabs[0].selected_pane = Some("p1".into());
+                    app.handle_workspace(snapshot_event(snapshot));
+                } else {
+                    let detail = "gone".into();
+                    app.handle_workspace(WorkspaceEvent::NoWorker { detail });
+                }
+                assert!(app.close_prompt.is_none());
+                freeze_guard(app, before);
+                dialog_enter(app);
+                assert!(queued.try_recv().is_err() && !keys());
+                continue;
+            }
+            "escape" => escape(app),
+            "confirm" => {
+                dialog_enter(app);
+                let close = WorkspaceAction::ClosePane { pane: "p2".into() };
+                assert_eq!(queued.try_recv().unwrap().0, Outgoing::Action(close));
+            }
+            "lost" => app.handle_workspace(WorkspaceEvent::AnswersLostThrough(ticket)),
+            _ => {
+                let failure = Failure {
+                    code: "pane-close-failed".into(),
+                    detail: "refused".into(),
+                };
+                app.handle_workspace(WorkspaceEvent::Response(Response::Failure(failure)));
+                app.handle_workspace(WorkspaceEvent::answered(ticket, false, false));
+            }
+        }
+        assert!(app.close_prompt.is_none());
+        if case == "refused" {
+            let guard = app.final_prompt_retired.unwrap();
+            app.input
+                .set_modifiers(ModifiersState::ALT | ModifiersState::SHIFT);
+            press_key(app, KeyW);
+            app.input.set_modifiers(ModifiersState::empty());
+            assert!(app.close_prompt.is_some());
+            escape(app);
+            assert_eq!(app.final_prompt_retired, Some(guard));
+        }
+        if matches!(case, "lost" | "refused") {
+            freeze_guard(app, before);
+        }
+        key(app, Enter, Pressed, false);
+        if matches!(case, "lost" | "refused") {
+            assert!(!keys(), "{case}: Enter reached the shell");
+            type_x(app);
+            app.final_prompt_retired = Some(Instant::now() - CONFIRM_DELAY);
+            key(app, Enter, Pressed, true);
+            key(app, Enter, Released, false);
+            assert!(!keys());
+            key(app, Enter, Pressed, false);
+        }
+        assert!(keys());
+        assert!(queued.try_recv().is_err());
+    }
 }
 
 #[test]
@@ -8368,11 +8661,7 @@ fn a_quick_close_asks_before_ending_the_last_pane_or_tab() {
     };
     let pane = |id: &str| ClosePane { pane: id.into() };
     let tab = |id: &str| Workspace(CommonAction::CloseTab { tab: id.into() });
-    let answer = |ticket, accepted| WorkspaceEvent::Answered {
-        ticket,
-        accepted,
-        popup: None,
-    };
+    let answer = |ticket, accepted| WorkspaceEvent::answered(ticket, accepted, accepted);
     let mut failures = Vec::new();
     let answers = [
         "refused",
@@ -8385,10 +8674,7 @@ fn a_quick_close_asks_before_ending_the_last_pane_or_tab() {
     let mixed = ["tab first", "pane first", "covered"];
     let sequences = ["same", "off", "three", "probe", "consent"];
     for case in answers.into_iter().chain(mixed).chain(sequences) {
-        let mut rig = HeadingRig::new(busy_host(|| {}));
-        let (transport, queued) = WorkspaceTransport::capture();
-        rig.rt.state.app.workspace_transport = Some(transport);
-        rig.rt.state.window_event(WindowEvent::Focused(true));
+        let (mut rig, queued) = close_rig();
         let stack = matches!(case, "probe" | "consent");
         if matches!(case, "tab first" | "pane first") {
             show_tab(&mut rig, 2, "t2", 4);
@@ -8454,7 +8740,7 @@ fn a_quick_close_asks_before_ending_the_last_pane_or_tab() {
             button(app);
             assert_eq!(next(), Some(Outgoing::Action(pane("p1"))));
         } else if case == "stale" {
-            app.handle_workspace(answer(ticket, true));
+            app.handle_workspace(WorkspaceEvent::answered(ticket, true, false));
         }
         let (modifiers, target) = match case {
             "pane first" => (M::ALT | M::SHIFT, tab("t2")),
@@ -8507,7 +8793,8 @@ fn a_quick_close_asks_before_ending_the_last_pane_or_tab() {
                         snapshot.tabs[0].columns.remove(0);
                         app.handle_workspace(snapshot_event(snapshot));
                     }
-                    app.handle_workspace(answer(ticket, true));
+                    let delivered = case != "repeat held";
+                    app.handle_workspace(WorkspaceEvent::answered(ticket, true, delivered));
                     if case != "accepted" {
                         app.handle_workspace(answer(ticket + 1, false));
                     }

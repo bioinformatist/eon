@@ -10,6 +10,14 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- If a pane or tab switch succeeds before its updated view arrives, or its
+  answer is lost, Alt+W and Alt+Shift+W wait for that view instead of closing
+  the previous selection (`eon-iarra`).
+- Once a switch is confirmed in the workspace snapshot, Alt+W and Alt+Shift+W
+  use the selection at keypress, even while the sidebar is updating
+  (`eon-61jnc`).
+- If the last-tab warning disappears on its own, Enter won't run a command
+  in the terminal for the next 400 ms (`eon-6wcyj`).
 - In terminals and popups, `eon-yazi` now opens this installation's Yazi
   even when Eon is missing from your PATH or another installation comes first
   (`eon-uvcwb`).

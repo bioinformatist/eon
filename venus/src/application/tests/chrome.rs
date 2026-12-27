@@ -822,11 +822,7 @@ fn pane_actions_wait_for_selection_and_cancel_on_local_input() {
         assert_eq!(app.pending_pane.is_some(), uninterrupted, "{interaction}");
         apply(&mut app, &selected);
         assert!(!app.zoomed(), "the snapshot alone does not accept FocusId");
-        app.handle_workspace(WorkspaceEvent::Answered {
-            ticket,
-            accepted: true,
-            popup: None,
-        });
+        app.handle_workspace(WorkspaceEvent::answered(ticket, true, true));
         assert_eq!(app.zoomed(), uninterrupted, "{interaction}");
         if interaction == "viewer" {
             assert!(app.shortcut_viewer.open);
@@ -1304,11 +1300,8 @@ impl JumpRig {
     }
 
     fn reply(&mut self, ticket: u64, accepted: bool) {
-        self.app.handle_workspace(WorkspaceEvent::Answered {
-            ticket,
-            accepted,
-            popup: None,
-        });
+        self.app
+            .handle_workspace(WorkspaceEvent::answered(ticket, accepted, false));
     }
 
     fn resize(&mut self, width: u32, sidebar: bool) {
@@ -1380,7 +1373,7 @@ fn attention_jump_survives_fallback_and_dialog() {
 
 #[test]
 fn queue_overflow_that_drops_a_jump_reply_releases_terminal_input() {
-    use WorkspaceEvent::{Answered, PopupCloseInspected, Response as Ev};
+    use WorkspaceEvent::{PopupCloseInspected, Response as Ev};
     use eon_workspace_protocol::v52::{Failure, WorkspaceAction as Ws};
     let flood = |rig: &mut JumpRig, reply: &[WorkspaceEvent]| {
         let old = rig.app.workspace_model.snapshot().unwrap().clone();
@@ -1391,11 +1384,7 @@ fn queue_overflow_that_drops_a_jump_reply_releases_terminal_input() {
         let events = rig.app.drain_workspace_events();
         rig.app.apply_workspace_events(events);
     };
-    let ans = |ticket, accepted| Answered {
-        ticket,
-        accepted,
-        popup: None,
-    };
+    let ans = |ticket, accepted| WorkspaceEvent::answered(ticket, accepted, false);
     for sidebar in [false, true] {
         let mut rig = JumpRig::new();
         let ws = rig.app.workspace_transport.as_ref().unwrap();
@@ -1897,11 +1886,7 @@ fn quit_progress_follows_workspace_events() {
     assert!(quit.holds_key(KeyCode::Enter, session::Modifiers::empty()));
     assert!(!quit.holds_key(KeyCode::Escape, session::Modifiers::empty()));
     assert_eq!(quit.on_workspace(Some(&idle), &failure()), None);
-    let answered = |ticket| WorkspaceEvent::Answered {
-        ticket,
-        accepted: false,
-        popup: None,
-    };
+    let answered = |ticket| WorkspaceEvent::answered(ticket, false, false);
     assert_eq!(quit.on_workspace(Some(&idle), &answered(4)), None);
     assert_eq!(quit, QuitProgress::Stopping(5));
     // Its failure answer allows a retry, though every refresh now fails: the pending quit
@@ -1962,11 +1947,7 @@ fn a_stack_close_answer_is_the_confirm_before_its_ticket() {
     use eon_workspace_protocol::v52::{Failure, Response};
 
     let confirm = |pane: &str| WorkspaceEvent::Response(Response::Confirm(close_scope(pane)));
-    let answered = |ticket| WorkspaceEvent::Answered {
-        ticket,
-        accepted: false,
-        popup: None,
-    };
+    let answered = |ticket| WorkspaceEvent::answered(ticket, false, false);
     let pending = |consented| {
         Some(PendingClose {
             pane: "p3".into(),
@@ -2032,14 +2013,7 @@ fn a_stack_close_answer_is_the_confirm_before_its_ticket() {
         assert_eq!(
             run(
                 pending(true),
-                &[
-                    answer,
-                    WorkspaceEvent::Answered {
-                        ticket: 7,
-                        accepted: true,
-                        popup: None,
-                    }
-                ]
+                &[answer, WorkspaceEvent::answered(7, true, false)]
             ),
             (None, None)
         );
@@ -2093,14 +2067,7 @@ fn a_window_focus_change_forgets_a_pending_stack_close() {
             &mut slot,
             &WorkspaceEvent::Response(Response::Confirm(close_scope("p3"))),
         );
-        let ask = PendingClose::on_workspace(
-            &mut slot,
-            &WorkspaceEvent::Answered {
-                ticket: 7,
-                accepted: false,
-                popup: None,
-            },
-        );
+        let ask = PendingClose::on_workspace(&mut slot, &WorkspaceEvent::answered(7, false, false));
         (forgotten, ask)
     };
 
@@ -2434,11 +2401,7 @@ fn a_degraded_report_reaches_the_diagnostics_and_nothing_else() {
     assert_eq!(written, ["Cannot start the Eon event subscription"]);
     for event in [
         WorkspaceEvent::Slow,
-        WorkspaceEvent::Answered {
-            ticket: 1,
-            accepted: true,
-            popup: None,
-        },
+        WorkspaceEvent::answered(1, true, false),
         WorkspaceEvent::Unavailable {
             notice: "Cannot reach Eon.".into(),
             detail: Some("os text".into()),

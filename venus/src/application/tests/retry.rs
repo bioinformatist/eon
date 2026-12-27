@@ -589,6 +589,7 @@ fn deliberate_popup_close_defers_orbit_loss_without_hiding_failures() {
         let answer = |ticket, accepted, popup| Answered {
             ticket,
             accepted,
+            delivered: accepted,
             popup,
         };
         let kept = answer(0, true, Some((shown.workspace.clone(), target.clone())));
@@ -705,6 +706,7 @@ fn refresh_after_stale_dismissal_restores_loss_reporting_for_kept_popup() {
         app.handle_workspace(WorkspaceEvent::Answered {
             ticket: 0,
             accepted: true,
+            delivered: false,
             popup: None,
         });
         assert!(app.status().is_empty() && app.terminal.orbit_retry.deadline.is_none());

@@ -1901,8 +1901,9 @@ struct Application {
     pending_pane: Option<PendingPaneAction>,
     // Refusal or loss of the latest selection cancels the close even if a later action succeeds.
     selection_ticket: Option<u64>,
-    // The newest action's answer or loss ends the wait. Intervening input cancels the close.
-    close_barrier: Option<(u64, bool)>,
+    // A suppressed answer must wait for a worker snapshot, never a local popup patch.
+    close_barrier: Option<u64>,
+    close_refresh: bool,
     held_close: Option<NativeShortcutAction>,
     // A stale acceptance has no snapshot. Keep its IDs without a ticket until a worker snapshot.
     closing_targets: Vec<(Option<u64>, String)>,
@@ -1920,6 +1921,7 @@ struct Application {
     attention_inbox: AttentionInboxState,
     warning_close_last_tab: bool,
     close_prompt: Option<ClosePrompt>,
+    final_prompt_retired: Option<Instant>,
     quit: QuitProgress,
     hints_visible: bool,
     hint_popup: HintPopupLatch,
@@ -2075,6 +2077,7 @@ impl Application {
             pending_pane: None,
             selection_ticket: None,
             close_barrier: None,
+            close_refresh: false,
             held_close: None,
             closing_targets: Vec::new(),
             pending_close: None,
@@ -2088,6 +2091,7 @@ impl Application {
             attention_inbox: AttentionInboxState::default(),
             warning_close_last_tab,
             close_prompt: None,
+            final_prompt_retired: None,
             quit: QuitProgress::Idle,
             hints_visible: true,
             hint_popup: HintPopupLatch::default(),
@@ -3175,6 +3179,15 @@ impl Application {
         let locked = self.input_locked();
         self.input
             .suppresses_retired_key(event.physical_key, event.state, event.repeat)
+            || (event.physical_key == PhysicalKey::Code(KeyCode::Enter)
+                && self.guards_enter(Instant::now())
+                && close_prompt_answer(KeyCode::Enter, self.input.modifiers()) == Some(true)
+                && self.input.consumes_shortcut(
+                    event.physical_key,
+                    event.state,
+                    event.repeat,
+                    true,
+                ))
             || self.handle_input_lock_key(event)
             || (!locked && self.handle_command_q(event))
             || (locked && self.handle_quit_hold_key(event))
@@ -4545,17 +4558,42 @@ impl Application {
         self.handle_workspace_at(event, Instant::now());
     }
 
+    fn cancel_close_wait(&mut self) {
+        self.selection_ticket = None;
+        self.close_barrier = None;
+        self.close_refresh = false;
+        self.held_close = None;
+    }
+
+    fn send_held_close(&mut self) {
+        if let Some(close) = self.held_close.take()
+            && self.workspace_key_admitted(false)
+            && let Some(s) = self.workspace_model.snapshot().filter(|s| !s.input_locked)
+            && let Some(tab) = s.tabs.iter().find(|tab| tab.id == s.active_tab)
+        {
+            if close == NativeShortcutAction::CloseTab {
+                self.request_workspace_action(WorkspaceAction::Workspace(CommonAction::CloseTab {
+                    tab: tab.id.clone(),
+                }));
+            } else if let Some(pane) = tab.selected_pane.clone() {
+                self.request_workspace_action(WorkspaceAction::ClosePane { pane });
+            }
+        }
+    }
+
     fn handle_workspace_at(&mut self, event: WorkspaceEvent, now: Instant) {
-        bench_trace("workspace_apply", "");
-        // An accepted ticket can outlive a suppressed snapshot. Pair across event drains.
         let snapshot = matches!(
             event,
             WorkspaceEvent::Response(WorkspaceResponse::Snapshot(_))
         );
-        let paired = self
-            .close_barrier
-            .as_mut()
-            .is_some_and(|(_, seen)| std::mem::replace(seen, snapshot));
+        self.apply_workspace_event(event, now, snapshot);
+        if snapshot && std::mem::take(&mut self.close_refresh) && self.close_barrier.is_none() {
+            self.send_held_close();
+        }
+    }
+
+    fn apply_workspace_event(&mut self, event: WorkspaceEvent, now: Instant, snapshot: bool) {
+        bench_trace("workspace_apply", "");
         let Some(event) = diagnose(event, |detail| report(detail)) else {
             return;
         };
@@ -4570,10 +4608,13 @@ impl Application {
                 self.finish_popup_close(Some(seq));
                 return;
             }
-            WorkspaceEvent::NoWorker { detail } => WorkspaceEvent::Unavailable {
-                notice: no_worker_notice(self.workspace_model.snapshot()),
-                detail: Some(detail),
-            },
+            WorkspaceEvent::NoWorker { detail } => {
+                self.cancel_close_wait();
+                WorkspaceEvent::Unavailable {
+                    notice: no_worker_notice(self.workspace_model.snapshot()),
+                    detail: Some(detail),
+                }
+            }
             event => event,
         };
         if event == WorkspaceEvent::Slow {
@@ -4586,6 +4627,21 @@ impl Application {
                 self.refresh_client_view();
             }
             return;
+        }
+        // An older request may fail while the selection is still queued.
+        if matches!(event, WorkspaceEvent::Unavailable { .. })
+            || (self.close_refresh
+                && matches!(
+                    event,
+                    WorkspaceEvent::AnswersLostThrough(_)
+                        | WorkspaceEvent::Response(WorkspaceResponse::Failure(_))
+                        | WorkspaceEvent::Answered {
+                            accepted: false,
+                            ..
+                        }
+                ))
+        {
+            self.held_close = None;
         }
         let ask = PendingClose::on_workspace(&mut self.pending_close, &event);
         let quit = self
@@ -4608,18 +4664,19 @@ impl Application {
                 self.close_prompt.as_ref().map(|p| &p.target)
             && self.final_tab(action).is_none()
         {
-            self.change_dialog(|app| app.close_prompt = None);
+            self.retire_close_prompt();
         }
         if let WorkspaceEvent::AnswersLostThrough(through) = event {
             self.fail_popup_close(|ticket| ticket.is_none_or(|t| t <= through));
             self.pending_picker
                 .take_if(|p| p.ticket.is_some_and(|t| t <= through));
             self.pending_pane.take_if(|p| p.ticket <= through);
+            self.close_refresh |= self.selection_ticket.is_some();
             if self.selection_ticket.is_some_and(|t| t <= through) {
                 self.selection_ticket = None;
                 self.held_close = None;
             }
-            if self.close_barrier.take_if(|(t, _)| *t <= through).is_some() {
+            if self.close_barrier.take_if(|t| *t <= through).is_some() {
                 self.held_close = None;
             }
             let renewed = self.workspace_model.renew_notice();
@@ -4639,6 +4696,7 @@ impl Application {
         if let WorkspaceEvent::Answered {
             ticket,
             accepted,
+            delivered,
             popup,
         } = event
         {
@@ -4649,28 +4707,22 @@ impl Application {
             }
             self.answer_picker(ticket, popup);
             self.settle_pane_action(Some((ticket, accepted)));
-            if self.selection_ticket == Some(ticket) {
-                self.selection_ticket = None;
-                if !accepted {
-                    self.held_close = None;
-                }
-            }
-            if self.close_barrier.take_if(|(t, _)| *t == ticket).is_some()
-                && let Some(close) = self.held_close.take()
-                && accepted
-                && paired
-                && self.workspace_key_admitted(false)
-                && let Some(s) = self.workspace_model.snapshot().filter(|s| !s.input_locked)
-                && let Some(tab) = s.tabs.iter().find(|tab| tab.id == s.active_tab)
+            // An earlier selection can succeed without its picture before the newest one refuses.
+            let last = self.close_barrier.take_if(|t| *t == ticket).is_some();
+            if accepted
+                && !delivered
+                && (self.selection_ticket.is_some() || (last && self.held_close.is_some()))
             {
-                if close == NativeShortcutAction::CloseTab {
-                    self.request_workspace_action(WorkspaceAction::Workspace(
-                        CommonAction::CloseTab {
-                            tab: tab.id.clone(),
-                        },
-                    ));
-                } else if let Some(pane) = tab.selected_pane.clone() {
-                    self.request_workspace_action(WorkspaceAction::ClosePane { pane });
+                self.close_refresh = true;
+            }
+            let selection = self.selection_ticket.take_if(|t| *t == ticket).is_some();
+            if selection || last {
+                if !accepted {
+                    // A lost reply leaves the switch outcome unknown even after its ticket settles.
+                    self.close_refresh |= selection && self.workspace_model.unavailable();
+                    self.held_close = None;
+                } else if last && delivered {
+                    self.send_held_close();
                 }
             }
             // A refused action's notice is new even when it repeats a poll's or an earlier one.
@@ -4910,6 +4962,23 @@ impl Application {
         self.take_quit_step(quit);
     }
 
+    fn guards_enter(&self, now: Instant) -> bool {
+        self.final_prompt_retired
+            .is_some_and(|at| now.saturating_duration_since(at) < CONFIRM_DELAY)
+    }
+
+    fn retire_close_prompt(&mut self) {
+        self.change_dialog(|app| {
+            if matches!(
+                app.close_prompt.take().map(|p| p.target),
+                Some(PromptTarget::CloseTab { .. })
+            ) {
+                // The person may already be pressing Enter for the question that just disappeared.
+                app.final_prompt_retired = Some(Instant::now());
+            }
+        });
+    }
+
     /// Closes the prompt with its target or the workspace connection. Closing it refreshes the
     /// view, so it runs once the scene's texts are measured.
     fn close_stale_prompt(&mut self, unavailable: bool) {
@@ -4920,7 +4989,7 @@ impl Application {
                     .snapshot()
                     .is_some_and(|snapshot| prompt.names_live_target(snapshot))
         }) {
-            self.change_dialog(|app| app.close_prompt = None);
+            self.retire_close_prompt();
         }
     }
 
@@ -5049,8 +5118,8 @@ impl Application {
                     self.selection_ticket = Some(ticket);
                 }
                 // A later removal can make the held close the final one.
-                if selects || self.close_barrier.is_some() {
-                    self.close_barrier = Some((ticket, false));
+                if self.selection_ticket.is_some() {
+                    self.close_barrier = Some(ticket);
                 }
                 if closing {
                     self.closing_popup.get_or_insert_default().ticket = Some(ticket);
@@ -5059,6 +5128,10 @@ impl Application {
                 Some(ticket)
             }
             Err(error) => {
+                self.held_close = None;
+                if error == SendError::Closed {
+                    self.cancel_close_wait();
+                }
                 let quota_expired = self.workspace_model.snapshot().is_some_and(has_quota);
                 if refuse_queued(&mut self.workspace_model, error) {
                     if quota_expired {
@@ -5439,11 +5512,15 @@ impl Application {
                 } else if returns_to_terminal {
                     self.set_workspace_focus(WorkspaceFocus::Terminal);
                 } else if !event.repeat
-                    && self.close_barrier.is_some()
+                    && (self.selection_ticket.is_some() || self.close_refresh)
                     && (closes_pane
                         || fixed.is_some_and(|s| s.action == NativeShortcutAction::CloseTab))
                     && self.workspace_key_admitted(false)
                 {
+                    // Only a key pressed before the selection answer also waits for later actions.
+                    if self.selection_ticket.is_none() {
+                        self.close_barrier = None;
+                    }
                     self.held_close = fixed.map(|s| s.action);
                 } else if let Some(action) = action
                     .filter(|action| sends_workspace_shortcut(action, event.state, event.repeat))

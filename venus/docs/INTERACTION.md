@@ -231,7 +231,8 @@ or Space activates one. Escape and the disappearance of the focused interface
 item return focus to the terminal. Focus may rest on a tab with no attached
 terminal and returns to the terminal when one attaches in that same tab.
 With terminal focus, Escape, Ctrl+C, Tab and Enter reach Orbit as ordinary
-input.
+input. For 400 ms after the final-close prompt dismisses itself, Venus consumes
+an unmodified Enter and keeps consuming it until release.
 
 Shortcuts shows fixed bindings and enabled popup entries. Wheel, arrow keys,
 Page Up/Down, Home, and End scroll it. Closing with Escape, Alt+/ or a click

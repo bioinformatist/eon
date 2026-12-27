@@ -82,6 +82,8 @@ pub enum WorkspaceEvent {
     Answered {
         ticket: u64,
         accepted: bool,
+        /// A stale answer can acknowledge an action without delivering its snapshot.
+        delivered: bool,
         /// The selected popup in this invocation's delivered reply, with its session.
         popup: Option<(String, workspace::PopupTarget)>,
     },
@@ -336,7 +338,8 @@ impl Drop for WorkspaceTransport {
 struct WorkspaceEventQueue(Mutex<VecDeque<WorkspaceEvent>>);
 
 impl WorkspaceEventQueue {
-    fn push(&self, event: WorkspaceEvent) -> bool {
+    /// Returns (wake the window, event retained). Overflow drops the incoming event too.
+    fn push(&self, event: WorkspaceEvent) -> (bool, bool) {
         // Each of 33 actions can leave three reply events and two coalesced refresh/hide
         // events, plus a Closed notification and its Inspect barrier. The subscription can
         // report degradation.
@@ -391,10 +394,11 @@ impl WorkspaceEventQueue {
             if let Some(through) = lost {
                 events.push_back(WorkspaceEvent::AnswersLostThrough(through));
             }
+            return (false, false);
         } else {
             events.push_back(event);
         }
-        wake
+        (wake, true)
     }
 
     fn drain(&self) -> Vec<WorkspaceEvent> {
@@ -411,9 +415,11 @@ fn workspace_notifier(
     wake: impl Fn() + Send + Sync + 'static,
 ) -> Arc<Notify> {
     Arc::new(move |event| {
-        if events.push(event) {
+        let (wake_window, retained) = events.push(event);
+        if wake_window {
             wake();
         }
+        retained
     })
 }
 
@@ -526,7 +532,7 @@ struct Hidden {
     popup: String,
 }
 
-type Notify = dyn Fn(WorkspaceEvent) + Send + Sync;
+type Notify = dyn Fn(WorkspaceEvent) -> bool + Send + Sync;
 
 /// How many recent hides the worker's answers are checked against.
 const HIDDEN_CAPACITY: usize = 32;
@@ -610,8 +616,9 @@ impl Subscription {
         } else {
             None
         };
+        let mut delivered = false;
         if !(stale && accepted) {
-            notify(event);
+            delivered = notify(event) && accepted;
             // A same-generation Inspect begun after Closed cannot include that instance.
             if ticket.is_none()
                 && let Some((seq, _)) = presented.closed.take_if(|(_, at)| *at <= begun)
@@ -623,6 +630,7 @@ impl Subscription {
         if let Some(ticket) = ticket {
             notify(WorkspaceEvent::Answered {
                 ticket,
+                delivered,
                 accepted,
                 popup,
             });
@@ -1823,6 +1831,17 @@ pub(crate) mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::{fs, os::unix::net::UnixListener};
 
+    impl WorkspaceEvent {
+        pub(crate) fn answered(ticket: u64, accepted: bool, delivered: bool) -> Self {
+            Self::Answered {
+                ticket,
+                accepted,
+                delivered,
+                popup: None,
+            }
+        }
+    }
+
     impl WorkspaceTransport {
         pub(crate) fn capture() -> (Self, mpsc::Receiver<(Outgoing, Option<u64>)>) {
             let (actions, rx) = mpsc::sync_channel(32);
@@ -1830,7 +1849,7 @@ pub(crate) mod tests {
                 subscription: Arc::new(Subscription::new(actions.clone())),
                 actions: Mutex::new((actions, 0)),
                 events: Arc::default(),
-                notify: Arc::new(|_| {}),
+                notify: Arc::new(|_| false),
             };
             (t, rx)
         }
@@ -2444,6 +2463,7 @@ pub(crate) mod tests {
                     WorkspaceEvent::Answered {
                         ticket,
                         accepted: true,
+                        delivered: true,
                         popup,
                     },
                 ]
@@ -2514,7 +2534,7 @@ pub(crate) mod tests {
             &events[..],
             [
                 WorkspaceEvent::Unavailable { detail: Some(detail), .. },
-                WorkspaceEvent::Answered { ticket: answer, accepted: false, popup: None },
+                WorkspaceEvent::Answered { ticket: answer, accepted: false, delivered: false, popup: None },
             ] if *answer == ticket && detail.contains("without a pane or shown popup")
         ));
     }
@@ -2681,6 +2701,7 @@ pub(crate) mod tests {
                 WorkspaceEvent::Answered {
                     ticket,
                     accepted: true,
+                    delivered: true,
                     popup: None,
                 },
             ]
@@ -2738,6 +2759,7 @@ pub(crate) mod tests {
             WorkspaceEvent::Answered {
                 ticket,
                 accepted: false,
+                delivered: false,
                 popup: None,
             }
         );
@@ -3035,7 +3057,7 @@ pub(crate) mod tests {
         rustix::net::sockopt::set_socket_send_buffer_size(&client, 16 * 1024).unwrap();
         let (tx, rx) = mpsc::channel();
         let worker = thread::spawn(move || {
-            let notify = move |event| tx.send(event).unwrap();
+            let notify = move |event| tx.send(event).is_ok();
             let now = Instant::now();
             let mut deadline = Deadline {
                 answer: now + Duration::from_secs(10),
@@ -3272,6 +3294,7 @@ pub(crate) mod tests {
                 WorkspaceEvent::Answered {
                     ticket,
                     accepted: true,
+                    delivered: true,
                     popup: None,
                 }
             ]
@@ -3301,6 +3324,7 @@ pub(crate) mod tests {
                 WorkspaceEvent::Answered {
                     ticket,
                     accepted: false,
+                    delivered: false,
                     popup: None,
                 }
             ]
@@ -3341,6 +3365,7 @@ pub(crate) mod tests {
                 WorkspaceEvent::Answered {
                     ticket,
                     accepted: true,
+                    delivered: true,
                     popup: None,
                 }
             ]
@@ -3371,10 +3396,40 @@ pub(crate) mod tests {
                 WorkspaceEvent::Answered {
                     ticket,
                     accepted: true,
+                    delivered: true,
                     popup: Some(shown_popup_target()),
                 }
             ]
         );
+    }
+
+    pub(crate) fn overflow_answer(ticket: u64, snapshot: &Snapshot) -> WorkspaceEvent {
+        let (transport, _rx) = WorkspaceTransport::capture();
+        let (stream, mut writer) = UnixStream::pair().unwrap();
+        stream.set_nonblocking(true).unwrap();
+        transport.subscription.link().reader = Some(Reader {
+            stream,
+            partial: vec![],
+            accepted: true,
+        });
+        for seq in 1..=HIDDEN_CAPACITY as u64 + 1 {
+            write_subscription(
+                &mut writer,
+                &popup_event(seq, workspace::PopupChange::Hidden, &format!("u{seq}")),
+            );
+        }
+        let (tx, rx) = mpsc::channel();
+        transport
+            .subscription
+            .deliver(snapshot_event(snapshot), Some(ticket), 0, &move |event| {
+                tx.send(event).is_ok()
+            });
+        let event = rx.try_recv().unwrap();
+        assert!(matches!(
+            event,
+            WorkspaceEvent::Answered { accepted: true, .. }
+        ));
+        event
     }
 
     #[test]
@@ -3402,6 +3457,7 @@ pub(crate) mod tests {
             [WorkspaceEvent::Answered {
                 ticket,
                 accepted: true,
+                delivered: false,
                 popup: None,
             }]
         );
@@ -3487,6 +3543,7 @@ pub(crate) mod tests {
                 WorkspaceEvent::Answered {
                     ticket,
                     accepted: true,
+                    delivered: true,
                     popup: Some(shown_popup_target()),
                 }
             ]
@@ -3538,14 +3595,15 @@ pub(crate) mod tests {
         let answered = WorkspaceEvent::Answered {
             ticket: 0,
             accepted: true,
+            delivered: true,
             popup: None,
         };
-        assert!(events.push(first.clone()));
+        assert!(events.push(first.clone()).0);
         for _ in 0..200 {
-            assert!(!events.push(second.clone()));
+            assert!(!events.push(second.clone()).0);
         }
-        assert!(!events.push(answered.clone()));
-        assert!(!events.push(first.clone()));
+        assert!(!events.push(answered.clone()).0);
+        assert!(!events.push(first.clone()).0);
         assert_eq!(events.drain(), [second, answered, first]);
     }
 
@@ -3554,14 +3612,14 @@ pub(crate) mod tests {
         let events = WorkspaceEventQueue::default();
         let first = snapshot_event(&workspace_snapshot());
         let second = snapshot_event(&shown_popup());
-        assert!(events.push(first.clone()));
+        assert!(events.push(first.clone()).0);
         // Each slow refresh adds a slow report and its snapshot.
         for _ in 0..200 {
-            assert!(!events.push(WorkspaceEvent::Slow));
-            assert!(!events.push(second.clone()));
+            assert!(!events.push(WorkspaceEvent::Slow).0);
+            assert!(!events.push(second.clone()).0);
         }
-        assert!(!events.push(WorkspaceEvent::Slow));
-        assert!(!events.push(WorkspaceEvent::Slow));
+        assert!(!events.push(WorkspaceEvent::Slow).0);
+        assert!(!events.push(WorkspaceEvent::Slow).0);
         assert_eq!(
             events.drain(),
             [WorkspaceEvent::Slow, second, WorkspaceEvent::Slow]
@@ -3578,7 +3636,7 @@ pub(crate) mod tests {
         let mut m = WorkspaceModel::default();
         let q = Arc::new(WorkspaceEventQueue::default());
         let p = Arc::clone(&q);
-        let push = move |e| _ = p.push(e);
+        let push = move |e| p.push(e).1;
         let mut pr = Presented {
             snapshot: Some(sh.clone()),
             ..Default::default()
@@ -3617,6 +3675,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn overflow_cannot_acknowledge_a_discarded_snapshot_as_delivered() {
+        use WorkspaceEvent::{PopupCloseInspected, Unavailable};
+        let (t, _rx) = WorkspaceTransport::capture();
+        let notify = workspace_notifier(t.events.clone(), || {});
+        for n in 0..234 {
+            notify(PopupCloseInspected(n));
+        }
+        t.subscription
+            .deliver(snapshot_event(&workspace_snapshot()), Some(1), 0, &*notify);
+        let events = t.drain_events();
+        assert!(matches!(events[0], Unavailable { .. }));
+        assert_eq!(events[1], WorkspaceEvent::answered(1, true, false));
+    }
+
+    #[test]
     fn overflow_bounds_queue_and_tracks_highest_lost_answer() {
         use WorkspaceEvent::{Answered, AnswersLostThrough, PopupCloseInspected, Unavailable};
         let events = WorkspaceEventQueue::default();
@@ -3627,6 +3700,7 @@ pub(crate) mod tests {
         let ans = |ticket| Answered {
             ticket,
             accepted: true,
+            delivered: true,
             popup: Some(("w".into(), target.clone())),
         };
         let push = |event| {

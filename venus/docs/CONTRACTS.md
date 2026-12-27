@@ -1061,7 +1061,9 @@ automated proof. Later proof records retain their own exact scope.
     after Venus's own closes whose result its snapshot does not show yet.
     If one of those is refused or its answer is lost, and the close in the
     prompt is no longer final, the prompt closes itself and nothing more
-    is sent. Both closes may target the final tab and its last pane.
+    is sent. For 400 ms after the final-close prompt closes itself, Enter is
+    consumed and reaches nothing; an Enter pressed in that time stays consumed
+    until it is released. Both closes may target the final tab and its last pane.
     Such a final close, whatever the session count, when the
     `--warning-close-last-tab` launch argument is true (its default), first
     shows the EON-C8 prompt, which Venus owns: Enter sends the held close
