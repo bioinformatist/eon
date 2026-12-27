@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- When the sidebar empties, Hide returns keyboard focus to the active terminal (`eon-i9hob`).
 - Eon now preserves the reason when an editor sends a long error with accented
   characters and accepts complete Neovim replies already read at the deadline (`eon-xa293`).
 - Close prompts and column close warnings now escape characters in names that

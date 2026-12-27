@@ -3699,7 +3699,7 @@ impl Application {
             WorkspaceFocus::Sidebar => {
                 sidebar_row.is_some_and(|row| scene.sidebar_row(row).is_some())
             }
-            WorkspaceFocus::HeadingAction(action) => scene.heading_action(action).is_some(),
+            WorkspaceFocus::HeadingAction(action) => Self::heading_focusable(scene, action),
             WorkspaceFocus::Header(control) => scene.has_control(control),
         }
     }
@@ -3794,14 +3794,23 @@ impl Application {
         self.refresh_client_view();
     }
 
+    /// An empty sidebar keeps its Hide button for clicks only.
+    fn heading_focusable(scene: &WorkspaceScene, action: HeadingAction) -> bool {
+        scene.heading_action(action).is_some()
+            && (action != HeadingAction::HideSidebar || !scene.sidebar_rows().is_empty())
+    }
+
     /// Focuses a heading's button, or with `activate` sends what it does. A Stack's Close
     /// asks Runtime first and never goes through the final-close warning.
     fn heading_button(&mut self, action: HeadingAction, activate: bool) {
         if !self.presentation.has_presented_geometry()
-            || self
-                .workspace_scene()
-                .and_then(|scene| scene.heading_action(action))
-                .is_none()
+            || !self.workspace_scene().is_some_and(|scene| {
+                if activate {
+                    scene.heading_action(action).is_some()
+                } else {
+                    Self::heading_focusable(&scene, action)
+                }
+            })
         {
             return;
         }

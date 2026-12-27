@@ -11,7 +11,7 @@
 
 use super::layout::{EFFECT_BASE, OVERLAY, PARTS};
 pub(crate) use crate::render::headings::*;
-use crate::{Color as SceneColor, SceneRect, WorkspaceFocus};
+use crate::{Color as SceneColor, HeadingAction, SceneRect, WorkspaceFocus};
 use rune::render::Kind;
 
 /// Rune instance marks of the controls, one per control index.
@@ -133,6 +133,7 @@ pub(crate) fn view(
     family: &'static str,
     renderer: &crate::render::Renderer,
     focus: WorkspaceFocus,
+    hide_sidebar_focusable: bool,
 ) -> [rune::El; 2] {
     let frame = &bound.frame;
     let mut layers = [Vec::new(), Vec::new()];
@@ -144,8 +145,13 @@ pub(crate) fn view(
             .as_ref()
             .and_then(|surface| surface.ring)
             .is_some_and(|ring| ring == focus);
-        let version = (drawn.generation, visual, ringed, family);
-        let look = (visual, ringed);
+        let focusable = match control.target {
+            HeadingTarget::ReturnToLive => false,
+            HeadingTarget::Heading(HeadingAction::HideSidebar) => hide_sidebar_focusable,
+            _ => true,
+        };
+        let look = (visual, ringed, focusable);
+        let version = (drawn.generation, look, family);
         layers[usize::from(control.floating)].push(rune::memo(
             control.target.key(),
             version,
@@ -172,7 +178,7 @@ fn control_view(
     witness: &rune::Live<[f32; 4]>,
     family: &'static str,
     scale: f32,
-    (visual, ringed): (Visual, bool),
+    (visual, ringed, focusable): (Visual, bool, bool),
 ) -> rune::El {
     let rect = control.rect;
     let local = |inner: SceneRect| {
@@ -204,8 +210,7 @@ fn control_view(
             el = el.on_press_tx(move |host: &mut super::Host, tx| {
                 super::heading_act(host, &target, true, tx);
             });
-            // Return to live takes no keyboard focus in Venus: Click only, as on Winit.
-            if control.target != HeadingTarget::ReturnToLive {
+            if focusable {
                 let focused = control.target.clone();
                 el = el.focusable(true).no_focus_ring().on_focus_change(
                     move |host: &mut super::Host, focus, tx| {

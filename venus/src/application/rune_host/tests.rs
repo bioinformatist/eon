@@ -5856,10 +5856,13 @@ fn rune_heading_accessibility_matches_winit_and_routes_only_admitted_actions() {
         assert_eq!(node.description(), control.description.as_deref(), "{key}");
         let disabled = matches!(control.state, Disabled | Hidden);
         assert_eq!(node.is_disabled(), disabled, "{key}");
-        // Winit's whole action sets: none when disabled, Click alone for Return to live.
+        // This sidebar has no rows, so its Hide button is click-only.
         let expected: &[Action] = match (disabled, &control.target) {
             (true, _) => &[],
-            (false, HeadingTarget::ReturnToLive) => &[Action::Click],
+            (
+                false,
+                HeadingTarget::ReturnToLive | HeadingTarget::Heading(HeadingAction::HideSidebar),
+            ) => &[Action::Click],
             (false, _) => &[Action::Click, Action::Focus],
         };
         let actions: Vec<_> = ALL_ACTIONS
@@ -6118,6 +6121,70 @@ fn rune_heading_accessibility_reads_columns_left_to_right() {
 }
 
 #[test]
+fn empty_sidebar_hide_releases_focus() {
+    use accesskit::Action;
+    use eon_workspace_protocol::v52::{Attention, AttentionState::Unavailable};
+    use winit::keyboard::{KeyLocation::Standard, NamedKey};
+
+    let mut rig = HeadingRig::capturing_at(busy_host(|| {}), true, FULL);
+    let empty = heading_snapshot(1, 1, false, true);
+    let mut populated = empty.clone();
+    let tab = &mut populated.tabs[0];
+    tab.attention_rollup = Some(Unavailable);
+    tab.columns[0].panes[0].attention = Some(Attention {
+        state: Unavailable,
+        record: None,
+    });
+    let app = &mut rig.rt.state.app;
+    let sent = Transport::capture_next();
+    app.handle_workspace(snapshot_event(populated.clone()));
+    app.handle_transport(TransportEvent::Server(ServerMessage::Attached));
+    let _link = activate_a11y(&mut rig.rt);
+    rig.rt.state.window_event(WindowEvent::Focused(true));
+    rig.frames(4);
+
+    let press = |app: &mut Application, code, logical: Key| {
+        for state in [ElementState::Pressed, ElementState::Released] {
+            let event = ShortcutKey {
+                physical_key: PhysicalKey::Code(code),
+                state,
+                repeat: false,
+            };
+            app.handle_native_key(event, &logical, Standard, None, logical.clone());
+        }
+    };
+    let type_x = |app: &mut Application| {
+        sent.try_iter().for_each(drop);
+        press(app, KeyCode::KeyX, Key::Character("x".into()));
+        assert!(sent.try_iter().any(|m| matches!(m, ClientMessage::Key(k)
+            if k.key == session::PhysicalKey::X && k.action == session::KeyAction::Press)));
+    };
+    type_x(&mut rig.rt.state.app);
+    press(&mut rig.rt.state.app, KeyCode::F6, Key::Named(NamedKey::F6));
+    rig.frames(3);
+    assert_eq!(rig.rt.state.app.workspace_focus, WorkspaceFocus::Sidebar);
+    let app = &mut rig.rt.state.app;
+    press(app, KeyCode::Tab, Key::Named(NamedKey::Tab));
+    rig.frames(3);
+    let key = HeadingTarget::Heading(HeadingAction::HideSidebar).key();
+    assert_eq!(ax_focus(&rig.rt).as_deref(), Some(key.as_str()));
+
+    rig.rt.state.app.handle_workspace(snapshot_event(empty));
+    rig.frames(4);
+    assert!(rig.rt.state.app.workspace_scene().unwrap().sidebar_empty());
+    type_x(&mut rig.rt.state.app);
+    assert_eq!(rig.rt.state.app.workspace_focus, WorkspaceFocus::Terminal);
+
+    rig.rt.state.app.handle_workspace(snapshot_event(populated));
+    rig.frames(4);
+    assert_eq!(rig.rt.state.app.workspace_focus, WorkspaceFocus::Terminal);
+    assert_ne!(ax_focus(&rig.rt).as_deref(), Some(key.as_str()));
+    assert!(rig.rt.accessibility_action(&key, Action::Focus, None));
+    rig.frames(3);
+    assert_eq!(ax_focus(&rig.rt), Some(key));
+}
+
+#[test]
 fn rune_hide_buttons_publish_their_bounds_and_route_actions() {
     use crate::HeadingAction::{HidePopup, HideSidebar};
     use accesskit::{Action, Rect, Role};
@@ -6170,10 +6237,12 @@ fn rune_hide_buttons_publish_their_bounds_and_route_actions() {
             .map(f64::from);
         assert_eq!(button.bounds(), Some(Rect::new(left, top, right, bottom)));
 
-        assert!(button.supports_action(Action::Focus));
-        assert!(rig.rt.accessibility_action(&key, Action::Focus, None));
+        let focusable = action == HidePopup;
+        let accepted = rig.rt.accessibility_action(&key, Action::Focus, None);
+        assert_eq!(accepted, focusable);
+        assert_eq!(button.supports_action(Action::Focus), focusable);
         rig.frames(3);
-        assert_eq!(ax_focus(&rig.rt).as_deref(), Some(key.as_str()));
+        assert_eq!(ax_focus(&rig.rt).as_ref() == Some(&key), focusable);
         assert!(queued.try_recv().is_err());
         assert!(button.supports_action(Action::Click));
         assert!(rig.rt.accessibility_action(&key, Action::Click, None));

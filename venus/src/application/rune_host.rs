@@ -1539,6 +1539,9 @@ impl Host {
                     self.app
                         .projected_focus()
                         .unwrap_or(WorkspaceFocus::Terminal),
+                    self.app.workspace.as_deref().is_some_and(|scene| {
+                        Application::heading_focusable(scene, HeadingAction::HideSidebar)
+                    }),
                 ))
             })
             .unwrap_or_else(|| [rune::el(), rune::el()]);
