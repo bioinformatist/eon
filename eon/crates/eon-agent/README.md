@@ -270,9 +270,12 @@ Duty-cycle invariants are fixed in policy (30 min minimum open gap, 50% rolling
 and Rule 7 Quarry protection: `record-start`/`record-end`/`quarry-overlap` via
 owner-only `quarry-quiet-pass.jsonl`, zero-overlap quiet issuance with Phase 3
 post-drain interval revalidation, and early end + single rebook past 50% Quarry
-overlap). `record-start` fails closed before execution if the Quarry log cannot
-be safely appended (unwritable, loose mode, or symlink); `record-end` surfaces
-errors on stderr without masking the command's exit status. Unclosed Quarry
+overlap). An unsafe audit file prevents both reading and `record-start`.
+In the fleet state directory (`fleet_state_dir`, or `legacy_dir` if unset),
+run `chmod 600 quarry-quiet-pass.jsonl` to restrict access. If the file
+exceeds 16 MiB, reads fail. Move it aside while no job is running. A failed
+start prevents execution. Messages about failed record writes are best effort.
+A failed `record-end` does not change the command's exit status. Unclosed Quarry
 entries whose PID is no longer live do not hold future grants as active, but
 retain recorded-start contamination (`[start, start + 1)`) and report `unclosed`
 in `quarry-overlap` (and trigger a single rebook for unknown-duration

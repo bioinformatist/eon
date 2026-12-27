@@ -214,12 +214,21 @@ pub(super) fn record_job(c: &SlotConfig, ev: &str, h: &super::Holder) -> Result<
 
 fn quarry_info(r: &Path, w: Span, now: u64, alive: Live<'_>) -> Result<QInfo, String> {
     let err = |e: io::Error| e.to_string();
-    let f = private::lockfile(&r.join("quarry-quiet-pass.jsonl"), Access::Read, true);
-    let Some(mut f) = f.map_err(err)? else {
+    const LIMIT: u64 = 16 * 1024 * 1024;
+    let name = "quarry-quiet-pass.jsonl";
+    let f = private::lockfile(&r.join(name), Access::Read, false);
+    let Some(f) = f.map_err(err)? else {
         return Ok((false, 0, 0, 0, 0));
     };
-    let mut text = String::new();
-    f.read_to_string(&mut text).map_err(err)?;
+    let mut bytes = Vec::new();
+    (&f).take(LIMIT + 1).read_to_end(&mut bytes).map_err(err)?;
+    if bytes.len() as u64 > LIMIT {
+        let size = f.metadata().map_err(err)?.len().max(bytes.len() as u64);
+        return Err(format!(
+            "{name} is {size} bytes (limit {LIMIT}). Wait until no job runs, then move the file away."
+        ));
+    }
+    let text = String::from_utf8(bytes).map_err(|e| e.to_string())?;
     let (mut open, mut sp, mut live, mut unc) = (HashMap::<String, _>::new(), Vec::new(), false, 0);
     for l in text.lines() {
         let Ok(v) = serde_json::from_str::<Value>(l) else {
@@ -405,6 +414,11 @@ fn save_json<T: Serialize>(p: &Path, val: &T) -> Result<(), String> {
         return Err("injected mirror error".into());
     }
     let b = serde_json::to_vec(val).map_err(|e| e.to_string())?;
+    #[cfg(test)]
+    if p.with_file_name(".fail-sync").exists() {
+        atomic_write(p, &b).map_err(|e| e.to_string())?;
+        return Err("injected directory sync failure".into());
+    }
     atomic_write(p, &b).map_err(|e| e.to_string())
 }
 
@@ -429,12 +443,42 @@ fn jiss(id: &str, end: u64, new: bool) -> (u8, Value) {
     )
 }
 
-fn read_rows(book: &Path) -> Result<Vec<SlotRow>, String> {
-    match fs::read_to_string(book) {
-        Ok(t) => Ok(t.lines().filter_map(SlotRow::parse).collect()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e.to_string()),
+fn read_optional(path: &Path) -> Result<String, String> {
+    let error = |e: io::Error| format!("{}: {e}", path.display());
+    match private::lockfile(path, Access::Read, true).map_err(error)? {
+        None => Ok(String::new()),
+        Some(f) => io::read_to_string(f).map_err(error),
     }
+}
+
+fn read_rows(book: &Path) -> Result<Vec<SlotRow>, String> {
+    Ok(read_optional(book)?
+        .lines()
+        .filter_map(SlotRow::parse)
+        .collect())
+}
+
+fn grant_history(st: &Path) -> Result<impl Iterator<Item = Result<GrantRecord, String>>, String> {
+    let dir = match fs::read_dir(st.join("grants")) {
+        Ok(dir) => Some(dir),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e.to_string()),
+    };
+    Ok(dir.into_iter().flatten().filter_map(|entry| {
+        let path = match entry {
+            Ok(e) => e.path(),
+            Err(e) => return Some(Err(e.to_string())),
+        };
+        let name = path.file_name()?;
+        if name.as_encoded_bytes().starts_with(b".") {
+            return None;
+        }
+        match read_json::<GrantRecord>(&path) {
+            Ok(Some(g)) if name == std::ffi::OsStr::new(&g.id) => Some(Ok(g)),
+            Ok(_) => None,
+            Err(e) => Some(Err(format!("{}: {e}", path.display()))),
+        }
+    }))
 }
 
 fn save_rows(book: &Path, rows: &[SlotRow]) -> Result<(), String> {
@@ -450,6 +494,7 @@ struct Ctx<'a> {
     alive: Live<'a>,
     clock: Option<&'a dyn Fn() -> u64>,
     wake_limit: Duration,
+    pending: Option<(&'a Path, &'a [SlotRow], usize, &'a SlotRow)>,
 }
 
 impl Ctx<'_> {
@@ -509,6 +554,36 @@ impl Ctx<'_> {
         atomic_write(&self.root.join("quiet-until"), txt.as_bytes()).map_err(|e| e.to_string())
     }
 
+    // Commit the booking only after the admission reads, under both locks.
+    fn save_pending(&self) -> Result<(), String> {
+        if let Some((book, rows, ..)) = self.pending {
+            save_rows(book, rows)?;
+        }
+        Ok(())
+    }
+
+    fn undo_pending(&self, st: &Path, key: &str, path: &Path, end: u64) -> Result<(), String> {
+        let Some((book, rows, i, original)) = self.pending else {
+            return Ok(());
+        };
+        // Directory sync can fail after rename. A visible journal owns recovery.
+        if read_json::<GrantRecord>(path)?.is_some() {
+            return Ok(());
+        }
+        let mut visible = read_rows(book)?;
+        if visible.get(i) == Some(&rows[i]) {
+            if let Some(h) = read_json::<HoldRecord>(&st.join("hold.json"))?
+                && h.owner == key
+                && h.until == end
+            {
+                self.restore_hold(&h)?;
+            }
+            visible[i] = original.clone();
+            save_rows(book, &visible)?;
+        }
+        Ok(())
+    }
+
     fn extend_hold(&self, until: u64, owner: &str) -> Result<HoldRecord, String> {
         if owner.is_empty() {
             return Err("invalid-quiet-hold".into());
@@ -523,6 +598,7 @@ impl Ctx<'_> {
             token,
         };
         if until <= cur {
+            self.save_pending()?;
             if let Some(mut p) = prev.filter(|p| p.owner != "released" && p.until == cur) {
                 if until > p.before {
                     p.before = until;
@@ -539,6 +615,7 @@ impl Ctx<'_> {
             .filter(|p| p.owner == "released" && p.until == cur)
             .map_or(cur, |p| p.before);
         let rec = mk(before, until, owner, random().map_err(|e| e.1)?);
+        self.save_pending()?;
         self.write_hold(&hp, &rec)?;
         Ok(rec)
     }
@@ -645,13 +722,10 @@ impl Ctx<'_> {
             return Ok(Some((p, rec)));
         }
         let end = window_end(r.start, r.minutes)?;
-        for e in fs::read_dir(&gdir).map_err(|e| e.to_string())?.flatten() {
-            if e.file_type().is_ok_and(|t| t.is_file())
-                && let Ok(Some(g)) = read_json::<GrantRecord>(&e.path())
-                && e.path().file_name() == Some(g.id.as_ref())
-                && (g.start, g.end, g.agent.as_str()) == (r.start, end, r.agent.as_str())
-            {
-                return Ok(Some((e.path(), g)));
+        for rec in grant_history(st)? {
+            let g = rec?;
+            if (g.start, g.end, g.agent.as_str()) == (r.start, end, r.agent.as_str()) {
+                return Ok(Some((gdir.join(&g.id), g)));
             }
         }
         Ok(None)
@@ -695,21 +769,8 @@ impl Ctx<'_> {
         let st = self.quiet_dir(false)?;
         let active: Option<GrantRecord> = read_json(&st.join("active.json"))?;
         let (mut seen, mut out) = (HashSet::new(), Vec::new());
-        let gdir = match fs::read_dir(st.join("grants")) {
-            Ok(dir) => Some(dir),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.to_string()),
-        };
-        for e in gdir.into_iter().flatten().flatten() {
-            if !e.file_type().is_ok_and(|t| t.is_file()) {
-                continue;
-            }
-            let Ok(Some(g)) = read_json::<GrantRecord>(&e.path()) else {
-                continue;
-            };
-            if e.path().file_name() != Some(g.id.as_ref()) {
-                continue;
-            }
+        for rec in grant_history(&st)? {
+            let g = rec?;
             let skip_w = g.phase == "waiting"
                 && active.as_ref().is_some_and(|a| a.id == g.id)
                 && skip.is_some();
@@ -727,7 +788,7 @@ impl Ctx<'_> {
             }
             seen.insert((g.start, g.end, g.agent));
         }
-        for r in read_rows(&self.root.join("quiet-slots.txt")).unwrap_or_default() {
+        for r in read_rows(&self.root.join("quiet-slots.txt"))? {
             if r.state != "granted" {
                 continue;
             }
@@ -740,8 +801,8 @@ impl Ctx<'_> {
     }
 
     /// Single authoritative landing-detector source: `landing-timing.tsv`.
-    fn landing_waiting(&self) -> bool {
-        let tsv = fs::read_to_string(self.root.join("landing-timing.tsv")).unwrap_or_default();
+    fn landing_waiting(&self) -> Result<bool, String> {
+        let tsv = read_optional(&self.root.join("landing-timing.tsv"))?;
         let ts = |s: &str| {
             let n = if s.len() == 17 && s.ends_with('Z') {
                 format!("{}:00Z", &s[..16])
@@ -750,7 +811,7 @@ impl Ctx<'_> {
             };
             rfc3339(&n).ok()
         };
-        tsv.lines().skip(1).any(|line| {
+        Ok(tsv.lines().skip(1).any(|line| {
             let c: Vec<&str> = line.split('\t').collect();
             let open = c.len() >= 7
                 && c[4].trim().is_empty()
@@ -761,7 +822,7 @@ impl Ctx<'_> {
                 .filter_map(ts)
                 .max()
                 .is_some_and(|t| self.now.saturating_sub(t) < FRESH_S)
-        })
+        }))
     }
 
     fn wake(&self, pane: &str, limit: Duration) {
@@ -805,7 +866,7 @@ impl Ctx<'_> {
             st.join("grants").join(id)
         });
         let (key, path) = {
-            let (_g, land, quarry) = (self.lock()?, self.landing_waiting(), self.quarry(0, 0)?.0);
+            let (_g, land, quarry) = (self.lock()?, self.landing_waiting()?, self.quarry(0, 0)?.0);
             if end <= self.now
                 && read_json::<GrantRecord>(&gpath(&grant_key(start, minutes, agent)))?.is_none()
             {
@@ -880,7 +941,11 @@ impl Ctx<'_> {
             let mut r = if let Some(r) = cur {
                 r
             } else {
-                let hold = Some(self.extend_hold(end, &key)?);
+                let rollback = |error| match self.undo_pending(&st, &key, &path, end) {
+                    Ok(()) => error,
+                    Err(e) => format!("{error} (booking rollback failed: {e})"),
+                };
+                let hold = Some(self.extend_hold(end, &key).map_err(rollback)?);
                 let r = GrantRecord {
                     schema: 1,
                     phase: "waiting".into(),
@@ -894,7 +959,7 @@ impl Ctx<'_> {
                     hold_start: Some(self.now),
                     ..Default::default()
                 };
-                save_json(&path, &r)?;
+                save_json(&path, &r).map_err(rollback)?;
                 save_json(&ap, &r)?;
                 r
             };
@@ -910,6 +975,9 @@ impl Ctx<'_> {
                     jres(1, "busy", &key, end, "quarry-active")
                 });
             }
+            if retry {
+                self.save_pending()?;
+            }
             (key, path)
         };
         match drain_fn() {
@@ -922,7 +990,7 @@ impl Ctx<'_> {
                 now: self.now_at(),
                 ..*self
             };
-            let (_g, land) = (pctx.lock()?, pctx.landing_waiting());
+            let (_g, land) = (pctx.lock()?, pctx.landing_waiting()?);
             if !pctx.recover_active(&st)? {
                 return Ok(jres(1, "busy", &key, end, "publishing"));
             }
@@ -1041,7 +1109,7 @@ impl Ctx<'_> {
         let (spans, active) = self.spans_and_active(None)?;
         let (gap, land, w0) = (
             open_gap_until(&spans),
-            self.landing_waiting(),
+            self.landing_waiting()?,
             self.now.saturating_sub(WINDOW_S),
         );
         let roll = overlap(&merge_spans(&spans), w0, self.now);
@@ -1132,12 +1200,12 @@ impl Ctx<'_> {
     ) -> Result<(), String> {
         let _bl = flock(&self.root.join("quiet-slots.lock"), Access::Create, true)?;
         let book = self.root.join("quiet-slots.txt");
-        let mut rows = read_rows(&book)?;
-        let dirty = {
+        let (dirty, mut rows) = {
             let (_g, st) = (self.lock()?, self.state_dir()?);
             if !self.recover_active(&st)? {
                 return Ok(());
             }
+            let mut rows = read_rows(&book)?;
             let active: Option<GrantRecord> = read_json(&st.join("active.json"))?;
             let mut dirty = false;
             for r in rows.iter_mut().filter(|r| r.state == "pending") {
@@ -1173,7 +1241,7 @@ impl Ctx<'_> {
                 }
             }
             wakes.extend(self.rebook_busy((&st, &book), active.as_ref(), &mut rows)?);
-            dirty
+            (dirty, rows)
         };
         if dirty {
             save_rows(&book, &rows)?;
@@ -1183,20 +1251,32 @@ impl Ctx<'_> {
             .filter(|a| a.phase == "issued" && a.end > self.now)
             .map(|a| a.end);
         let q = self.quarry(0, 0)?;
-        let fl = (self.landing_waiting(), q.0, q.3);
+        let fl = (self.landing_waiting()?, q.0, q.3);
         let picked = rows
             .iter()
             .position(|r| r.state == "pending")
             .map(|i| (i, rows[i].start))
             .or_else(|| choose(&rows, &spans, act_end, fl, self.now));
         if let Some((i, start)) = picked {
-            if rows[i].state != "pending" {
+            let mut grant = *self;
+            let original = rows[i].clone();
+            if original.state != "pending" {
                 (rows[i].start, rows[i].state) = (start, "pending".into());
-                save_rows(&book, &rows)?;
+                grant.pending = Some((&book, &rows, i, &original));
+                #[cfg(test)]
+                if let Ok(bytes) = fs::read(self.root.join("break-landing")) {
+                    fs::write(self.root.join("landing-timing.tsv"), bytes).unwrap();
+                }
             }
             let r = &rows[i];
-            let (code, val) =
-                self.execute_grant(r.minutes, &r.agent, &r.pane, &r.kind, Some(start), drain_fn)?;
+            let (code, val) = grant.execute_grant(
+                r.minutes,
+                &r.agent,
+                &r.pane,
+                &r.kind,
+                Some(start),
+                drain_fn,
+            )?;
             if val["new"] == true {
                 wakes.push(r.pane.clone());
             }
@@ -1300,6 +1380,7 @@ pub(crate) fn run(slots: Option<&Slots<'_>>, args: &[String]) -> Result<u8, Fail
         cfg: &sc.quiet,
         now: ts,
         wake_limit: Duration::from_secs(30),
+        pending: None,
         alive: &live_pid,
         clock: now_s.is_none().then_some(&now as &dyn Fn() -> u64),
     };
@@ -1322,6 +1403,9 @@ pub(crate) fn run(slots: Option<&Slots<'_>>, args: &[String]) -> Result<u8, Fail
             Ok(0)
         }
         ("list", [], None) => {
+            if let Err(e) = ctx.landing_waiting() {
+                eprintln!("{e}");
+            }
             for r in read_rows(&root.join("quiet-slots.txt")).map_err(err)? {
                 let (t, m, a, p) = (utc(r.start), r.minutes, r.agent, r.pane);
                 println!("{t} {m:>3}m {a} ({p}) {} {}", r.state, r.kind);
@@ -1331,14 +1415,24 @@ pub(crate) fn run(slots: Option<&Slots<'_>>, args: &[String]) -> Result<u8, Fail
         ("run", [], None) if now_s.is_some() => {
             Err(bad("--now is not supported with slot quiet run"))
         }
-        ("run", [], None) => loop {
-            ctx.now = now();
-            ctx.tick(|| slots.observe_drain()).map_err(err)?;
-            if once {
-                return Ok(0);
+        ("run", [], None) => {
+            let mut last = None;
+            loop {
+                ctx.now = now();
+                let result = ctx.tick(|| slots.observe_drain());
+                if once {
+                    return result.map(|()| 0).map_err(err);
+                }
+                let error = result.err();
+                if error != last
+                    && let Some(e) = &error
+                {
+                    super::slot_stderr(format!("{e}\n"), None);
+                }
+                last = error;
+                std::thread::sleep(Duration::from_secs(30));
             }
-            std::thread::sleep(Duration::from_secs(30));
-        },
+        }
         ("grant", [m, a, p], Some(k)) => {
             let (c, v) = ctx
                 .execute_grant(num(m)?, a, p, k, booked, || slots.observe_drain())
@@ -1360,8 +1454,13 @@ pub(crate) fn run(slots: Option<&Slots<'_>>, args: &[String]) -> Result<u8, Fail
             Ok(0)
         }
         ("status", [], None) => {
-            println!("{}", ctx.duty_state().map_err(err)?);
-            Ok(0)
+            let report = ctx.duty_state().unwrap_or_else(|error| {
+                json!({
+                    "schema":1,"now":ctx.now,"blocked_reason":"unavailable","error":error
+                })
+            });
+            println!("{report}");
+            Ok(if report.get("error").is_some() { 2 } else { 0 })
         }
         _ => Err(bad_arg()),
     }
@@ -1421,6 +1520,7 @@ mod tests {
             alive: &live_pid,
             clock: None,
             wake_limit: Duration::from_secs(2),
+            pending: None,
         }
     }
 
@@ -2029,7 +2129,7 @@ mod tests {
             "b\tt\tr\tp\tg\tu\tf\tk\tn\n\n# c\nshort\trow\n",
         )
         .unwrap();
-        assert!(!c(t0).landing_waiting());
+        assert!(!c(t0).landing_waiting().unwrap());
         assert_eq!(c(t0).ok(30, "agent-a", t0).0, 0);
         c(t0 + 60).extend_hold(t0 + 120, "load-hold").unwrap();
         assert!(c(t0 + 600).end_grant("agent-a", Some("p1")).unwrap());
@@ -2075,6 +2175,235 @@ mod tests {
         qev(r, "start", k, (1, None, a));
         qev(r, "end", k, (1, None, b));
     }
+    fn read_failure(name: &str) {
+        let (td, root) = setup();
+        let cfg = QuietConfig::default();
+        let c = cx(&root, &cfg, 1_796_460_000);
+        assert!(c.duty_state().is_ok());
+        let st = c.state_dir().unwrap();
+        let path = match name {
+            "history" => st.join("grants").join(grant_key(1, 1, "agent-b")),
+            _ => root.join(name),
+        };
+        let row = row(c.now, 10, "agent-a");
+        put(&root, std::slice::from_ref(&row));
+        fs::write(&path, [0xff]).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        let status = c.duty_state();
+        let direct = c.execute_grant(10, "agent-a", "p1", "tier2-gate", None, || Ok(None));
+        let tick = c.tick(|| Ok(None));
+        assert!(
+            status.is_err() && direct.is_err() && tick.is_err(),
+            "{status:?}"
+        );
+        assert!(inb(&td).is_empty());
+        if name == "history" {
+            assert!(c.find_grant(&st, &row).is_err());
+        }
+        fs::remove_file(&path).unwrap();
+        if name == "quiet-slots.txt" {
+            put(&root, std::slice::from_ref(&row));
+        }
+        assert_eq!(rows_of(&root), [row]);
+        c.tk();
+        assert_eq!(rows_of(&root)[0].state, "granted");
+    }
+
+    #[test]
+    fn book_read() {
+        read_failure("quiet-slots.txt");
+    }
+    #[test]
+    fn history_read() {
+        read_failure("history");
+    }
+    #[test]
+    fn landing_read() {
+        read_failure("landing-timing.tsv");
+    }
+
+    #[test]
+    fn first_grant_failure_keeps_first_booking() {
+        for fault in ["hold", "journal", "longer", "sync", "loose", "landing"] {
+            let (td, root) = setup();
+            let cfg = QuietConfig::default();
+            let c = cx(&root, &cfg, 1_796_460_000);
+            let mut first = row(c.now - 60, 10, "agent-a");
+            first.state = "booked".into();
+            let rows = [first, row(c.now, 10, "agent-b")];
+            put(&root, &rows);
+            let st = c.state_dir().unwrap();
+            let hold = st.join("hold.json");
+            let grants = st.join("grants");
+            let sync = grants.join(".fail-sync");
+            let mode = |p: &Path, m| fs::set_permissions(p, fs::Permissions::from_mode(m)).unwrap();
+            match fault {
+                "hold" => mode(&st, 0o500),
+                "journal" => mode(&grants, 0o500),
+                "longer" => {
+                    let key = grant_key(c.now, rows[0].minutes, &rows[0].agent);
+                    c.extend_hold(c.now + 1200, &key).unwrap();
+                    mode(&grants, 0o500);
+                }
+                "sync" => fs::write(&sync, "").unwrap(),
+                "loose" => {
+                    c.extend_hold(c.now - 1, "previous").unwrap();
+                    mode(&hold, 0o644);
+                }
+                _ => fs::write(root.join("break-landing"), [0xff]).unwrap(),
+            }
+            let err = c.tick(|| panic!("reached drain")).unwrap_err();
+            match fault {
+                "longer" => {
+                    mode(&grants, 0o700);
+                    assert!(
+                        err.contains("Permission denied") && !err.contains("rollback"),
+                        "{err}"
+                    );
+                    let h: HoldRecord = read_json(&hold).unwrap().unwrap();
+                    assert_eq!((c.ru(), h.until), (c.now + 1200, c.now + 1200));
+                    assert_eq!(h.owner, grant_key(c.now, rows[0].minutes, &rows[0].agent));
+                    assert_eq!(rows_of(&root), rows);
+                    assert!(inb(&td).is_empty());
+                    continue;
+                }
+                "hold" | "journal" => {
+                    mode(&st, 0o700);
+                    mode(&grants, 0o700);
+                    assert!(err.contains("Permission denied"), "{err}");
+                    assert_eq!(c.ru(), 0, "{fault}");
+                }
+                "sync" => {
+                    fs::remove_file(sync).unwrap();
+                    assert!(err.contains("directory sync"), "{err}");
+                    assert_eq!(rows_of(&root)[0].state, "pending");
+                    assert!(c.ru() > c.now);
+                }
+                "loose" => {
+                    assert!(err.contains("unreadable"), "{err}");
+                    mode(&hold, 0o600);
+                }
+                _ => {
+                    assert!(err.contains("landing-timing.tsv"));
+                    assert_eq!(c.ru(), 0);
+                    fs::remove_file(root.join("break-landing")).unwrap();
+                    fs::remove_file(root.join("landing-timing.tsv")).unwrap();
+                }
+            }
+            if fault != "sync" {
+                assert_eq!(rows_of(&root), rows, "{fault}");
+            }
+            c.tk();
+            assert!(inb(&td).contains("[quiet-grant:"));
+            assert_eq!(rows_of(&root)[1], rows[1]);
+        }
+    }
+
+    #[test]
+    fn failed_book_read_still_expires_drain() {
+        let (_td, root) = setup();
+        let cfg = QuietConfig::default();
+        let c = cx(&root, &cfg, 10000);
+        assert_eq!(c.busy(60, "agent-a", c.now).0, 1);
+        fs::write(root.join("quiet-slots.txt"), [0xff]).unwrap();
+        assert!(cx(&root, &cfg, c.now + DRAIN_S).tick(|| Ok(None)).is_err());
+        assert_eq!(c.ru(), 0);
+    }
+
+    #[test]
+    fn landing_read_during_drain_retains_place() {
+        let (td, root) = setup();
+        let cfg = QuietConfig::default();
+        let c = cx(&root, &cfg, 1_796_460_000);
+        let rows = [row(c.now, 10, "agent-a"), row(c.now, 10, "agent-b")];
+        put(&root, &rows);
+        let path = root.join("landing-timing.tsv");
+        let fail = || {
+            fs::write(&path, [0xff])
+                .map(|_| None)
+                .map_err(|e| e.to_string())
+        };
+        assert!(c.tick(fail).is_err());
+        let pending = rows_of(&root);
+        assert!(c.tick(|| Ok(None)).is_err());
+        assert_eq!(rows_of(&root), pending);
+        assert!(inb(&td).is_empty());
+        fs::remove_file(path).unwrap();
+        c.tk();
+        assert_eq!(rows_of(&root)[0].state, "granted");
+    }
+
+    #[test]
+    fn quarry_mode() {
+        let (_td, root) = setup();
+        let replay = || quarry_info(&root, (0, 1), 1, &live_pid);
+        assert!(replay().is_ok());
+        append_quarry(&root, "start", "key", (1, None, 0)).unwrap();
+        assert!(replay().is_ok());
+        let path = root.join("quarry-quiet-pass.jsonl");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            replay()
+                .unwrap_err()
+                .contains(&format!("chmod 600 {}", path.display()))
+        );
+    }
+
+    #[test]
+    fn quarry_size() {
+        let (_td, root) = setup();
+        let name = "quarry-quiet-pass.jsonl";
+        let file = File::create(root.join(name)).unwrap();
+        file.set_permissions(fs::Permissions::from_mode(0o600))
+            .unwrap();
+        let replay = || quarry_info(&root, (0, 1), 1, &live_pid);
+        file.set_len(16_777_216).unwrap();
+        assert!(replay().is_ok());
+        file.set_len(16_777_217).unwrap();
+        let error = replay().unwrap_err();
+        for part in [name, "16777217", "move"] {
+            assert!(error.contains(part), "{error}");
+        }
+    }
+
+    #[test]
+    fn boat_drain_matches_cleanup_lease() {
+        use crate::slots::{Listing, tests};
+        let (td, root) = setup();
+        let cfg = SlotConfig::default();
+        let c = cx(&root, &cfg.quiet, 1_796_460_000);
+        let grant = |start: u64, own: bool, peer: bool| {
+            let route = tests::Listed(|| {
+                let cleanup = json!({"boat_slot":1,"phase":"cleanup-unknown","started":start});
+                let stopped = json!({"phase":"stopped","started":2});
+                let latest = if start > 2 { &cleanup } else { &stopped };
+                let fields = json!({"boat_lease_held":own||peer, "boat":latest,
+                    "boat_leases":[{"slot":1,"held":own},{"slot":2,"held":peer}]});
+                Listing {
+                    fields: serde_json::from_value(fields).unwrap(),
+                    holders: (start != 0).then_some(cleanup).into_iter().collect(),
+                    ..Listing::default()
+                }
+            });
+            let mut slots = tests::test_slots(&cfg, &root);
+            slots.route = Some(&route);
+            let drain = || slots.observe_drain();
+            let (code, v) = c
+                .execute_grant(10, "agent-a", "p1", "tier2-gate", None, drain)
+                .unwrap();
+            (code, v["status"].clone())
+        };
+        assert_eq!(grant(1, true, false), (1, json!("busy")));
+        let outcomes = [(1, false), (1, true), (3, true)].map(|(t, p)| grant(t, false, p));
+        assert!(inb(&td).is_empty());
+        assert_eq!(read_act(&root).phase, "waiting");
+        assert_eq!(
+            outcomes,
+            std::array::from_fn::<_, 3, _>(|_| (2, json!("unknown")))
+        );
+        assert_eq!(grant(0, false, false).0, 0);
+    }
+
     fn put(r: &Path, rows: &[SlotRow]) {
         save_rows(&r.join("quiet-slots.txt"), rows).unwrap();
     }

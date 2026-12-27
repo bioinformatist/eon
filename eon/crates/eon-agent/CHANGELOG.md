@@ -5,6 +5,16 @@ see.
 
 ## Unreleased
 
+- `slot ls` no longer repeats running jobs as waiters. Failed queue writes
+  preserve other jobs' lines. For a local job without a terminal, a stop
+  signal still works while the grant message waits on a full error pipe
+  or socket. If rota cannot reopen the pipe, it can skip the message.
+  The quiet scheduler retries read errors and `slot quiet status` reports
+  them as JSON with exit 2. To fix loose Quarry log permissions, run
+  `chmod 600 quarry-quiet-pass.jsonl` in the fleet state directory or,
+  if unset, the legacy directory. If the file exceeds 16 MiB, move it
+  aside while no job is running. (eon-07hts, eon-g2jp3)
+
 - Local and remote jobs respect the later quiet hold in the fleet and legacy
   folders. A local runner must honor any hold that starts after handoff.
   Quiet reports count only time held and status queries write

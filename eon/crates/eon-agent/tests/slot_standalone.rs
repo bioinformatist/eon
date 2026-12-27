@@ -4,12 +4,13 @@
 //! `slots.local_runner`) warn that they need `eon agent`, and every command runs on a local
 //! slot. The suites with a route live in Eon's `eon-boat` crate.
 
+use rustix::fs::fcntl_getfl;
 use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
 use serde_json::Value;
 use std::fs::{self, File, TryLockError};
-use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::io::{self, Write};
+use std::os::fd::{AsFd, AsRawFd, OwnedFd};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -313,8 +314,20 @@ os.execv(sys.argv[1], sys.argv[1:])"#
             .stderr(stderr)
             .spawn()
             .unwrap();
+        Self::watch(root, host)
+    }
+
+    fn watch(root: Root, host: Child) -> Self {
         let pins = vec![pidfd_open(Pid::from_child(&host), PidfdFlags::empty()).unwrap()];
         Self { root, host, pins }
+    }
+
+    fn completes(&mut self) {
+        let start = Instant::now();
+        self.until(|j| {
+            assert!(start.elapsed() < Duration::from_secs(15), "wrapper blocked");
+            j.host.try_wait().unwrap().is_some()
+        });
     }
 
     fn file(&self, name: &str) -> std::path::PathBuf {
@@ -363,6 +376,11 @@ os.execv(sys.argv[1], sys.argv[1:])"#
         assert_eq!(quiet[0]["event"], "start");
         assert_eq!(quiet[1]["event"], "end");
         assert_eq!(quiet[0]["run_key"], quiet[1]["run_key"]);
+        assert_eq!(log[1]["run_key"], log[2]["run_key"]);
+        self.free();
+    }
+
+    fn free(&self) {
         assert!(!self.file("state/slots/holders/1.json").exists());
         let lock = File::open(self.file("state/slots/slot-1.lock")).unwrap();
         lock.try_lock().unwrap();
@@ -444,20 +462,259 @@ fn cancellation_while_waiting_for_cleanup_stops_adopted_child() {
     job.finish(130);
 }
 
+fn fill(pipe: &io::PipeWriter) {
+    let path = format!("/proc/self/fd/{}", pipe.as_raw_fd());
+    let mut opt = fs::OpenOptions::new();
+    opt.write(true).custom_flags(libc::O_NONBLOCK);
+    let mut fd = opt.open(path).unwrap();
+    while fd.write_all(&[0; 4096]).is_ok() {}
+    while fd.write_all(b"x").is_ok() {}
+    let error = fd.write(b"x").unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+}
+
+fn stderr_call(job: &Job) -> String {
+    fs::read_to_string(format!("/proc/{}/syscall", job.host.id())).unwrap_or_default()
+}
+
+fn writing(call: &str) -> bool {
+    [libc::SYS_write, libc::SYS_writev]
+        .iter()
+        .any(|nr| call.starts_with(&format!("{nr} 0x2 ")))
+}
+
 #[test]
-fn term_before_spawn_skips_command_and_cleans_grant() {
-    let (mut read, mut write) = io::pipe().unwrap();
-    rustix::io::ioctl_fionbio(&write, true).unwrap();
-    while write.write_all(&[0; 4096]).is_ok() {}
-    rustix::io::ioctl_fionbio(&write, false).unwrap();
-    let mut job = Job::start("", &["touch", "started"], write.into());
+fn locked_log_cannot_hold_slot() {
+    let mut job = Job::start("os.read(0,1)", &["touch", "started"], Stdio::piped());
+    let log = File::create(job.file("state/slots/log.jsonl")).unwrap();
+    log.lock().unwrap();
+    drop(job.host.stdin.take());
+    job.completes();
+    job.free();
+    assert!(job.host.wait().unwrap().success() && job.file("started").exists());
+    assert_eq!(log.metadata().unwrap().len(), 0);
+    let warnings = io::read_to_string(job.host.stderr.take().unwrap()).unwrap();
+    for event in ["queue", "grant", "exit"] {
+        assert!(
+            warnings.contains(&format!("cannot log {event}")),
+            "{warnings}"
+        );
+    }
+}
+
+fn blocked_grant(write: impl AsFd) {
+    let flags = fcntl_getfl(&write).unwrap();
+    let stderr = write.as_fd().try_clone_to_owned().unwrap().into();
+    let mut job = Job::start("", &["touch", "started"], stderr);
     job.until(|j| {
-        fs::read_to_string(j.file("state/slots/log.jsonl")).is_ok_and(|s| s.contains("\"grant\""))
+        assert!(
+            j.host.try_wait().unwrap().is_none(),
+            "job escaped backpressure"
+        );
+        let call = stderr_call(j);
+        writing(&call) || call.starts_with(&format!("{} ", libc::SYS_rt_sigtimedwait))
     });
+    job.held();
+    assert_eq!(fcntl_getfl(&write).unwrap(), flags);
     job.send(Signal::TERM);
-    read.read_exact(&mut [0; 4096]).unwrap();
+    job.completes();
     job.finish(143);
     assert!(!job.file("started").exists());
+    assert_eq!(fcntl_getfl(&write).unwrap(), flags);
+}
+
+#[test]
+fn term_before_spawn_skips_command_and_cleans_grant() {
+    let (_read, write) = io::pipe().unwrap();
+    fill(&write);
+    blocked_grant(write);
+}
+
+#[test]
+fn full_socket_accepts_term() {
+    let (_read, mut write) = std::os::unix::net::UnixStream::pair().unwrap();
+    write.set_nonblocking(true).unwrap();
+    while write.write_all(&[0; 4096]).is_ok() {}
+    write.set_nonblocking(false).unwrap();
+    blocked_grant(write);
+}
+
+#[test]
+fn denied_pipe_reopen_waits_for_term() {
+    let (_read, write) = io::pipe().unwrap();
+    fill(&write);
+    let path = format!("/proc/self/fd/{}", write.as_raw_fd());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o000)).unwrap();
+    match fs::OpenOptions::new().write(true).open(path) {
+        Ok(_) => eprintln!("skipping denied reopen: this user can reopen a mode-zero pipe"),
+        Err(e) => {
+            assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
+            blocked_grant(write);
+        }
+    }
+}
+
+#[test]
+fn unavailable_stderr_allows_job() {
+    for closed in [true, false] {
+        let (reader, write) = io::pipe().unwrap();
+        let _reader = (!closed).then_some(reader);
+        if !closed {
+            fill(&write);
+            rustix::io::ioctl_fionbio(&write, true).unwrap();
+        }
+        let flags = fcntl_getfl(&write).unwrap();
+        let mut job = Job::start("", &["touch", "started"], write.try_clone().unwrap().into());
+        job.completes();
+        job.finish(0);
+        assert!(job.file("started").exists());
+        assert_eq!(flags, fcntl_getfl(&write).unwrap());
+    }
+}
+
+fn quiet_job(root: Root, args: &[&str], errors: Stdio) -> Job {
+    let host = command(root.path(), env!("CARGO_BIN_EXE_rota"))
+        .args(["slot", "quiet"])
+        .args(args)
+        .stderr(errors)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    Job::watch(root, host)
+}
+
+#[test]
+fn landing_rejects_non_files() {
+    for kind in ["fifo", "dir", "link"] {
+        let dir = root("[slots.quiet]\nfleet_state_dir = '<ROOT>'");
+        let path = dir.path().join("landing-timing.tsv");
+        match kind {
+            "fifo" => assert!(
+                Command::new("mkfifo")
+                    .arg(&path)
+                    .status()
+                    .unwrap()
+                    .success()
+            ),
+            "dir" => fs::create_dir(&path).unwrap(),
+            _ => std::os::unix::fs::symlink("absent", &path).unwrap(),
+        }
+        let errors = File::create(dir.path().join("errors")).unwrap();
+        let mut job = quiet_job(dir, &["list"], errors.into());
+        job.completes();
+        let error = fs::read_to_string(job.file("errors")).unwrap();
+        assert!(error.contains(path.to_str().unwrap()), "{kind}: {error}");
+    }
+}
+
+fn failing_scheduler(closed: bool) -> Job {
+    use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+    let dir = root("[slots.quiet]\nfleet_state_dir = '<ROOT>'");
+    let queue = dir.path().join("boat-state/slots/queue");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&queue)
+        .unwrap();
+    let lock = File::create(queue.join(".lock")).unwrap();
+    lock.set_permissions(fs::Permissions::from_mode(0o600))
+        .unwrap();
+    let file = dir.path().join("landing-timing.tsv");
+    fs::write(&file, [0xff]).unwrap();
+    assert_eq!(
+        rota(dir.path(), &["slot", "quiet", "run", "--once"])
+            .status
+            .code(),
+        Some(2)
+    );
+    let events = inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).unwrap();
+    inotify::add_watch(&events, &file, WatchFlags::CLOSE_NOWRITE).unwrap();
+    let errors = if closed {
+        let (_, writer) = io::pipe().unwrap();
+        writer.into()
+    } else {
+        File::create(dir.path().join("errors")).unwrap().into()
+    };
+    let mut job = quiet_job(dir, &["run"], errors);
+    for _ in 0..if closed { 1 } else { 2 } {
+        job.until(|_| rustix::io::read(&events, &mut [0u8; 64][..]).is_ok());
+        job.until(|j| {
+            assert!(j.host.try_wait().unwrap().is_none(), "scheduler exited");
+            let call = stderr_call(j);
+            [libc::SYS_clock_nanosleep, libc::SYS_nanosleep]
+                .iter()
+                .any(|n| call.starts_with(&format!("{n} ")))
+        });
+    }
+    job
+}
+
+#[test]
+fn quiet_loop_closed_reader() {
+    let mut job = failing_scheduler(true);
+    fs::remove_file(job.file("landing-timing.tsv")).unwrap();
+    job.until(|j| j.file("heavy-read-state/quiet/duty-state.json").exists());
+}
+
+#[test]
+fn quiet_loop_survives_read_errors() {
+    let mut job = failing_scheduler(false);
+    let errors = job.file("errors");
+    let book = job.file("quiet-slots.txt");
+    let landing = job.file("landing-timing.tsv");
+    let text = || fs::read_to_string(&errors).unwrap();
+    assert_eq!(text().matches("landing-timing.tsv").count(), 1);
+    fs::write(&book, [0xff]).unwrap();
+    job.until(|_| text().contains("quiet-slots.txt"));
+    fs::remove_file(book).unwrap();
+    job.until(|_| text().matches("landing-timing.tsv").count() == 2);
+    fs::remove_file(&landing).unwrap();
+    job.until(|j| j.file("heavy-read-state/quiet/duty-state.json").exists());
+    fs::write(landing, [0xff]).unwrap();
+    job.until(|_| text().matches("landing-timing.tsv").count() == 3);
+}
+
+fn end_fault(exit: bool) {
+    let (_reader, write) = io::pipe().unwrap();
+    let flags = fcntl_getfl(&write).unwrap();
+    let script = "import os; print(os.getpid(),file=open('pid','w')); os.read(0,1); exit(42)";
+    let stderr = write.try_clone().unwrap().into();
+    let mut job = Job::start("", &["python3", "-c", script], stderr);
+    job.track("pid");
+    job.held();
+    fill(&write);
+    let log = "state/slots/log.jsonl";
+    let audit = "fleet/quarry-quiet-pass.jsonl";
+    let target = job.file(if exit { log } else { audit });
+    fs::rename(&target, job.file("saved")).unwrap();
+    fs::create_dir(target).unwrap();
+    drop(job.host.stdin.take());
+    job.until(|j| {
+        if writing(&stderr_call(j)) {
+            assert!(j.file("state/slots/holders/1.json").exists());
+            panic!("stderr write blocked before slot release");
+        }
+        j.host.try_wait().unwrap().is_some()
+    });
+    assert_eq!(job.host.wait().unwrap().code(), Some(42));
+    assert_eq!(fcntl_getfl(&write).unwrap(), flags);
+    job.free();
+    let root = job.root.path();
+    assert_eq!(records(root, "saved").len(), if exit { 2 } else { 1 });
+    if exit {
+        assert_eq!(records(root, audit)[1]["event"], "end");
+    } else {
+        assert_eq!(records(root, log)[2]["exit_code"], 42);
+    }
+}
+
+#[test]
+fn full_pipe_exit_fault() {
+    end_fault(true);
+}
+#[test]
+fn full_pipe_audit_fault() {
+    end_fault(false);
 }
 
 #[test]

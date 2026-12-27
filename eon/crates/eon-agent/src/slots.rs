@@ -792,10 +792,9 @@ impl Slots<'_> {
         memory: Option<&Value>,
     ) {
         if let Err(e) = self.append_event(event, ticket, slot, code, memory) {
-            let _ = writeln!(
-                io::stderr(),
-                "{} slot: cannot log {event}: {e}",
-                self.program
+            slot_stderr(
+                format!("{} slot: cannot log {event}: {e}\n", self.program),
+                None,
             );
         }
     }
@@ -837,8 +836,15 @@ impl Slots<'_> {
             .create(true)
             .mode(0o600)
             .open(self.root.join("log.jsonl"))?;
+        if !private::lock(&file, Some(Duration::from_secs(2)))? {
+            return Err(ErrorKind::TimedOut.into());
+        }
         let end = file.metadata()?.len();
-        if let Err(error) = file.write_all(&line) {
+        #[cfg(test)]
+        let written = tests::write_event(&mut file, &line, &self.root, event);
+        #[cfg(not(test))]
+        let written = file.write_all(&line);
+        if let Err(error) = written {
             let _ = file.set_len(end);
             return Err(error);
         }
@@ -894,6 +900,19 @@ impl Slots<'_> {
             .get("boat_lease_held")
             .and_then(Value::as_bool)
             .ok_or("lease-unavailable")?;
+        for holder in &l.holders {
+            let slot = holder["boat_slot"]
+                .as_u64()
+                .ok_or("boat-slot-unavailable")?;
+            let held = f
+                .get("boat_leases")
+                .and_then(Value::as_array)
+                .and_then(|leases| leases.iter().find(|p| p["slot"] == slot))
+                .is_some_and(|p| p["held"] == true);
+            if !held {
+                return Err("boat-phase-unresolved".into());
+            }
+        }
         let ph = f
             .get("boat")
             .and_then(|b| b.get("phase"))
@@ -924,6 +943,70 @@ fn command(config: &SlotConfig, options: &RunOptions<'_>, slot: u16, token: &str
         crate::platform::nice_on_exec(&mut command, increment);
     }
     command
+}
+
+// An armed grant must wait for space or a stop. Cleanup warnings cannot wait.
+fn slot_stderr(
+    line: String,
+    mut signals: Option<&mut crate::platform::SlotSignals>,
+) -> Option<ExitStatus> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use rustix::fs::{FileType, OFlags, fcntl_getfl, fstat};
+    use rustix::net::{SendFlags, send};
+    let err = io::stderr();
+    let kind = FileType::from_raw_mode(fstat(&err).ok()?.st_mode);
+    let blocking = !fcntl_getfl(&err).ok()?.contains(OFlags::NONBLOCK);
+    if !blocking {
+        signals = None;
+    }
+    // A dup shares O_NONBLOCK. Only reopen a blocking pipe.
+    let pipe = blocking && kind == FileType::Fifo;
+    let writer = if pipe {
+        OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open("/proc/self/fd/2")
+            .ok()
+    } else {
+        None
+    };
+    let mut bytes = line.as_bytes();
+    if signals.is_none() && bytes.len() > libc::PIPE_BUF {
+        bytes = b"slot: diagnostic too long\n";
+    }
+    while !bytes.is_empty() {
+        let result = if kind == FileType::Socket {
+            send(&err, bytes, SendFlags::DONTWAIT | SendFlags::NOSIGNAL)
+        } else if let Some(fd) = &writer {
+            rustix::io::write(fd, bytes)
+        } else if pipe {
+            // A poll cannot reserve space against another writer on this blocking pipe.
+            if signals.is_none()
+                || poll(
+                    &mut [PollFd::new(&err, PollFlags::OUT)],
+                    Some(&Timespec::default()),
+                ) != Ok(0)
+            {
+                return None;
+            }
+            Err(rustix::io::Errno::AGAIN)
+        } else {
+            rustix::io::write(&err, bytes)
+        };
+        match result {
+            Ok(0) => break,
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                let armed = signals.as_deref_mut()?;
+                if let Some(sig) = armed.next(Some(50_000_000)) {
+                    return Some(armed.stop(sig));
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    None
 }
 
 fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Failure> {
@@ -1166,11 +1249,11 @@ fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Fail
                     let _ = fs::remove_file(&path);
                     slots.failure(&holder.ticket, format!("grant slot {slot}: {e}"))
                 })?;
-                slots.log("grant", &holder.ticket, Some(slot), None);
                 quiet::record_job(slots.config, "start", &holder).map_err(|e| {
                     let _ = fs::remove_file(&path);
                     slots.failure(&holder.ticket, format!("quarry record-start: {e}"))
                 })?;
+                slots.log("grant", &holder.ticket, Some(slot), None);
                 drop(pending);
                 break (holder, lock, holder_lock);
             }
@@ -1178,11 +1261,13 @@ fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Fail
         std::thread::sleep(poll);
     };
     let slot = holder.slot;
-    let _ = writeln!(
-        io::stderr(),
-        "{} slot: slot {slot}, pid {pid}",
-        slots.program
-    );
+    let line = format!("{} slot: slot {slot}, pid {pid}\n", slots.program);
+    let stopped = if local.is_some() {
+        slot_stderr(line, local.as_mut())
+    } else {
+        let _ = io::stderr().write_all(line.as_bytes());
+        None
+    };
     let mut child = command(slots.config, options, slot, &nesting_token);
     let mut status = source
         .as_ref()
@@ -1192,7 +1277,7 @@ fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Fail
         .and_then(|()| {
             let fallback = holder.ticket.fallback();
             match (&fallback, slots.route, &mut local) {
-                (_, _, Some(signals)) => signals.run(&mut child),
+                (_, _, Some(signals)) => stopped.map_or_else(|| signals.run(&mut child), Ok),
                 (Some(f), Some(route), _) if f.kind.routed() => route.run_local(Local {
                     root: &slots.root,
                     command: &mut child,
@@ -1237,7 +1322,7 @@ fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Fail
         );
         if let Err(e) = quiet::record_job(slots.config, "end", &holder) {
             let p = slots.program;
-            let _ = writeln!(io::stderr(), "{p} slot: quarry record-end: {e}");
+            slot_stderr(format!("{p} slot: quarry record-end: {e}\n"), None);
         }
         let removed = fs::remove_file(slots.holder_path(slot));
         drop(holder_lock);
@@ -1265,7 +1350,7 @@ fn list(
     let now = now_ns();
     let policy = legacy::policy(slots.config, slots.proc_root).map_err(io_failure)?;
     let tickets = slots.tickets(true);
-    let ranked = rank(&tickets, &policy, now);
+    let mut ranked = rank(&tickets, &policy, now);
     let lock_owner = |metadata: &fs::Metadata| locks.get(&lock_id(metadata)).copied();
     let route = match slots.route {
         Some(route) => route
@@ -1275,6 +1360,7 @@ fn list(
     };
     let holders = slots.local_holders(&locks)?;
     drop(queue);
+    ranked.retain(|item| !route.busy.contains(&item.ticket.pid));
     if json {
         let mut holders: Vec<_> = holders
             .into_iter()
@@ -1294,7 +1380,6 @@ fn list(
         holders.extend(route.holders);
         let waiters: Vec<_> = ranked
             .iter()
-            .filter(|item| !route.busy.contains(&item.ticket.pid))
             .map(|item| {
                 let mut entry = serde_json::to_value(item.ticket)?;
                 entry["where"] = slots.place_name(item.ticket).into();
@@ -1421,6 +1506,111 @@ pub(crate) fn run_with_config_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const GOOD: &[u8] = b"{\"event\":\"exit\"}\n";
+
+    pub(super) fn write_event(f: &mut File, b: &[u8], r: &Path, ev: &str) -> io::Result<()> {
+        if ev != "partial" {
+            return f.write_all(b);
+        }
+        let path = r.join("log.jsonl");
+        let mut other = OpenOptions::new().append(true).open(&path)?;
+        let mut expected = b"{}\n".to_vec();
+        match other.try_lock() {
+            Ok(()) => {
+                other.write_all(GOOD)?;
+                expected.extend(GOOD);
+            }
+            Err(fs::TryLockError::WouldBlock) => fs::write(r.join("deferred"), "")?,
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+        f.write_all(&b[..7])?;
+        expected.extend(&b[..7]);
+        assert_eq!(fs::read(path)?, expected);
+        Err(io::Error::from_raw_os_error(libc::ENOSPC))
+    }
+
+    #[test]
+    fn log_rollback_preserves_other_writer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("log.jsonl");
+        fs::write(&path, "{}\n").unwrap();
+        let cfg = SlotConfig::default();
+        let slots = test_slots(&cfg, dir.path());
+        let t = ticket(1, "run", "/");
+        let result = slots.append_event("partial", &t, None, None, None);
+        assert_eq!(result.unwrap_err().raw_os_error(), Some(libc::ENOSPC));
+        let mut other = OpenOptions::new().append(true).open(&path).unwrap();
+        other.try_lock().unwrap();
+        if dir.path().join("deferred").exists() {
+            other.write_all(GOOD).unwrap();
+        }
+        assert_eq!(fs::read(path).unwrap(), [b"{}\n".as_slice(), GOOD].concat());
+    }
+
+    pub(super) struct Listed<F>(pub F);
+    impl<F: Fn() -> Listing> Route for Listed<F> {
+        fn name(&self) -> &'static str {
+            "boat"
+        }
+        fn place(&self, _: &Request<'_>, _: Stage) -> Placement {
+            unreachable!()
+        }
+        fn run_remote(
+            &self,
+            _: &Request<'_>,
+            _: &mut dyn FnMut(),
+            _: &mut Option<Value>,
+        ) -> Remote {
+            unreachable!()
+        }
+        fn run_local(&self, _: Local<'_>) -> io::Result<ExitStatus> {
+            unreachable!()
+        }
+        fn verify(&self, _: &Value) -> Result<(), String> {
+            unreachable!()
+        }
+        fn listing(
+            &self,
+            _: &Path,
+            _: &dyn Fn(&fs::Metadata) -> Option<Option<u32>>,
+        ) -> Result<Listing, String> {
+            Ok((self.0)())
+        }
+    }
+
+    #[test]
+    fn list_running_and_waiting() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = SlotConfig::default();
+        let slots = || test_slots(&cfg, dir.path());
+        let running = ticket(SECOND, "run", "/running");
+        let mut waiting = ticket(2 * SECOND, "run", "/waiting");
+        waiting.pid = 43;
+        let _first = slots().enqueue(&running).unwrap();
+        let _second = slots().enqueue(&waiting).unwrap();
+        let route = Listed(|| Listing {
+            lines: vec!["held pid=42".into()],
+            holders: vec![serde_json::json!({"pid":42})],
+            busy: vec![42],
+            ..Listing::default()
+        });
+        let render = |json| {
+            let mut s = slots();
+            s.route = Some(&route);
+            let mut out = Vec::new();
+            list(s, json, || Ok(ObservedFlocks::new()), &mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let listing: Value = serde_json::from_str(&render(true)).unwrap();
+        for (key, pid) in [("holders", 42), ("waiters", 43)] {
+            assert_eq!(listing[key].as_array().unwrap().len(), 1);
+            assert_eq!(listing[key][0]["pid"], pid);
+        }
+        let text = render(false);
+        assert!(text.contains("held pid=42") && text.contains("waiting pid=43"));
+        assert_eq!(text.matches("pid=42").count(), 1, "{text}");
+    }
 
     pub(super) fn test_slots<'a>(config: &'a SlotConfig, dir: &Path) -> Slots<'a> {
         Slots {
@@ -1891,7 +2081,16 @@ mod tests {
         let mode = std::os::unix::fs::PermissionsExt::from_mode;
         let sh = vec!["sh".into(), "-c".into(), format!(": > {}", sent.display())];
         fs::set_permissions(&qlog, mode(0o400)).unwrap();
-        assert!(go(&cfg, &sh).unwrap_err().0 == 1 && !sent.exists());
+        let failure = go(&cfg, &sh).unwrap_err();
+        assert_eq!(failure.0, 1);
+        assert!(failure.1.contains("record-start") && !sent.exists());
+        let slots = dir.path().join("state/slots");
+        assert!(!slots.join("holders/1.json").exists());
+        let slot = slots.join("slot-1.lock");
+        File::open(slot).unwrap().try_lock().unwrap();
+        let log = fs::read_to_string(slots.join("log.jsonl")).unwrap();
+        let last = p(log.lines().next_back().unwrap());
+        assert_eq!(last["event"], "queue", "{log}");
         cfg.slots.quiet.priority_roots = vec![PathBuf::from("/nonexistent/quarry-other")];
         let ok = go(&cfg, &argv).unwrap() == 0;
         assert!(ok && fs::read_to_string(&qlog).unwrap().lines().count() == 2);

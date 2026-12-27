@@ -40,9 +40,15 @@ fn open(path: &Path, options: &mut OpenOptions, loose: bool) -> io::Result<Optio
     };
     let meta = file.metadata()?;
     let own = meta.is_file() && meta.uid() == rustix::process::geteuid().as_raw();
-    if !own || !(loose || owner_only(&meta)) {
+    if !own {
         return Err(io::Error::other(format!(
             "unsafe owner-only file {}",
+            path.display()
+        )));
+    }
+    if !loose && !owner_only(&meta) {
+        return Err(io::Error::other(format!(
+            "unsafe permissions, use chmod 600 {}",
             path.display()
         )));
     }
