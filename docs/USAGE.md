@@ -625,9 +625,10 @@ eon window stop ID --generation GEN
 ```
 
 `eon window stop previous` stops windows whose active build differs from
-the `eon` you run. `eon window stop all` stops every window, including
-the default. Without `--json`, Stop asks first and lists live terminal IDs
-when it knows them.
+the `eon` you run. After you install an update, windows that were already
+open still run the old build, so the new `eon` targets them.
+`eon window stop all` stops every window, including the default. Without
+`--json`, Stop asks first and lists live terminal IDs when it knows them.
 
 To end the window you are in, run
 `eon quit` in any of its terminals, press Alt+Shift+Q or close the window, or

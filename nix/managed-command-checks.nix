@@ -119,6 +119,27 @@ pkgs.runCommand "eon-managed-command-path-check" { } ''
     exit 1
   }
   export HOME="$TMPDIR" EON_CONFIG_HOME="$TMPDIR/config" PATH=${eonPackage}/libexec/eon/bin
+  popup_commands=$(${pkgs.gawk}/bin/awk '
+    /^[ \t]*#/ { next }
+    /^[ \t]*(\[|```)/ { popup = /^[ \t]*\[popups\./ }
+    (popup || /\[popups\./ || /\[[ \t]*["\047]eon-/) &&
+        match($0, /(^|[ \t`])command[ \t]*=[ \t]*\[[ \t]*/) {
+      args = substr($0, RSTART + RLENGTH)
+      if (!match(args, /^("[^"]+"|\047[^\047]+\047)/) ||
+          substr(args, RLENGTH + 1) !~ /^[ \t]*(,.*)?\]/) {
+        print "CONFIGURATION.md:" NR ": unreadable popup command array" > "/dev/stderr"
+        exit 1
+      }
+      name = substr(args, 2, RLENGTH - 2)
+      if (name != "btop") print name # The custom monitor uses an external btop.
+    }' ${../docs/CONFIGURATION.md}) || fail "could not read popup commands"
+  test -n "$popup_commands" || fail "no managed popup commands found in CONFIGURATION.md"
+  while IFS= read -r command; do
+    test -f "$PATH/$command" && test -x "$PATH/$command" || fail "missing popup command: $command"
+  done <<< "$popup_commands"
+  test "$(${pkgs.coreutils}/bin/readlink "$PATH/eon-yazi")" = ../../../bin/eon-yazi \
+    || fail "eon-yazi does not point to this package's launcher"
+
   # Model the PATH left by a system bashrc that discarded Runtime's prefix.
   PATH=/usr/bin:/bin ${pkgs.bashInteractive}/bin/bash \
     --rcfile ${eonPackage}/libexec/eon/shell/eon.bashrc -i -c \

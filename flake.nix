@@ -1566,7 +1566,7 @@
                 for command in nu bash yazi ya lazygit; do
                   ln -s "../../../bin/eon-$command" "$out/libexec/eon/bin/$command"
                 done
-                for command in nu bash lazygit; do
+                for command in nu bash yazi lazygit; do
                   ln -s "../../../bin/eon-$command" "$out/libexec/eon/bin/eon-$command"
                 done
                 ln -s ${starshipPackage}/bin/starship "$out/libexec/eon/bin/starship"

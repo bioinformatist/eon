@@ -1793,9 +1793,9 @@ running eon quit stops its terminals."),
     (&["window ls"], "window ls shows IDs, names, versions, start times, live terminal counts and
 whether the window is compatible or not. Example: eon window ls --json"),
     (&["window stop"], "Use --generation GEN (g1- and 32 lowercase hex digits) with a full window ID
-to stop only one confirmed lifetime. Use previous for windows started by
-another build or all for every window. Bulk Stop reports peers whose product
-is unknown and continues."),
+to stop only one confirmed lifetime. Use previous for windows now running
+a different build from this eon, or all for every window. Bulk Stop reports
+peers whose product is unknown and continues."),
     (&["quit"], "Quit targets the caller's window. Outside Eon it targets the only full-Eon
 window, lists choices when several run, or refuses if a peer's product is
 unknown. It asks about other busy terminals. --all attempts each identified

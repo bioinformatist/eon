@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- In terminals and popups, `eon-yazi` now opens this installation's Yazi
+  even when Eon is missing from your PATH or another installation comes first
+  (`eon-uvcwb`).
 - Commands find your terminal's window sooner when it answers promptly and
   another window hangs. If a window takes more than one second to answer,
   `eon window ls` lists it as unreachable. `eon report` shows that state for

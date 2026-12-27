@@ -1204,7 +1204,7 @@ pub(super) fn stop_window(
 /// The windows a bulk Stop selects.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Bulk {
-    /// `eon window stop previous`: those another Eon build started.
+    /// `eon window stop previous`: windows now running a different build from this `eon`.
     Previous,
     /// `eon window stop all`: every window.
     All,

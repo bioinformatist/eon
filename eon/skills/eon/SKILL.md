@@ -391,9 +391,9 @@ lifetime inside `ID` without stopping any other generation in the same
 namespace. Pass the full typed `id` and `generation` from `eon window ls --json`.
 If `GEN` is no longer running in `ID`, Stop refuses with `unknown-generation`
 (exit 3) and stops nothing.
-`eon window stop previous --json` stops every window that another Eon build
-started, and
-`eon window stop all --json` every window; each prints one
+`eon window stop previous --json` targets every window now running a
+different build from the `eon` you call. `eon window stop all --json` targets
+every window. Each command prints one
 `{"window": ID, "results": [...]}` object per window. Stop or attach only
 windows the person asked about.
 
