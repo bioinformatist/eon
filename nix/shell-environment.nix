@@ -6,6 +6,12 @@
 # eonRust is Eon's unwrapped build, whose Atuin adapter pins the init scripts.
 { pkgs, starshipPackage, zoxidePackage, atuinPackage, carapacePackage, eonRust }:
 let
+  # Atuin added --disable-ai in 18.13. Keep it for unrecognized version labels.
+  atuinRelease = builtins.match "([0-9]+[.][0-9]+)([.][0-9]+)?([-+].+)?" atuinPackage.version;
+  disableAi = pkgs.lib.optionalString
+    (atuinRelease == null || pkgs.lib.versionAtLeast (builtins.head atuinRelease) "18.13")
+    " --disable-ai";
+
   # Files land in init/, so the session bin is ../../bin from each of them, and
   # the bundled Atuin's fallback directory is ../../atuin-fallback.
   shellInit = pkgs.runCommand "eon-shell-init" { } ''
@@ -46,10 +52,10 @@ let
     mkdir -p "$TMPDIR/home" "$TMPDIR/config"
     for shell in nu bash; do
       HOME="$TMPDIR/home" XDG_CONFIG_HOME="$TMPDIR/config" \
-        ${atuinPackage}/bin/atuin init "$shell" --disable-up-arrow --disable-ai \
+        ${atuinPackage}/bin/atuin init "$shell" --disable-up-arrow${disableAi} \
         > "$TMPDIR/atuin-$shell"
       ATUIN_NOBIND=1 HOME="$TMPDIR/home" XDG_CONFIG_HOME="$TMPDIR/config" \
-        ${atuinPackage}/bin/atuin init "$shell" --disable-up-arrow --disable-ai \
+        ${atuinPackage}/bin/atuin init "$shell" --disable-up-arrow${disableAi} \
         > "$TMPDIR/atuin-$shell-nobind"
       for file in "atuin-$shell" "atuin-$shell-nobind"; do
         ${eonRust}/bin/eon --eon-atuin-render "$shell" < "$TMPDIR/$file" > "$out/$file"

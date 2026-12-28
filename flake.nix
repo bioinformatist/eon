@@ -2280,6 +2280,32 @@
             eonbase-closure = eonbaseClosureCheck;
             no-helix-closure = noHelixClosureCheck;
             managed-command-path = managedCommandPathCheck;
+            atuin-override = let
+              oldAtuin = (pkgs.writeShellScriptBin "atuin" ''
+                if [[ "$*" == *--disable-ai* ]]; then
+                  echo "atuin 18.12.0: unexpected argument '--disable-ai'" >&2
+                  exit 2
+                fi
+                [[ $1 == init && $3 == --disable-up-arrow ]] || exit 1
+                echo "# $2 nobind=''${ATUIN_NOBIND-unset}"
+                echo 'atuin history start'
+                echo 'atuin history end'
+                echo 'atuin search'
+                if [[ $2 == bash ]]; then
+                  echo 'fi # (include guard) end of main content'
+                fi
+              '') // { version = "18.12.0"; };
+              shell = shellEnvironmentFor oldAtuin eonRust;
+            in pkgs.runCommand "eon-atuin-override" { } ''
+              for name in nu bash; do
+                file=${shell}/init/atuin-$name
+                grep -Fxq "# $name nobind=unset" "$file"
+                grep -Fxq "# $name nobind=1" "$file-nobind"
+                grep -Fq '$_eon_atuin' "$file"
+                grep -Fq '$_eon_atuin' "$file-nobind"
+              done
+              touch "$out"
+            '';
             # EON-C37: the stable v0.2.0 Nix outputs fail evaluation when dropped or renamed.
             compat-v0-2-0 = let
               pinned = (builtins.fromTOML (builtins.readFile

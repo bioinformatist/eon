@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- The `default` and `no-helix` Nix packages now build with `atuinPackage`
+  overrides for Atuin 18.2 through 18.12 (`eon-fjzlg`).
 - With no home folder or Eon configuration override, `eon update` now ignores a relative `XDG_CONFIG_HOME` (eon-wnrv1).
 - Eon now reports a missing or non-executable packaged Nushell before opening a new window that needs it (eon-5pp5a).
 - Eon now rejects a relative `HOME` when choosing its configuration directory, while a relative `EON_CONFIG_HOME` still resolves from the launch directory (`eon-14cty`).
