@@ -210,10 +210,12 @@ let
     _eon_shell_init=''${BASH_SOURCE[0]%/*}/init
     # /etc/bashrc may replace the PATH that Runtime supplied before this file runs.
     _eon_bin=''${EON_SESSION_BIN:-''${BASH_SOURCE[0]%/*}/../bin}
-    case ":$PATH:" in
-      *":$_eon_bin:"*) ;;
-      *) export PATH="$_eon_bin:$PATH" ;;
-    esac
+    _eon_rest=''${PATH-}: _eon_path=$_eon_bin
+    while [[ -n $_eon_rest ]]; do
+      _eon_entry=''${_eon_rest%%:*} _eon_rest=''${_eon_rest#*:}
+      [ "$_eon_entry" = "$_eon_bin" ] || _eon_path+=:$_eon_entry
+    done
+    [ "$_eon_path" = "''${PATH-}" ] || export PATH="$_eon_path"
     _eon_tail=''${_eon_bin%/*}/atuin-fallback
     case ":$PATH:" in
       *":$_eon_tail:"*) ;;

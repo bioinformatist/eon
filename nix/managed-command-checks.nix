@@ -158,6 +158,32 @@ pkgs.runCommand "eon-managed-command-path-check" { } ''
       done
       test "$count" = 1
     ' || fail "managed Bash duplicated the existing session bin"
+
+  # Model a system bashrc that prepended competing commands without dropping Eon's bin.
+  ${pkgs.coreutils}/bin/mkdir "$HOME/other"
+  for name in eon hx; do
+    ${pkgs.coreutils}/bin/ln -s ${pkgs.coreutils}/bin/true "$HOME/other/$name"
+  done
+  printf '%s\n' \
+    'incoming_path=$PATH' \
+    'incoming_eon=$(command -v eon)' \
+    'incoming_hx=$(command -v hx)' \
+    'PATH=$other:$PATH' \
+    > "$HOME/.bashrc"
+  EON_SESSION_BIN=${eonPackage}/libexec/eon/bin \
+    ${pkgs.bashInteractive}/bin/bash --norc -i -c '
+      other=$HOME/other
+      bin=$EON_SESSION_BIN
+      PATH=$other::$bin:$bin:/usr/bin:/bin:
+      source ${eonPackage}/libexec/eon/shell/eon.bashrc
+      if [[ $incoming_eon != "$bin/eon" || $incoming_hx != "$bin/hx" ||
+            $incoming_path != "$bin:$other::/usr/bin:/bin::${eonPackage}/libexec/eon/atuin-fallback" ]]; then
+        echo ".bashrc saw eon=$incoming_eon hx=$incoming_hx PATH=$incoming_path" >&2
+        exit 1
+      fi
+      [[ $(command -v eon) == "$other/eon" && $(command -v hx) == "$other/hx" ]]
+    ' || fail "wrong managed Bash command precedence before or after .bashrc"
+
   # Interactive Bash reads the host's /etc/bashrc before eon.bashrc, and
   # macOS builds have no sandbox to hide it. The user's ~/.bashrc, which
   # eon.bashrc sources before its integrations, undoes what a host file

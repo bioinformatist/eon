@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Managed Bash now puts the packaged `eon` and `hx` first after system startup
+  files run, while still honoring PATH changes in `~/.bashrc` (`eon-drxt8`).
 - When a window has 32 event subscribers and one disconnects, a new subscriber
   can take its place immediately (`eon-38uww`).
 - `eon agent launch --pane` now rejects malformed `--tab` IDs and pane IDs used as `--name` with `--bead` before checking availability or waiting (`eon-zqqp2`).
