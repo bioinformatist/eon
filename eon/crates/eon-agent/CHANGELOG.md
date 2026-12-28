@@ -119,12 +119,13 @@ see.
   (`eon-eon-agent-lr8sx.32`).
 - The default configuration path ignores an empty or relative `HOME` instead of
   using `.config/rota/config.toml` under the current directory (eon-bhnoj).
-- A backend `cap` scan takes `NotFound` and `ESRCH` as the end of a matching
-  process and skips it. After any other read error it skips the process only if
-  its state is dead and it has no other threads, or if it has changed owner.
-  Otherwise the process still holds the backend, and `launch`, `run` and
-  `status` report, for example, `cannot inspect matching process environment`
-  (`eon-jz815`).
+- A backend `cap` scan does not count a program whose main thread has exited,
+  even if other threads are still running.
+  It treats a missing working-directory link (`NotFound`) as exit. For other
+  errors reading that link or any error reading the environment, it skips a
+  match only after confirming exit or a change of owner. An unrelated program
+  can block one launch attempt if it exits before the scan can rule it out.
+  Retrying after it exits starts a fresh scan (`eon-jz815`, `eon-50b3i`).
 - `launch`, `run`, `ps`, `slot` and `status` print the usage and exit 0 for
   `--help` and `-h`. The example configuration adds `code-review`, a review-only
   Codex backend whose interactive commands use `-s read-only -a on-request`

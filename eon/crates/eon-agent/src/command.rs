@@ -404,8 +404,21 @@ mod tests {
             &["{dir}", "{dir}"],
             &["{dir}={dir}"],
             &["{dir}", "{overlay}"],
+            &["{dir}", "a{prompt}"],
+            &["{dir}", "a{add_dirs}"],
+            &["{dir}", "a\0b"],
         ] {
             assert!(!template_valid(&args(bad)), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn canonical_dirs_rejects_missing_and_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        fs::write(&file, "").unwrap();
+        for path in [file, dir.path().join("missing")] {
+            assert_eq!(canonical_dirs(&[path]).unwrap_err().0, 2);
         }
     }
 

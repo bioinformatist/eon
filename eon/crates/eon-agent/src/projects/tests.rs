@@ -83,6 +83,16 @@ fn overlay_coverage_reaches_the_fallback_and_run_only_commands() {
         error.contains("backend main's medium command has no {overlay} argument"),
         "{error}"
     );
+    let text = EXAMPLE.replacen(
+        r#"medium = ["claude", "{prompt}"]"#,
+        r#"medium = ["claude", "{overlay}", "{prompt}"]"#,
+        1,
+    );
+    let error = Config::parse(&format!("{text}\n{profile}"), "rota").unwrap_err();
+    assert!(
+        error.contains("backend secondary's high command has no {overlay} argument"),
+        "{error}"
+    );
     // `code` serves review only through run.commands.review: still reached.
     let profile = "[projects.p]\nrepo = '/r'\nagents_root = '/a'\n[projects.p.roles.review.overlay]\ncodex = []";
     let error = parse(profile).unwrap_err();
@@ -228,7 +238,7 @@ impl FakeProc {
     fn process(&self, pid: u32, state: char, start: u64, euid: u32) {
         let dir = self.proc.join(pid.to_string());
         fs::create_dir_all(&dir).unwrap();
-        let fields = "0 ".repeat(18);
+        let fields = format!("{}1 0 ", "0 ".repeat(16));
         fs::write(
             dir.join("stat"),
             format!("{pid} (a (b) c) {state} {fields}{start} 0 0\n"),
@@ -276,6 +286,29 @@ impl FakeProc {
 }
 
 #[test]
+fn non_utf8_names_do_not_change_identity() {
+    let fake = FakeProc::new();
+    fake.record("live", Role::Implement, "code", NS, &[(10, 500)]);
+    let rename = |file: &str, last, byte| {
+        let path = fake.proc.join("10").join(file);
+        let mut bytes = fs::read(&path).unwrap();
+        let at = bytes.iter().position(|&b| b == last).unwrap();
+        bytes[at] = byte;
+        fs::write(path, bytes).unwrap();
+    };
+    for (file, last, byte) in [("stat", b'c', 0xff), ("status", b'x', 0xe2)] {
+        fake.process(10, 'S', 500, EUID);
+        rename(file, last, byte);
+        assert_eq!(fake.scanner().identity(10).unwrap().start_ticks, 500);
+        assert_eq!(fake.ids(true), ["live"]);
+    }
+    fake.process(10, 'S', 999, EUID);
+    rename("stat", b'c', 0xe2);
+    assert!(fake.ids(true).is_empty());
+    assert!(!fake.exists("live"));
+}
+
+#[test]
 fn live_is_the_admitted_process() {
     let fake = FakeProc::new();
     // Live: matching start ticks, running, our effective uid. The test's /proc directories are
@@ -293,6 +326,10 @@ fn live_is_the_admitted_process() {
     // A run whose supervisor died while its leader runs on.
     fake.process(16, 'S', 506, EUID);
     fake.record("leader", Role::Review, "code", NS, &[(15, 505), (16, 506)]);
+    fake.process(18, 'Z', 508, EUID);
+    let stat = format!("18 (worker) Z {}3 0 508", "0 ".repeat(16));
+    fs::write(fake.proc.join("18/stat"), stat).unwrap();
+    fake.record("worker", Role::Review, "code", NS, &[(18, 508)]);
     // Another PID namespace: unjudgeable here, so it counts and is never pruned.
     fake.record("jailed", Role::Review, "code", NS + 1, &[(17, 507)]);
     // Temporaries and other files are not records.
@@ -300,12 +337,12 @@ fn live_is_the_admitted_process() {
     fs::write(fake.records.join("notes.txt"), "{").unwrap();
     let mut live = fake.ids(false);
     live.sort();
-    assert_eq!(live, ["jailed", "leader", "live"]);
+    assert_eq!(live, ["jailed", "leader", "live", "worker"]);
     // Without pruning (dry run) nothing is removed.
     assert!(fake.exists("zombie") && fake.exists("exited"));
     let mut live = fake.ids(true);
     live.sort();
-    assert_eq!(live, ["jailed", "leader", "live"]);
+    assert_eq!(live, ["jailed", "leader", "live", "worker"]);
     // A record keeps only its live processes, so a hold names the leader, not the dead
     // supervisor; a record from another namespace keeps all of its own.
     let records = scan(&fake.records, &fake.scanner(), false).unwrap();
@@ -327,6 +364,7 @@ fn records_that_cannot_be_judged_hold_and_stay() {
         ("corrupt", "unreadable live-agent record"),
         ("schema", "unknown schema Some(2)"),
         ("stat-dir", "cannot scan /proc for project caps"),
+        ("zero-threads", "cannot scan /proc for project caps"),
         (
             "stat-garbled",
             "cannot scan /proc for project caps: cannot parse",
@@ -353,6 +391,10 @@ fn records_that_cannot_be_judged_hold_and_stay() {
                 fs::create_dir(fake.proc.join("10/stat")).unwrap();
             }
             "stat-garbled" => fs::write(fake.proc.join("10/stat"), "10 (x) S 1").unwrap(),
+            "zero-threads" => {
+                let stat = format!("10 (x) Z {}0 0 500", "0 ".repeat(16));
+                fs::write(fake.proc.join("10/stat"), stat).unwrap();
+            }
             _ => fs::write(fake.proc.join("10/status"), "Uid:\tnope\n").unwrap(),
         }
         let found = scan(&fake.records, &fake.scanner(), true).unwrap_err();

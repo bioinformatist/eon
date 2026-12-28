@@ -1194,7 +1194,10 @@ mod tests {
             Config::parse(&format!("{EXAMPLE}\n[pane]\n{ok}\n"), "rota").unwrap();
         }
         let bads = "check_seconds=0|check_seconds=1|check_seconds=3601|wrapper=['']|wrapper=['{bead}']|wrapper=['{name}']|wrapper=['s',\"a\\u0000b\"]|typo=1";
-        for bad in bads.split('|') {
+        for bad in bads
+            .split('|')
+            .chain(["wrapper=['s{model}']", "wrapper=['s{effort}']"])
+        {
             assert!(
                 Config::parse(&format!("{EXAMPLE}\n[pane]\n{bad}\n"), "rota").is_err(),
                 "{bad}"

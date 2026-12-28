@@ -121,18 +121,9 @@ fn pid_namespace(pid: u32) -> Option<u64> {
 }
 
 fn proc_start(pid: u32) -> io::Result<Option<u64>> {
-    let stat = match fs::read(format!("/proc/{pid}/stat")) {
-        Ok(stat) => stat,
-        Err(e) if e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => {
-            return Ok(None);
-        }
-        Err(e) => return Err(e),
-    };
-    match crate::projects::parse_stat(&stat) {
-        Some(('Z' | 'X' | 'x', ..)) => Ok(None),
-        start => start
-            .map(|(_, _, start)| Some(start))
-            .ok_or_else(|| io::Error::other("invalid process start time")),
+    match crate::projects::live_start(Path::new(&format!("/proc/{pid}"))) {
+        Err(e) if crate::projects::vanished(&e) => Ok(None),
+        result => result,
     }
 }
 
@@ -1573,6 +1564,36 @@ mod tests {
     use super::*;
 
     const GOOD: &[u8] = b"{\"event\":\"exit\"}\n";
+
+    #[test]
+    fn worker_survives_main_thread_exit() {
+        use std::{io::Read, process::Stdio};
+        let script = r#"import ctypes, os, signal, threading
+signal.alarm(10)
+def worker():
+    while (stat := open('/proc/self/stat').read().rsplit(')', 1)[1].split())[0] != 'Z':
+        os.sched_yield()
+    assert int(stat[17]) > 1
+    os.write(1, b'Z')
+    os.read(0, 1)
+    os._exit(0)
+threading.Thread(target=worker).start()
+ctypes.CDLL(None).pthread_exit(None)"#;
+        let mut child = Command::new("python3")
+            .args(["-c", script])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ready = child.stdout.take().unwrap().read_exact(&mut [0]);
+        let dir = PathBuf::from(format!("/proc/{}", child.id()));
+        let env = fs::read(dir.join("environ")).map(|_| ());
+        let cwd = fs::read_link(dir.join("cwd")).map(|_| ());
+        let start = proc_start(child.id());
+        assert!(child.wait().unwrap().success());
+        ready.unwrap();
+        assert!(start.unwrap().is_some(), "environ={env:?}, cwd={cwd:?}");
+    }
 
     pub(super) fn write_event(f: &mut File, b: &[u8], r: &Path, ev: &str) -> io::Result<()> {
         if ev != "partial" {

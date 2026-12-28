@@ -10,6 +10,11 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Project limits now recognize processes whose names contain invalid UTF-8, so a stale record cannot block launches after a PID is reused (eon-2kp5z).
+- Agent limits now count running programs after an executable update and no longer treat an empty account variable as the working directory (eon-h7o4r).
+- Agent slots and project limits now recognize surviving threads after a
+  program’s main thread exits, but backend caps still omit that program and
+  can refuse one launch attempt while an unrelated program exits (eon-50b3i).
 - The `default` and `no-helix` Nix packages now build with `atuinPackage`
   overrides for Atuin 18.2 through 18.12 (`eon-fjzlg`).
 - With no home folder or Eon configuration override, `eon update` now ignores a relative `XDG_CONFIG_HOME` (eon-wnrv1).

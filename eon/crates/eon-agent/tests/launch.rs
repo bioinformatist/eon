@@ -465,9 +465,17 @@ fn wrapped_alias_uses_configured_runtime_identity() {
     // The wrapper execs its native runtime, so wait for that second exec.
     wait_for_exec(&mut child, &native);
     let count = running(&cap);
+    let replacement = dir.join("replacement");
+    copy(&tool("bash"), &replacement);
+    fs::remove_file(&native).unwrap();
+    let unlinked = running(&cap);
+    fs::rename(replacement, &native).unwrap();
+    let replaced = running(&cap);
     child.kill().unwrap();
     child.wait().unwrap();
     assert_eq!(count.unwrap(), 1);
+    assert_eq!(replaced.unwrap(), 1);
+    assert_eq!(unlinked.unwrap(), 1);
 }
 
 #[test]

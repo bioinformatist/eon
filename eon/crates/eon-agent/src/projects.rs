@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind, ErrorKind::InvalidData};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
@@ -336,10 +336,9 @@ impl Scanner {
 
     /// The identity of `pid`, read from this scanner's proc.
     pub fn identity(&self, pid: u32) -> Result<Process, String> {
-        let stat = fs::read_to_string(self.proc.join(pid.to_string()).join("stat"))
+        let stat = fs::read(self.proc.join(pid.to_string()).join("stat"))
             .map_err(|e| format!("cannot read process {pid}: {e}"))?;
-        let (_, _, start_ticks) =
-            parse_stat(stat.as_bytes()).ok_or_else(|| format!("bad stat for {pid}"))?;
+        let (_, _, start_ticks) = parse_stat(&stat).ok_or_else(|| format!("bad stat for {pid}"))?;
         Ok(Process { pid, start_ticks })
     }
 
@@ -347,26 +346,27 @@ impl Scanner {
     /// time or user, a zombie) is Gone; anything unreadable otherwise is an error.
     fn state(&self, process: &Process) -> Result<State, String> {
         let dir = self.proc.join(process.pid.to_string());
-        let read = |name: &str| match fs::read_to_string(dir.join(name)) {
-            Ok(text) => Ok(Some(text)),
+        let read = |name: &str| match fs::read(dir.join(name)) {
+            Ok(bytes) => Ok(Some(bytes)),
             Err(e) if e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH) => {
                 Ok(None)
             }
             Err(e) => Err(format!("cannot read {}: {e}", dir.join(name).display())),
         };
-        let Some(stat) = read("stat")? else {
-            return Ok(State::Gone);
-        };
-        let (state, _, start_ticks) = parse_stat(stat.as_bytes())
-            .ok_or_else(|| format!("cannot parse {}/stat", dir.display()))?;
-        if start_ticks != process.start_ticks || matches!(state, 'Z' | 'X' | 'x') {
-            return Ok(State::Gone);
+        match live_start(&dir) {
+            Ok(Some(start)) if start == process.start_ticks => {}
+            Ok(_) => return Ok(State::Gone),
+            Err(e) if vanished(&e) => return Ok(State::Gone),
+            Err(e) if e.kind() == InvalidData => {
+                return Err(format!("cannot parse {}/stat", dir.display()));
+            }
+            Err(e) => return Err(format!("cannot read {}/stat: {e}", dir.display())),
         }
         let Some(status) = read("status")? else {
             return Ok(State::Gone);
         };
         let euid =
-            status_uid(&status).ok_or_else(|| format!("cannot parse {}/status", dir.display()))?;
+            status_uid(status).ok_or_else(|| format!("cannot parse {}/status", dir.display()))?;
         Ok(if euid == self.euid {
             State::Live
         } else {
@@ -381,6 +381,27 @@ fn own_pid_ns() -> Result<u64, String> {
         .map_err(|e| format!("cannot read the PID namespace: {e}"))
 }
 
+pub(crate) fn vanished(e: &io::Error) -> bool {
+    e.kind() == ErrorKind::NotFound || e.raw_os_error() == Some(libc::ESRCH)
+}
+
+/// A dead leader can still have live workers. Zero threads can mean exec or reaping.
+pub(crate) fn live_start(dir: &Path) -> io::Result<Option<u64>> {
+    let path = dir.join("stat");
+    let mut looks = 1;
+    loop {
+        match parse_stat(&fs::read(&path)?) {
+            Some(('Z' | 'X' | 'x', 1, _)) => return Ok(None),
+            Some((_, 0, _)) if looks < 5 => looks += 1,
+            Some((_, 0, _)) | None => {
+                return Err(io::Error::new(InvalidData, "invalid process start time"));
+            }
+            Some((_, _, start)) => return Ok(Some(start)),
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 /// The state letter, thread count (field 20) and start time (field 22) of a `/proc/PID/stat`
 /// line, read after the last `)` so a command name with spaces or parentheses cannot shift
 /// fields.
@@ -393,12 +414,16 @@ pub(crate) fn parse_stat(stat: &[u8]) -> Option<(char, u64, u64)> {
 }
 
 /// The effective UID on a `/proc/PID/status` `Uid:` line.
-pub(crate) fn status_uid(status: &str) -> Option<u32> {
-    status
-        .lines()
-        .find_map(|line| line.strip_prefix("Uid:"))
-        .and_then(|uids| uids.split_whitespace().nth(1))
-        .and_then(|uid| uid.parse().ok())
+pub(crate) fn status_uid(status: impl AsRef<[u8]>) -> Option<u32> {
+    let uids = status
+        .as_ref()
+        .split(|&b| b == b'\n')
+        .find_map(|line| line.strip_prefix(b"Uid:"))?;
+    let uid = uids
+        .split(u8::is_ascii_whitespace)
+        .filter(|s| !s.is_empty())
+        .nth(1)?;
+    std::str::from_utf8(uid).ok()?.parse().ok()
 }
 
 /// The live records under `dir`, each holding only its live processes (all of them for a record

@@ -4,7 +4,9 @@ use crate::config::{Backend, Cap, Config, Parser, Reader, STALE_BOUND_SECONDS};
 use crate::decision::Reading;
 use crate::quota::{self, now_ms};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
@@ -124,17 +126,25 @@ fn executable_matches(
     actual: Option<&Path>,
     resolved: Option<&Path>,
 ) -> bool {
+    let matches = |p: &Path| {
+        p.file_name().is_some_and(|n| n == cap.executable.as_str())
+            || resolved == Some(p)
+            || cap.runtime_executables.iter().any(|runtime| {
+                (runtime.is_absolute() && runtime == p)
+                    || fs::canonicalize(runtime).ok().as_deref() == Some(p)
+            })
+    };
     argv.first().is_some_and(|a| {
         Path::new(a)
             .file_name()
             .is_some_and(|n| n == cap.executable.as_str())
     }) || actual.is_some_and(|p| {
-        p.file_name().is_some_and(|n| n == cap.executable.as_str())
-            || resolved == Some(p)
-            || cap
-                .runtime_executables
-                .iter()
-                .any(|runtime| fs::canonicalize(runtime).ok().as_deref() == Some(p))
+        matches(p)
+            || p.as_os_str()
+                .as_bytes()
+                .strip_suffix(b" (deleted)")
+                .filter(|_| matches!(p.try_exists(), Ok(false)))
+                .is_some_and(|name| matches(Path::new(OsStr::from_bytes(name))))
     })
 }
 
@@ -145,8 +155,10 @@ fn matches_filters(cap: &Cap, argv: &[String], env: &BTreeMap<String, String>, c
             .any(|arg| canonical_equal(cwd.join(arg), script))
     }) && !argv.iter().any(|arg| cap.exclude_args.contains(arg))
         && cap.env.iter().all(|(key, value)| {
-            env.get(key)
-                .is_some_and(|v| v == value || canonical_equal(cwd.join(v), value))
+            env.get(key).is_some_and(|v| {
+                v == value
+                    || (!v.is_empty() && !value.is_empty() && canonical_equal(cwd.join(v), value))
+            })
         })
 }
 
@@ -166,55 +178,46 @@ fn owned_by(dir: &Path, uid: u32) -> bool {
     fs::metadata(dir).is_ok_and(|meta| meta.uid() == uid)
 }
 
-/// The cap is per user: only `uid`'s processes count. When a matching process
-/// cannot be inspected, `NotFound` and `ESRCH` are taken as its end, without a
-/// look at its state. After any other error it is skipped only if its state is
-/// dead and it has no other threads, or if `uid` no longer owns it. Otherwise
-/// the scan fails, as it does for an unlistable `proc`.
+/// Backend caps use only the process directory. After the main thread exits,
+/// Linux exposes neither command line nor executable here, so surviving workers
+/// are not counted. A missing cwd link is treated as exit. Other cwd errors and
+/// all environ errors require a state and ownership check before skipping a match.
+/// If an unrelated program exits before the scan can exclude it, one launch
+/// attempt may fail, but a retry after it exits starts a fresh scan.
 fn running_in(proc: &Path, uid: u32, cap: &Cap) -> Result<usize, String> {
+    use crate::projects::{live_start, vanished};
     let mut count = 0;
     let resolved = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .find_map(|dir| fs::canonicalize(dir.join(&cap.executable)).ok());
     for entry in fs::read_dir(proc).map_err(|_| "cannot scan /proc for concurrency cap")? {
         let entry = entry.map_err(|_| "cannot read process entry")?;
-        if !entry
-            .file_name()
-            .to_string_lossy()
-            .chars()
-            .all(|c| c.is_ascii_digit())
-        {
+        let dir = entry.path();
+        if !entry.file_name().as_bytes().iter().all(u8::is_ascii_digit) {
             continue;
         }
-        if !owned_by(&entry.path(), uid) {
+        if !owned_by(&dir, uid) {
             continue;
         }
-        let Ok(cmdline) = fs::read(entry.path().join("cmdline")) else {
+        let Ok(cmdline) = fs::read(dir.join("cmdline")) else {
             continue;
         };
         let argv = split_null(&cmdline);
-        let actual = fs::read_link(entry.path().join("exe")).ok();
+        let actual = fs::read_link(dir.join("exe")).ok();
         if !executable_matches(cap, &argv, actual.as_deref(), resolved.as_deref()) {
             continue;
         }
-        // An exited process keeps its owned directory until it is reaped, but its environment
-        // no longer opens, and the error differs between kernels. A dead state confirms the end
-        // only without other threads: a main thread that ended before them also shows `Z`. The
-        // owner is checked last: a process reaped before its state was read has no directory.
-        let gone = |e: &std::io::Error| {
-            e.kind() == std::io::ErrorKind::NotFound
-                || e.raw_os_error() == Some(libc::ESRCH)
-                || fs::read(entry.path().join("stat")).is_ok_and(|stat| {
-                    matches!(
-                        crate::projects::parse_stat(&stat),
-                        Some(('Z' | 'X' | 'x', 0..=1, _))
-                    )
-                })
-                || !owned_by(&entry.path(), uid)
+        let gone = |e: &std::io::Error| match live_start(&dir) {
+            Ok(None) => true,
+            Err(stat) if vanished(&stat) && vanished(e) => true,
+            _ => match fs::metadata(&dir) {
+                Ok(meta) => meta.uid() != uid,
+                Err(error) => vanished(&error),
+            },
         };
         let env = if cap.env.is_empty() {
             BTreeMap::new()
         } else {
-            match fs::read(entry.path().join("environ")) {
+            match fs::read(dir.join("environ")) {
                 Ok(bytes) => split_null(&bytes)
                     .into_iter()
                     .filter_map(|s| s.split_once('=').map(|(k, v)| (k.into(), v.into())))
@@ -224,8 +227,10 @@ fn running_in(proc: &Path, uid: u32, cap: &Cap) -> Result<usize, String> {
             }
         };
         let cwd = if cap.script.is_some() || !cap.env.is_empty() {
-            match fs::read_link(entry.path().join("cwd")) {
+            match fs::read_link(dir.join("cwd")) {
                 Ok(cwd) => cwd,
+                // Exit can drop cwd before stat changes. A deleted directory still has a link.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) if gone(&e) => continue,
                 Err(_) => return Err("cannot inspect matching process working directory".into()),
             }
@@ -233,7 +238,12 @@ fn running_in(proc: &Path, uid: u32, cap: &Cap) -> Result<usize, String> {
             PathBuf::new()
         };
         if matches_filters(cap, &argv, &env, &cwd) {
-            count += 1;
+            match live_start(&dir) {
+                Ok(Some(_)) => count += 1,
+                Ok(None) => {}
+                Err(e) if vanished(&e) => {}
+                Err(_) => return Err("cannot read process entry".into()),
+            }
         }
     }
     Ok(count)
@@ -1688,6 +1698,37 @@ mod tests {
         assert!(!canonical_equal("absent-one", "absent-two"));
     }
     #[test]
+    fn empty_account_is_not_the_working_directory() {
+        let root = tempfile::tempdir().unwrap();
+        let proc = root.path();
+        let uid = fs::metadata(proc).unwrap().uid();
+        let agent = fake_process(proc, "100", "fake-agent");
+        let mut cap = scan_cap();
+        let cwd = proc.to_str().unwrap();
+        for (value, expected, count) in [("", "", 1), (".", cwd, 1), ("", cwd, 0)] {
+            fs::write(agent.join("environ"), format!("AGENT_HOME={value}\0")).unwrap();
+            cap.env.insert("AGENT_HOME".into(), expected.into());
+            assert_eq!(
+                running_in(proc, uid, &cap),
+                Ok(count),
+                "{value:?} vs {expected:?}"
+            );
+        }
+    }
+    #[test]
+    fn executable_names_can_end_in_the_deletion_marker() {
+        let mut cap = scan_cap();
+        let root = tempfile::tempdir().unwrap();
+        let marked = root.path().join("fake-agent (deleted)");
+        let twice = root.path().join("fake-agent (deleted) (deleted)");
+        fs::write(&marked, "").unwrap();
+        assert!(!executable_matches(&cap, &[], Some(&marked), None));
+        assert!(!executable_matches(&cap, &[], Some(&twice), None));
+        cap.executable = "fake-agent (deleted)".into();
+        assert!(executable_matches(&cap, &[], Some(&marked), None));
+        assert!(executable_matches(&cap, &[], Some(&twice), None));
+    }
+    #[test]
     fn disabled_backend_never_runs_checks() {
         let config = Config::parse(include_str!("../config.example.toml"), "rota").unwrap();
         assert_eq!(
@@ -1730,9 +1771,35 @@ mod tests {
         let dir = proc.join(pid);
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("cmdline"), format!("{argv0}\0work\0")).unwrap();
+        let stat = format!("{pid} (a) S {}1 0 7", "0 ".repeat(16));
+        fs::write(dir.join("stat"), stat).unwrap();
         fs::write(dir.join("environ"), "AGENT_HOME=/fictional/account\0").unwrap();
         std::os::unix::fs::symlink(proc, dir.join("cwd")).unwrap();
         dir
+    }
+    #[test]
+    fn backend_cap_skips_a_process_whose_main_thread_has_exited() {
+        let root = tempfile::tempdir().unwrap();
+        let proc = root.path();
+        let uid = fs::metadata(proc).unwrap().uid();
+        let leader = fake_process(proc, "100", "fake-agent");
+        fs::write(leader.join("cmdline"), "").unwrap();
+        let stat = format!("100 (a) Z {}2 0 7", "0 ".repeat(16));
+        fs::write(leader.join("stat"), stat).unwrap();
+        let tasks = leader.join("task");
+        fs::create_dir(&tasks).unwrap();
+        fake_process(&tasks, "101", "fake-agent");
+        assert_eq!(running_in(proc, uid, &scan_cap()), Ok(0));
+    }
+    #[test]
+    fn readable_match_with_persistent_zero_threads_is_unknown() {
+        let root = tempfile::tempdir().unwrap();
+        let proc = root.path();
+        let uid = fs::metadata(proc).unwrap().uid();
+        let agent = fake_process(proc, "100", "fake-agent");
+        let stat = format!("100 (a) Z {}0 0 7", "0 ".repeat(16));
+        fs::write(agent.join("stat"), stat).unwrap();
+        assert!(running_in(proc, uid, &scan_cap()).is_err());
     }
     #[test]
     fn cap_scan_counts_current_users_matching_processes() {
@@ -1758,16 +1825,37 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let proc = root.path();
         let uid = fs::metadata(proc).unwrap().uid();
+        let deleted = tempfile::tempdir_in(proc).unwrap();
+        let link = Command::new("python3")
+            .current_dir(deleted.path())
+            .arg("-c")
+            .arg("import os,sys; os.rmdir(sys.argv[1]); print(os.readlink('/proc/self/cwd'))")
+            .arg(deleted.path())
+            .output()
+            .unwrap();
+        assert!(link.status.success() && link.stdout.ends_with(b" (deleted)\n"));
+        let no_cwd = fake_process(proc, "201", "/bin/fake-agent");
+        let mut cap = scan_cap();
+        fs::write(proc.join("work"), "").unwrap();
+        cap.script = Some(proc.join("work"));
+        assert_eq!(running_in(proc, uid, &cap), Ok(1));
+        fs::remove_file(no_cwd.join("cwd")).unwrap();
+        assert_eq!(running_in(proc, uid, &cap), Ok(0));
+        let stat = format!("201 (a) Z {}3 0 7", "0 ".repeat(16));
+        fs::write(no_cwd.join("stat"), stat).unwrap();
+
         fake_process(proc, "100", "/bin/fake-agent");
         std::os::unix::fs::symlink(proc.join("exited"), proc.join("200")).unwrap();
-        let no_cwd = fake_process(proc, "201", "/bin/fake-agent");
-        fs::remove_file(no_cwd.join("cwd")).unwrap();
         let no_environ = fake_process(proc, "202", "/bin/fake-agent");
+        fs::remove_file(no_environ.join("stat")).unwrap();
         fs::remove_file(no_environ.join("environ")).unwrap();
         let unrelated = fake_process(proc, "203", "/bin/other-agent");
         fs::remove_file(unrelated.join("environ")).unwrap();
         fs::create_dir(unrelated.join("environ")).unwrap();
         assert_eq!(running_in(proc, uid, &scan_cap()), Ok(1));
+        let stat = format!("202 (a) Z {}3 0 7", "0 ".repeat(16));
+        fs::write(no_environ.join("stat"), stat).unwrap();
+        assert!(running_in(proc, uid, &scan_cap()).is_err());
     }
     #[test]
     fn cap_scan_skips_a_matching_process_that_exits_mid_scan() {
@@ -1777,6 +1865,7 @@ mod tests {
         let uid = fs::metadata(proc).unwrap().uid();
         fake_process(proc, "100", "/bin/fake-agent");
         let exiting = fake_process(proc, "101", "/bin/fake-agent");
+        fs::remove_file(exiting.join("stat")).unwrap();
         fs::remove_file(exiting.join("environ")).unwrap();
         let mut child = Command::new("true").spawn().unwrap();
         let exited = WaitIdOptions::EXITED | WaitIdOptions::NOWAIT;
@@ -1811,8 +1900,9 @@ mod tests {
             // is a main thread that ended first. The last row has no start time.
             for (state, threads, ended) in [
                 ("Z", "1 0 7", true),
-                ("X", "0 0 7", true),
-                ("x", "0 0 7", true),
+                ("X", "1 0 7", true),
+                ("x", "1 0 7", true),
+                ("Z", "0 0 7", false),
                 ("Z", "3 0 7", false),
                 ("R", "1 0 7", false),
                 ("S", "1 0 7", false),
