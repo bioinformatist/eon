@@ -16,7 +16,8 @@
 #
 # Each substitute ships a rebuild of a closure path under that path's name, for a
 # library the floor would otherwise reject.
-{ pkgs, eonPackage, installer, wrappers, wrapperArgs, fallbacks, venusDrivers, nvidiaIcdStager }:
+{ pkgs, eonPackage, installer, wrappers, wrapperArgs, fallbacks, venusDrivers, nvidiaIcdStager
+, darwinFontNames }:
 let
   inherit (pkgs) lib;
   excluded = [ pkgs.glibc venusDrivers pkgs.wayland nvidiaIcdStager ];
@@ -194,6 +195,13 @@ let
     "--clearenv"
   ];
   busybox = "${pkgs.pkgsStatic.busybox}/bin/busybox";
+  isVenus = wrapper: baseNameOf wrapper.program == "eon-venus";
+  venus = lib.findFirst isVenus (throw "missing Venus wrapper") wrappers;
+  bundled = bundleEnvironment venus;
+  writes = env: lib.attrNames (env.set // env.prefix);
+  nixWrites = [
+    "EON_VENUS_UI_FONT_DIR" "FONTCONFIG_FILE" "LD_LIBRARY_PATH" "XDG_DATA_DIRS" "VK_DRIVER_FILES"
+  ];
   # Inputs for comparing each launcher with makeWrapper as NAME VALUE pairs: unset, empty,
   # and set to a value the launcher must replace, keep or move to the front. @ROOT@ stands
   # for the tree root.
@@ -293,6 +301,30 @@ in
       done
     done
 
+    # A wrapper addition must also be restorable by native_command.
+    sed -n '/^const VENUS_VARIABLES:/,/^];/p' ${../venus/src/native_command.rs} > restorable
+    for name in ${lib.escapeShellArgs (nixWrites ++ writes venus.environment ++ darwinFontNames ++ writes bundled ++ lib.attrNames bundled.setDefault)}; do
+      grep -Fq "\"$name\"" restorable || { echo "Venus cannot restore $name" >&2; exit 1; }
+    done
+    # Observe the Nix wrapper at exec with an empty driver host.
+    substitute ${venus.program} "$TMPDIR/printenv" \
+      --replace-fail 'prepare / ' "prepare \"$PWD/home/host\" " \
+      --replace-fail '${dirOf venus.program}/.eon-venus-wrapped' '${pkgs.coreutils}/bin/printenv'
+    for saved in - + +/custom nested; do
+      inputs=()
+      for name in ${lib.escapeShellArgs nixWrites}; do
+        case $saved in
+          nested) inputs+=("$name=/outer" "EON_VENUS_SAVED_$name=+/custom") ;;
+          +*) inputs+=("$name=''${saved#+}") ;;
+        esac
+      done
+      env -i "''${inputs[@]}" ${pkgs.bash}/bin/bash "$TMPDIR/printenv" > actual
+      for name in ${lib.escapeShellArgs nixWrites}; do
+        grep -Fxq "EON_VENUS_SAVED_$name=''${saved/nested/+/custom}" actual
+        grep -Eq "^$name=${builtins.storeDir}/" actual
+      done
+    done
+
     # Each launcher must hand its target the environment makeWrapper builds from the same
     # definition, with store paths under the tree root. busybox stands in for the target
     # and prints what it receives.
@@ -302,12 +334,28 @@ in
     }
     compare() {
       local program=$1 target=$2 root=/opt/eon reference=() launched=()
+      local -A supplied=()
       shift 2
       while (($#)); do
+        supplied[$1]="''${2//@ROOT@/}"
         reference+=("$1=''${2//@ROOT@/}")
         launched+=(--setenv "$1" "''${2//@ROOT@/$root}")
         shift 2
       done
+      if [[ $program == ${venus.program} ]]; then
+        for name in ${lib.escapeShellArgs (writes bundled)}; do
+          if [[ ! -v supplied[EON_VENUS_SAVED_$name] ]]; then
+            local original=-
+            if [[ -v supplied[$name] ]]; then original="+''${supplied[$name]}"; fi
+            reference+=("EON_VENUS_SAVED_$name=$original")
+          fi
+        done
+        ${lib.concatStrings (lib.mapAttrsToList (name: path: ''
+          if [[ ! -v supplied[${name}] ]]; then
+            reference+=("EON_VENUS_SAVED_${name}=-" "EON_VENUS_SAVED_DEFAULT_${name}=${path}")
+          fi
+        '') bundled.setDefault)}
+      fi
       env -i "''${reference[@]}" "$PWD/env" |
         sed "s|${builtins.storeDir}/|$root${builtins.storeDir}/|g" | received > expected
       bwrap ${host} --ro-bind ${tree} "$root" --ro-bind ${busybox} "$root$target" \
@@ -318,8 +366,42 @@ in
       makeWrapper ${busybox} env --inherit-argv0 ${wrapperArgs wrapper.environment}
       ${lib.concatMapStrings (inputs: ''
         compare ${lib.escapeShellArgs ([ wrapper.program wrapper.target ] ++ inputs)}
-      '') (cases wrapper.environment)}
+      '') (cases wrapper.environment ++ lib.optional (isVenus wrapper)
+        (lib.concatMap (name: [ name "/outer" "EON_VENUS_SAVED_${name}" "+/custom" ]) (writes bundled)))}
     '') bundleWrappers}
+    # A nested launch can inherit an absent marker after the person changed the default.
+    ${lib.concatStrings (lib.mapAttrsToList (name: path: ''
+      for value in "" /custom "/opt/eon${path}"; do
+        bwrap ${host} --ro-bind ${tree} /opt/eon \
+          --ro-bind ${busybox} /opt/eon${dirOf venus.program}/.eon-venus-wrapped \
+          --setenv ${name} "$value" --setenv EON_VENUS_SAVED_${name} - \
+          --argv0 env -- /opt/eon${venus.program} > actual
+        grep -Fxq "${name}=$value" actual
+        if [[ $value == "/opt/eon${path}" ]]; then
+          grep -Fxq 'EON_VENUS_SAVED_${name}=-' actual
+        elif grep '^EON_VENUS_SAVED_${name}=' actual; then
+          exit 1
+        fi
+      done
+    '') bundled.setDefault)}
+    # Pass the actual outer environment to a launcher under a different root.
+    inherited=()
+    for root in /opt/eon /srv/moved/eon; do
+      bwrap ${host} --ro-bind ${tree} "$root" \
+        --ro-bind ${busybox} "$root${dirOf venus.program}/.eon-venus-wrapped" \
+        "''${inherited[@]}" --argv0 env -- "$root${venus.program}" > nested
+      ${lib.concatStrings (lib.mapAttrsToList (name: path: ''
+        grep -Fxq '${name}=/opt/eon${path}' nested
+        grep -Fxq 'EON_VENUS_SAVED_DEFAULT_${name}=/opt/eon${path}' nested
+        grep -Fxq 'EON_VENUS_SAVED_${name}=-' nested || {
+          echo "$root lost the absence marker for ${name}" >&2
+          exit 1
+        }
+      '') bundled.setDefault)}
+      while IFS='=' read -r name value; do
+        inherited+=(--setenv "$name" "$value")
+      done < nested
+    done
     touch "$out"
   '';
 }

@@ -84,6 +84,40 @@ fn launch() -> io::Result<()> {
             });
         command.env(name, value);
     }
+    if wrapper.program.ends_with("/bin/eon-venus") {
+        let mut originals = Vec::new();
+        for (name, _) in command.get_envs() {
+            let mut saved = OsString::from("EON_VENUS_SAVED_");
+            saved.push(name);
+            // A nested wrapper must retain the outermost value.
+            if env::var_os(&saved).is_some_and(|v| matches!(v.as_bytes(), b"-" | [b'+', ..])) {
+                continue;
+            }
+            let value = match env::var_os(name) {
+                Some(original) => {
+                    let mut value = OsString::from("+");
+                    value.push(original);
+                    value
+                }
+                None => OsString::from("-"),
+            };
+            originals.push((saved, value));
+        }
+        command.envs(originals);
+        for (name, path) in wrapper.set_default {
+            // The outer launcher may have supplied its default from a different bundle root.
+            let key = format!("EON_VENUS_SAVED_DEFAULT_{name}");
+            let default = || OsString::from_vec(relocate(path));
+            if let Some(value) = env::var_os(name) {
+                if value != env::var_os(&key).unwrap_or_else(default) {
+                    command.env_remove(format!("EON_VENUS_SAVED_{name}"));
+                    command.env_remove(key);
+                }
+            } else {
+                command.env(key, default());
+            }
+        }
+    }
     Err(command.exec())
 }
 

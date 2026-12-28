@@ -3,11 +3,11 @@
 Venus's launch argv and the socket paths it receives are an INTERNAL,
 exact-version interface, not a public API; scripts use the `eon` CLI (EON-C10).
 
-The Linux Nix wrapper captures the original `LD_LIBRARY_PATH`,
-`XDG_DATA_DIRS` and `VK_DRIVER_FILES` in internal
-`EON_VENUS_SAVED_*` variables. Venus restores those inputs and strips the
-capture before spawning a host desktop command, so browsers and other native
-children use their original library and Vulkan driver environment.
+The Linux and macOS wrappers save the original values of the settings they
+change in internal `EON_VENUS_SAVED_*` variables. Before starting a desktop
+program, Venus restores those settings, distinguishing unset from empty,
+and removes the saved copies. [`VENUS_VARIABLES`](../src/native_command.rs)
+lists the settings Venus restores.
 
 ## Run a standalone client
 

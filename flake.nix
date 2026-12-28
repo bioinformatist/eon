@@ -715,12 +715,13 @@
           # Venus reads Eon's fonts through fontconfig on Linux. On macOS its
           # font database ignores fontconfig and reads EON_VENUS_FONT_DIRS.
           # Both platforms load packaged UI faces from EON_VENUS_UI_FONT_DIR.
-          venusFontEnvironment = {
+          venusFontEnvironmentFor = isLinux: {
             EON_VENUS_UI_FONT_DIR = "${pkgs.open-sans}/share/fonts/truetype";
-          } // (if pkgs.stdenv.isLinux then
+          } // (if isLinux then
             { FONTCONFIG_FILE = "${venusFontsConf}"; }
           else
             { EON_VENUS_FONT_DIRS = lib.concatStringsSep ":" venusFonts; });
+          venusFontEnvironment = venusFontEnvironmentFor pkgs.stdenv.isLinux;
           # Venus's hint fit test measures this exact packaged file, not whichever
           # Open Sans the host also has.
           venusTestEnvironment = {
@@ -762,13 +763,20 @@
                 "${placeholder "out"}/libexec/readelf"
               ])}
           '';
-          venusNvidiaCapture = lib.concatMapStringsSep "\n" (name: ''
-            if [[ ''${${name}+x} ]]; then
-              export EON_VENUS_SAVED_${name}="+''${${name}}"
-            else
-              export EON_VENUS_SAVED_${name}=-
-            fi
-          '') [ "LD_LIBRARY_PATH" "XDG_DATA_DIRS" "VK_DRIVER_FILES" ];
+          venusCaptureNames = lib.attrNames (venusEnvironment.set // venusEnvironment.prefix)
+            ++ lib.optional (system == "x86_64-linux") "VK_DRIVER_FILES";
+          venusCapture = lib.concatMapStringsSep "\n" (name: ''
+            case ''${EON_VENUS_SAVED_${name}-} in
+              -|+*) ;; # Retain the outermost capture on nested launches.
+              *)
+                if [[ ''${${name}+x} ]]; then
+                  export EON_VENUS_SAVED_${name}="+''${${name}}"
+                else
+                  export EON_VENUS_SAVED_${name}=-
+                fi ;;
+            esac
+          '') venusCaptureNames;
+          venusWrapperArgs = environment: "--run ${lib.escapeShellArg venusCapture} ${wrapperArgs environment}";
           venusNvidiaLaunch = ''
             if [[ "$#" == 1 && "$1" == --eon-nvidia-diagnose ]]; then
               exec ${nvidiaIcdStager}/bin/eon-nvidia-icd diagnose /
@@ -834,8 +842,7 @@
               '';
               postFixup = ''
                 wrapProgram "$out/bin/eon-venus" \
-                  ${lib.optionalString (system == "x86_64-linux") "--run ${lib.escapeShellArg venusNvidiaCapture}"} \
-                  ${wrapperArgs venusEnvironment} \
+                  ${venusWrapperArgs venusEnvironment} \
                   ${lib.optionalString (system == "x86_64-linux") "--run ${lib.escapeShellArg venusNvidiaLaunch}"}
               '' + lib.optionalString pkgs.stdenv.isDarwin ''
                 # AppKit uses the executable's basename for an unbundled app.
@@ -1518,7 +1525,8 @@
             macosApp = pkgs.stdenv.isDarwin;
           };
           macosApp = import ./nix/macos-app.nix {
-            inherit pkgs nushellPackage bashPackage venusPackage venusEnvironment wrapperArgs eonLaunchWrapper eonPackage;
+            inherit pkgs nushellPackage bashPackage venusPackage venusEnvironment eonLaunchWrapper eonPackage;
+            wrapperArgs = venusWrapperArgs;
             inherit (eonCargo.package) version;
           };
           composeEon = { atuinPackage, eonRust }: pname: tools:
@@ -2004,6 +2012,7 @@
           installerPackage = import ./nix/installer.nix { inherit pkgs; };
           bundleRelink = import ./nix/bundle-relink.nix {
             inherit pkgs eonPackage wrapperArgs;
+            darwinFontNames = lib.attrNames (venusFontEnvironmentFor false);
             venusDrivers = venusVulkanDrivers.drivers;
             inherit nvidiaIcdStager;
             installer = installerPackage;

@@ -57,10 +57,7 @@ fn restore_venus_environment(
         else {
             continue;
         };
-        if matches!(
-            variable,
-            "LD_LIBRARY_PATH" | "XDG_DATA_DIRS" | "VK_DRIVER_FILES"
-        ) {
+        if VENUS_VARIABLES.contains(&variable) {
             match value.as_bytes() {
                 b"-" => {
                     command.env_remove(variable);
@@ -75,36 +72,51 @@ fn restore_venus_environment(
     }
 }
 
+const VENUS_VARIABLES: &[&str] = &[
+    "LD_LIBRARY_PATH",
+    "XDG_DATA_DIRS",
+    "VK_DRIVER_FILES",
+    "FONTCONFIG_FILE",
+    "EON_VENUS_UI_FONT_DIR",
+    "EON_VENUS_FONT_DIRS",
+    "XKB_CONFIG_ROOT",
+    "XLOCALEDIR",
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn external_children_restore_the_original_driver_environment() {
-        let mut command = Command::new("/bin/sh");
-        command
-            .env("LD_LIBRARY_PATH", "/staged")
-            .env("VK_DRIVER_FILES", "/pinned")
-            .env("XDG_DATA_DIRS", "/pinned/share");
-        restore_venus_environment(
-            &mut command,
-            [
-                (
-                    "EON_VENUS_SAVED_LD_LIBRARY_PATH".into(),
-                    "+/host/lib".into(),
-                ),
-                ("EON_VENUS_SAVED_VK_DRIVER_FILES".into(), "-".into()),
-                ("EON_VENUS_SAVED_XDG_DATA_DIRS".into(), "+".into()),
-            ],
-        );
-        let env: BTreeMap<_, _> = command.get_envs().collect();
-        assert_eq!(
-            env[OsStr::new("LD_LIBRARY_PATH")],
-            Some(OsStr::new("/host/lib"))
-        );
-        assert_eq!(env[OsStr::new("VK_DRIVER_FILES")], None);
-        assert_eq!(env[OsStr::new("XDG_DATA_DIRS")], Some(OsStr::new("")));
-        assert_eq!(env[OsStr::new("EON_VENUS_SAVED_VK_DRIVER_FILES")], None);
+    fn external_children_restore_the_original_venus_environment() {
+        for name in VENUS_VARIABLES {
+            let saved = format!("EON_VENUS_SAVED_{name}");
+            for (value, expected) in [("-", "absent"), ("+", ""), ("+/host path", "/host path")] {
+                let mut command = Command::new("/bin/sh");
+                command
+                    .env_clear()
+                    .env(name, "/staged")
+                    .env(&saved, value)
+                    .env("OTHER", "keep")
+                    .env("EON_VENUS_SAVED_OTHER", "-");
+                restore_venus_environment(
+                    &mut command,
+                    [
+                        (saved.clone().into(), value.into()),
+                        ("EON_VENUS_SAVED_OTHER".into(), "-".into()),
+                    ],
+                );
+                let output = command
+                    .arg("-c")
+                    .arg(format!(
+                        r#"test "$OTHER" = keep && test -z "${{{saved}+x}}${{EON_VENUS_SAVED_OTHER+x}}" && printf %s "${{{name}-absent}}""#
+                    ))
+                    .output()
+                    .unwrap();
+                assert!(output.status.success(), "{name} {value}");
+                assert_eq!(output.stdout, expected.as_bytes(), "{name} {value}");
+            }
+        }
     }
 
     #[test]
