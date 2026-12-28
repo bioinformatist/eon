@@ -9505,6 +9505,48 @@ mod tests {
         (peer, original)
     }
 
+    #[test]
+    fn oversized_configuration_refuses_startup_and_preserves_the_running_window() {
+        let (root, inputs, mut state, _subscriber) = subscribed_window();
+        let path = root.join("config.toml");
+        let target = root.join("venus");
+        script(&target, ADMITTED_VENUS);
+        let (_focus, control) = attach_reporting_venus(&mut state);
+        let reload = |state: &mut SupervisorState| {
+            state.venus.as_mut().unwrap().focus.focused = Some(true);
+            super::reload_presentation(state, &inputs, &root, &root, &target)
+        };
+        fs::write(&path, "[session]\nnumber_keys = false\n").unwrap();
+        reload(&mut state).unwrap();
+        drop(control);
+        let accepted = state.venus.as_ref().unwrap();
+        let pid = accepted.child.id();
+        let arguments = accepted.arguments.clone();
+        let keys_off = ["--number-keys", "false"];
+        assert!(arguments.windows(2).any(|pair| pair == keys_off));
+
+        fs::write(&path, "#".repeat(1024 * 1024 + 1)).unwrap();
+        let refusal = reload(&mut state).unwrap_err();
+        assert_eq!(refusal.code, "reload-refused");
+        let current = state.venus.as_mut().unwrap();
+        assert_eq!(current.child.id(), pid);
+        assert!(current.child.try_wait().unwrap().is_none());
+        assert_eq!(current.arguments, arguments);
+
+        let Err(error) = super::WindowSettings::read(
+            root.clone(),
+            LaunchMode::Workspace,
+            &inputs,
+            &super::LaunchOptions::default(),
+            None,
+        ) else {
+            panic!("oversized configuration allowed startup");
+        };
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(error.contains("1 MiB"), "{error}");
+        assert_eq!(refusal.detail, error);
+    }
+
     #[cfg(target_os = "linux")]
     fn reload_venus(root: &Path, name: &str) -> PathBuf {
         let path = root.join(name);

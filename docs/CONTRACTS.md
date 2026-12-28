@@ -1405,6 +1405,7 @@ names its socket. CLI JSON names a session `session` and a terminal
   Amended on 2026-12-22 (approved by eon-desk) by `eon-r0ydh`: configuration checks report a deprecated key that is set, with the code `deprecated-key`.
   Amended on 2026-12-25 (approved by eon-desk) by `eon-44uof`: the inherited PATH leaves out the private tool directories of every Eon build.
   Amended on 2026-12-27 (approved by eon-desk) by `eon-yaujl`: a PATH directory that gives no answer within a fixed bound stays.
+  Amended on 2026-12-28 (approved by eon-desk) by `eon-a12th`: `config.toml` is limited to 1 MiB because a huge file can fill the supervisor's memory.
 - **Consumer:** People and agents inspecting Eon configuration defaults and
   paths, checking configuration or importing Nova configuration, Eon terminals
   launched under Nushell or Bash,
@@ -1421,6 +1422,11 @@ names its socket. CLI JSON names a session `session` and a terminal
     command does not read the user's configuration, prepare directories, contact
     a supervisor or start children. Successful output exits 0 with no stderr
     output; invalid syntax exits 2 and output failure exits 1.
+  - Every read of Eon's `config.toml` accepts up to and including 1 MiB
+    (1,048,576 bytes), reads at most one byte beyond that limit and, if that
+    byte is present, reports a read error naming the file and the limit,
+    leaving the last good settings in force in a running window and failing
+    startup without falling back to defaults.
   - `eon config check [--json]` reads `config.toml` in the configuration root and
     validates it with Eon Runtime's configuration parser and fallible configuration
     resolvers, using this build's defaults. It does not create directories, write
@@ -8134,14 +8140,18 @@ A missing or nonexecutable agy is `start`; an invalid reset timestamp is
   Amended on 2026-12-24 (approved by eon-desk) by `eon-dol0n.2`: the default of
   `popups.agent.conversation` is the one exception to defaults that keep earlier
   behavior.
+  Amended on 2026-12-28 (approved by eon-desk) by `eon-a12th`: the loading guarantee excludes files over 1 MiB because a huge file can fill the supervisor's memory.
 - **Consumer:** People, scripts and agents that use Eon 0.x on x86_64 Linux on
   native Wayland and upgrade or roll back within 0.x.
 - **Trigger:** Installing a later 0.x release over an earlier one at or above
   its declared migration floor, or rolling back to one.
 - **Result:** A `config.toml` that loaded in the earlier release loads with
   the same meaning or, for a deprecated key, its documented replacement and a
-  warning naming it. The default named under Additive evolution is the one
-  exception. A removed key warns and never stops startup, unless
+  warning naming it. The loading guarantee excludes a `config.toml` larger
+  than 1 MiB (1,048,576 bytes), which Eon rejects under EON-C9. The default
+  named under Additive evolution is the only exception to preserving the
+  meaning of a configuration that loads. A removed key warns and never stops
+  startup, unless
   ignoring it would widen access, run something the user did not configure,
   or lose data. A `[popups.<id>]` table for a built-in popup that a release
   lacks fails that release's startup instead of warning (EON-C9, EON-C10), so
@@ -8203,8 +8213,9 @@ A missing or nonexecutable agy is `start`; an invalid reset timestamp is
     Preview pins explicitly marked in the fixture (such as `config schema --json`'s
     `schema_version`) follow preview change rules rather than the 60-day deprecation rule.
 - **Important failures:** A release that fails on, or silently changes the
-  meaning of, a configuration that loaded at its floor; deletes migration code
-  above its floor; rewrites user configuration without an explicit command;
+  meaning of, a configuration that loaded at its floor and fits within the
+  EON-C9 file size limit; deletes migration code above its floor; rewrites
+  user configuration without an explicit command;
   or removes or changes a stable interface or stable fixture entry in a patch
   release or without the deprecation above.
 - **Owner:** Eon owns the promise, the release review against it, each

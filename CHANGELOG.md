@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Eon now rejects `config.toml` files larger than 1 MiB and keeps the last good settings on reload (eon-a12th).
+- Eon reports broken links and special files at `config.toml` without waiting for a pipe writer or silently loading defaults (eon-a12th).
 - For archive installs, `eon update --check` names the first directory that needs write access and skips releases missing the Linux archive (`eon-vfqel`).
 - `eon update --check --prefix DIR` now quotes the same directory in the suggested install command so a configured Nix profile cannot redirect it (`eon-0cnuh`).
 - When several generations share a window ID, `eon window stop all`,

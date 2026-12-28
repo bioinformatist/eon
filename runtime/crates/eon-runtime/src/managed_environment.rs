@@ -5,10 +5,10 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs,
-    io::{self, Write},
+    io::{self, Read, Write},
     iter,
     ops::RangeInclusive,
-    os::unix::{ffi::OsStrExt, process::CommandExt},
+    os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -3121,13 +3121,45 @@ fn config_warnings(config: &EonConfig, path: &Path) -> Vec<String> {
         .collect()
 }
 
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
+const CONFIG_TOO_LARGE: &str = "configuration exceeds 1 MiB";
+
 /// Read without creating directories; a missing file selects the build's defaults.
 fn read_configuration(path: &Path) -> Result<String, String> {
-    match fs::read_to_string(path) {
-        Ok(source) => Ok(source),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(String::new()),
-        Err(error) => Err(format!("cannot read {}: {error}", path.display())),
+    let cannot_read = |error: io::Error| format!("cannot read {}: {error}", path.display());
+    let file = match fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            // A dangling symlink also returns NotFound on open.
+            if error.kind() == io::ErrorKind::NotFound
+                && fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            {
+                return Ok(String::new());
+            }
+            return Err(cannot_read(error));
+        }
+    };
+    if !file.metadata().map_err(cannot_read)?.is_file() {
+        return Err(format!(
+            "cannot read {}: not a regular file",
+            path.display()
+        ));
     }
+    read_configuration_text(file).map_err(cannot_read)
+}
+
+fn read_configuration_text(input: impl Read) -> io::Result<String> {
+    let mut reader = input.take(MAX_CONFIG_BYTES + 1);
+    let source = io::read_to_string(&mut reader);
+    // The extra byte may be only the start of a UTF-8 character.
+    if reader.limit() == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, CONFIG_TOO_LARGE));
+    }
+    source
 }
 
 fn invalid_configuration_error(path: &Path, error: impl std::fmt::Display) -> String {
@@ -3160,6 +3192,9 @@ pub fn configuration_warnings(
     path: &Path,
     defaults: &Defaults,
 ) -> Result<Vec<String>, String> {
+    if source.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(invalid_configuration_error(path, CONFIG_TOO_LARGE));
+    }
     let config = parse_configuration_text(source, path)?;
     let warnings = config_warnings(&config, path);
     validate_config(config, path, defaults)?;
@@ -4905,6 +4940,109 @@ nested = { value = true }
                 .background_opacity,
             f.defaults.terminal.background_opacity
         );
+    }
+
+    #[test]
+    fn configuration_distinguishes_missing_files_from_dangling_links() {
+        let root = TempDir::new();
+        let path = root.join(super::CONFIG_FILE);
+        let mut defaults = crate::fixtures::inputs().defaults;
+        defaults.number_keys = true;
+        assert!(super::read_number_keys(&path, &defaults).unwrap());
+
+        let target = root.join("settings");
+        fs::write(&target, "[session]\nnumber_keys = false\n").unwrap();
+        std::os::unix::fs::symlink("settings", &path).unwrap();
+        assert!(!super::read_number_keys(&path, &defaults).unwrap());
+
+        fs::remove_file(target).unwrap();
+        let (code, detail) = super::read_number_keys(&path, &defaults).unwrap_err();
+        assert_eq!(code, "unreadable-configuration");
+        assert!(detail.contains(&path.display().to_string()), "{detail}");
+    }
+
+    #[test]
+    fn configuration_accepts_one_mib_and_reports_overflow_before_decoding() {
+        let root = TempDir::new();
+        let path = root.join(super::CONFIG_FILE);
+        let mut defaults = crate::fixtures::inputs().defaults;
+        defaults.number_keys = true;
+        let mut source = String::from("[session]\nnumber_keys = false\n#");
+        source.extend(std::iter::repeat_n('x', 1024 * 1024 - source.len()));
+        fs::write(&path, &source).unwrap();
+        assert!(!super::read_number_keys(&path, &defaults).unwrap());
+
+        // Both files are valid TOML. The extra byte can start a multi-byte character.
+        for extra in ['x', 'é'] {
+            source.push(extra);
+            fs::write(&path, &source).unwrap();
+            let (code, detail) = super::read_number_keys(&path, &defaults).unwrap_err();
+            assert_eq!(code, "unreadable-configuration");
+            assert!(detail.contains(&path.display().to_string()), "{detail}");
+            assert!(detail.contains("1 MiB"), "{detail}");
+            source.pop();
+        }
+    }
+
+    #[test]
+    fn configuration_read_stops_after_one_overflow_byte() {
+        let input = vec![b'x'; 1024 * 1024 + 2];
+        let mut unread = input.as_slice();
+        super::read_configuration_text(&mut unread).unwrap_err();
+        assert_eq!(unread.len(), 1);
+    }
+
+    #[test]
+    fn generated_configuration_must_fit_the_file_limit() {
+        let defaults = crate::fixtures::inputs().defaults;
+        let path = Path::new(super::CONFIG_FILE);
+        let mut source = "#".repeat(1024 * 1024);
+        super::configuration_warnings(&source, path, &defaults).unwrap();
+        source.push('x');
+        let error = super::configuration_warnings(&source, path, &defaults).unwrap_err();
+        assert!(error.contains("1 MiB"), "{error}");
+    }
+
+    #[test]
+    fn configuration_rejects_non_regular_targets() {
+        let root = TempDir::new();
+        let socket = root.join("s");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let path = root.join(super::CONFIG_FILE);
+        for target in [root.as_path(), &socket, Path::new("/dev/null")] {
+            std::os::unix::fs::symlink(target, &path).unwrap();
+            let detail = super::read_configuration(&path).unwrap_err();
+            assert!(detail.contains(&path.display().to_string()), "{detail}");
+            fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn configuration_rejects_fifo_without_waiting_for_a_writer() {
+        const FIFO: &str = "EON_TEST_CONFIG_FIFO";
+        if let Some(path) = std::env::var_os(FIFO) {
+            let path = PathBuf::from(path);
+            let (send, recv) = mpsc::channel();
+            thread::spawn(move || send.send(super::read_configuration(&path)).unwrap());
+            let detail = recv
+                .recv_timeout(Duration::from_secs(5))
+                .expect("blocked on FIFO")
+                .unwrap_err();
+            eprintln!("{detail}");
+            return;
+        }
+
+        let root = TempDir::new();
+        let path = root.join(super::CONFIG_FILE);
+        let status = Command::new("mkfifo").arg(&path).status().unwrap();
+        assert!(status.success());
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
+            .env(FIFO, &path)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains(&path.display().to_string()));
     }
 
     #[test]

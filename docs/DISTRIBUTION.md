@@ -83,9 +83,9 @@ same platform. See [EON-C37](CONTRACTS.md#eon-c37--upgrades-within-0x) and
 The migration floor is the oldest release you can upgrade from without losing
 settings or durable state. Raise it only at a breaking release boundary, at
 least 60 days after the release that introduced the change. Under EON-C37, from
-the announcement a `config.toml` that loaded in a 0.x release at or above the
-floor loads with the same meaning or, for a deprecated key, its documented
-replacement and a warning naming it.
+the announcement a `config.toml` of at most 1 MiB that loaded in a 0.x release
+at or above the floor loads with the same meaning or, for a deprecated key,
+its documented replacement and a warning naming it.
 
 When the rules for a release class permit removing a key, Eon leaves a tombstone
 and adds no alias. From the announcement, Eon warns about a tombstoned key, names
