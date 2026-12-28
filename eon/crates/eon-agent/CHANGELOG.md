@@ -5,6 +5,12 @@ see.
 
 ## Unreleased
 
+- Quiet windows no longer send a second end notice after invalid inbox bytes or wake the agent
+  twice when a manual end interrupts rebooking (eon-cxzbc).
+
+- Booked quiet windows keep their place after a temporary inbox read failure or a failed
+  update to the active grant before notification (eon-2c440).
+
 - Action needed: for quiet windows, set `state_file` to `<dir>/boat-state/last-pick`,
   where `<dir>` is `slots.quiet.fleet_state_dir` or, if unset, `slots.legacy_dir`.
   Set the first if neither is set. If you have state to keep, stop the scheduler,

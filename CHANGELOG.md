@@ -41,6 +41,9 @@ names the old key and its replacement.
 - `eon doctor` now reports the Mesa fallback when the lock for a cached NVIDIA
   driver is read-only or a dangling symlink (eon-vcqcy).
 
+- Quiet windows no longer send a second end notice after invalid inbox bytes or wake the agent
+  twice when a manual end interrupts rebooking (eon-cxzbc).
+
 - Queue and audit logs separate new entries from partial lines, and after two seconds waiting
   for a log lock, jobs skip the event with a warning while explicit `record-start` and
   `record-end` commands return an error (eon-qctf2).
@@ -50,6 +53,10 @@ names the old key and its replacement.
   the booking returns to the queue (eon-mg4ya).
 
 - An unannounced quiet window that ended while the scheduler was down stays expired when it restarts (eon-9j83z).
+
+- A quiet window booked for a fixed start keeps its place after a temporary inbox read failure
+  or a failed update to the active grant before notification. A place made with
+  `slot quiet book` can still be lost when the inbox cannot be read (eon-2c440).
 
 - If a new tab’s first pane fails to start and its folder picker stays open,
   you can try again in the same tab (eon-72s3n).
@@ -217,9 +224,8 @@ names the old key and its replacement.
   a protected job or another grant gets in the way, or when a crash interrupts it.
   It still ends if the grant cannot be made within 15 minutes after its hold
   starts, or before the window's own end if that is sooner. Time in which the
-  scheduler is down counts. It also ends if the agent's inbox cannot be read
-  when the window starts, or if someone shortens the hold below the window's
-  end (`eon-w7hv8`). Wake commands run outside the booking lock with a
+  scheduler is down counts. It also ends if someone shortens the hold below
+  the window's end (`eon-w7hv8`). Wake commands run outside the booking lock with a
   30-second limit. Their process group stops even on success, including
   background helpers.
 - A quiet window is now also granted when the agent's inbox holds bytes that
