@@ -85,8 +85,8 @@ fn compact_pane_headers_share_title_height_and_full_row_targets() {
         );
         if scale == 1.0 && line_height == 1.125 {
             assert_eq!(scene.header.height, 40.0);
-            assert_eq!(scene.tabs[0].rect.top, 8.0);
-            assert_eq!(scene.tabs[0].rect.height, 24.0);
+            assert_eq!(scene.tabs[0].rect.top, 10.0);
+            assert_eq!(scene.tabs[0].rect.height, 30.0);
             assert_eq!(
                 scene.pane_viewport,
                 SceneRect {
@@ -824,7 +824,7 @@ fn popup_outer_chrome_reuses_the_pane_stack_rectangle() {
         (gap, 960.0 - gap)
     );
     assert_ne!(popup.terminal, popup.chrome);
-    // Tab hit rectangles keep their original inset; the card area adds the bar-to-card margin.
+    // The tab keeps its horizontal inset and the card margin starts below the header.
     let small = CellMetrics {
         width: 5.0,
         height: 9.0,
@@ -837,10 +837,11 @@ fn popup_outer_chrome_reuses_the_pane_stack_rectangle() {
         });
         let gap = card_gap(metrics);
         let pill = scene.tabs[0].rect;
-        assert_eq!((pill.left, pill.top), (gap, gap), "{metrics:?}");
+        assert_eq!(pill.left, gap, "{metrics:?}");
+        assert_eq!(pill, scene.bar_pill_rect(pill, metrics), "{metrics:?}");
         assert_eq!(
-            scene.chrome.top - pill.bottom(),
-            gap + title_margin,
+            scene.chrome.top - scene.header.bottom(),
+            title_margin,
             "{metrics:?}"
         );
     }

@@ -1574,9 +1574,9 @@ fn eon_bar_keeps_tabs_controls_and_drag_hits_disjoint_under_pressure() {
                         assert_eq!(pill.top, 0.0);
                         assert_eq!(pill.height, card_top);
                     } else {
-                        let old = scene.tabs[0].rect;
-                        let end = old.bottom().min(card_top);
-                        assert!((pill.top - old.top.min(end)).abs() < 0.001);
+                        let inset = tab_inset(metrics, scene.header.height);
+                        let end = (scene.header.height - inset).min(card_top);
+                        assert!((pill.top - inset.min(end)).abs() < 0.001);
                         assert!((pill.bottom() - end).abs() < 0.001);
                     }
                 }

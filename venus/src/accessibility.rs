@@ -4629,7 +4629,7 @@ pub(crate) mod tests {
             attention_queue: Vec::new(),
         };
         let picker = "Sessions — Alt+Shift+S";
-        let project = |snapshot: &WorkspaceSnapshot, width, picker, tab_scroll| {
+        let project_at = |snapshot: &WorkspaceSnapshot, width, picker, tab_scroll, metrics| {
             WorkspaceScene::from_snapshot_with_bar(
                 snapshot,
                 EonBar {
@@ -4653,6 +4653,9 @@ pub(crate) mod tests {
                 None,
             )
         };
+        let project = |snapshot: &WorkspaceSnapshot, width, picker, tab_scroll| {
+            project_at(snapshot, width, picker, tab_scroll, metrics)
+        };
         fn label_hit(scene: &WorkspaceScene) -> Option<WorkspaceHit<'_>> {
             let rect = scene.workspace_label.as_ref().unwrap().rect;
             scene.hit_test(rect.left + rect.width / 2.0, rect.top + rect.height / 2.0)
@@ -4671,6 +4674,32 @@ pub(crate) mod tests {
 
         // Two workspaces: the shown one's name and position lead the tabs.
         let two = snapshot(&[None, Some("notes")], "s2");
+        for scale in [1.0, 2.0] {
+            let metrics = CellMetrics::for_scale(scale);
+            let scene = project_at(&two, 2400, Some(picker), 0.0, metrics);
+            let mut accessible = test_snapshot(PhysicalSize::new(2400, 600));
+            accessible.set_workspace(Some(&scene));
+            let tree = accessible.tree();
+            let tab = scene.bar_pill_rect(scene.tabs[1].rect, metrics);
+            let label = scene.bar_pill_rect(scene.workspace_label.as_ref().unwrap().rect, metrics);
+            for (pill, hit) in [
+                (tab, WorkspaceHit::Tab("t2")),
+                (label, WorkspaceHit::WorkspaceLabel),
+            ] {
+                let x = pill.left + pill.width / 2.0;
+                for y in [36.0 * metrics.scale, pill.top, pill.bottom() - 1.0] {
+                    assert_eq!(scene.hit_test(x, y), Some(hit), "scale {scale}, y={y}");
+                }
+                for y in [pill.top - 1.0, pill.bottom()] {
+                    assert_eq!(scene.hit_test(x, y), None, "{hit:?}, scale {scale}, y={y}");
+                }
+            }
+            assert_eq!(
+                node(&tree, accessible.tab_ids["t2"]).bounds(),
+                tab.intersection(scene.tab_viewport).map(rect)
+            );
+            assert_eq!(node(&tree, WORKSPACE_LABEL).bounds(), Some(rect(label)));
+        }
         let scene = project(&two, 1200, Some(picker), 0.0);
         let label = scene.workspace_label.as_ref().unwrap();
         assert_eq!(label.label, "notes 2/2");

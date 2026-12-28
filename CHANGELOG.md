@@ -57,6 +57,7 @@ names the old key and its replacement.
   tab can wait for the drive at its prompt. A command that Eon itself looks up in `PATH`, such as
   one for your own shell or popup, can still wait for the drive too (eon-yaujl).
 - A new tab now stays in place when you try to move it left or right before choosing a folder (eon-m599l).
+- Tab clicks, session name tooltips and screen reader bounds now follow the full visible height of the tabs and session name (eon-yoswp).
 - On Linux, when many agents finish together, Eon takes turns checking which ones still have work running in the background. (eon-zvo18)
 - `slot ls` no longer repeats running jobs as waiters. Failed queue writes
   preserve other jobs' lines. For a local job, a stop signal still works

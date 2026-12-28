@@ -4210,9 +4210,9 @@ impl WorkspaceScene {
             WorkspaceNameLabel {
                 rect: SceneRect {
                     left: start,
-                    top: inset,
+                    top: pill_band.start,
                     width: (name_width + suffix_width).ceil() + metrics.padding * 2.0,
-                    height: (tab_height - inset * 2.0).max(0.0),
+                    height: pill_band.end - pill_band.start,
                 },
                 label: fitted + &suffix,
                 accessible_label: format!("Session {name}, {position} of {count}"),
@@ -4479,9 +4479,9 @@ impl WorkspaceScene {
                 tab_end = left + tab_width + gap;
                 let rect = SceneRect {
                     left,
-                    top: inset,
+                    top: pill_band.start,
                     width: tab_width,
-                    height: (tab_height - inset * 2.0).max(0.0),
+                    height: pill_band.end - pill_band.start,
                 };
                 // VEN-C21 badges show while the agent sidebar is not visible.
                 let badge = TabBadge::of(tab).filter(|_| sidebar.is_none()).and_then(

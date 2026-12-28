@@ -1243,8 +1243,8 @@ pub(crate) fn tab_gap(metrics: CellMetrics, tab_height: f32) -> f32 {
     pill_gap(metrics).min(tab_row(metrics, tab_height) / 4.0)
 }
 
-/// The tab hit targets' inset: one card gap at full header height. The first tab still lines
-/// up with the first card horizontally; its painted vertical band is independent.
+/// The horizontal tab inset aligns the first tab with the first card at full header height.
+/// Tiny windows also use it vertically when a full line of text no longer fits.
 pub(crate) fn tab_inset(metrics: CellMetrics, tab_height: f32) -> f32 {
     tab_gap(metrics, tab_height) + (tab_height - tab_row(metrics, tab_height)) / 2.0
 }
@@ -1254,7 +1254,7 @@ fn nominal_pill_height(metrics: CellMetrics) -> f32 {
     header_heights(metrics).0 - (chrome_title_metrics(metrics).text_height / 2.0).floor()
 }
 
-/// The painted bar band, independent of its hover and accessibility rectangles.
+/// Tabs and the session label share this painted band with their hit and accessibility bounds.
 pub(crate) fn bar_pill_band(metrics: CellMetrics, tab_height: f32, card_top: f32) -> Range<f32> {
     let end = card_top.min(header_heights(metrics).0);
     let height = nominal_pill_height(metrics).min(end);
