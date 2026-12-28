@@ -127,8 +127,13 @@ rollback. Neither receipt establishes trust or prefix ownership on its own.
 
 `eon update --check [--json] [--prefix /ABS/PREFIX]` discovers the greatest
 published numbered official Linux release and its exact archive URL. Without
-`--prefix` or a configured target, discovery checks only the managed prefix
-whose selected payload owns the running `eon`. The check validates the private prefix,
+`--prefix` or a configured target, the running `eon` must belong to its selected
+payload and start through that install’s `bin/eon`. The `eon` you start is
+the one that counts. Only when `eon update` starts through Eon’s own session
+command in an Eon shell, it first hands over to the first executable `eon`
+in an absolute `PATH` directory that is not an internal Eon launcher. Use
+`--prefix /ABS/PREFIX` to choose the install yourself.
+The check validates the private prefix,
 selectors and receipts without writing it. For an explicit prefix that does not
 own the running `eon`, the installed version is the receipt's URL version and
 has not been checked against that payload's executable. Manual extractions remain unmanaged.

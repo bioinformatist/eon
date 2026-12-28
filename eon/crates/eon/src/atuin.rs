@@ -212,16 +212,7 @@ fn host_atuin(bundled: &Path, path: &OsStr) -> Result<Option<PathBuf>, String> {
         .filter(|entry| !entry.as_os_str().is_empty())
         .filter(|entry| identity(entry).is_ok_and(|id| id != fallback && id != session_bin))
         .map(|entry| entry.join("atuin"))
-        .find(|atuin| {
-            atuin.is_file()
-                && rustix::fs::accessat(
-                    rustix::fs::CWD,
-                    atuin,
-                    rustix::fs::Access::EXEC_OK,
-                    rustix::fs::AtFlags::EACCESS,
-                )
-                .is_ok()
-        });
+        .find(|atuin| crate::is_executable(atuin));
     // The entry's own spelling stays: a wrapper may look at its name or its siblings.
     host.map(path::absolute)
         .transpose()

@@ -9,7 +9,12 @@ mod report;
 mod tutor;
 mod update;
 
-use std::process::ExitCode;
+use std::{path::Path, process::ExitCode};
+
+fn is_executable(path: &Path) -> bool {
+    use rustix::fs::{Access, AtFlags, CWD, accessat};
+    path.is_file() && accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+}
 
 fn main() -> ExitCode {
     let arguments: Vec<_> = std::env::args_os().collect();

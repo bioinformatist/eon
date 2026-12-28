@@ -297,18 +297,13 @@ fn external_launcher(path: &OsStr) -> Option<PathBuf> {
     env::split_paths(path)
         .filter(|directory| directory.is_absolute())
         .map(|directory| directory.join("eon"))
-        .find(|launcher| is_executable(launcher) && !internal_launcher(launcher))
+        .find(|launcher| crate::is_executable(launcher) && !internal_launcher(launcher))
 }
 
 fn path_launcher() -> Option<PathBuf> {
     env::split_paths(&env::var_os("PATH")?)
         .map(|dir| dir.join("eon"))
-        .find(|path| is_executable(path))
-}
-
-fn is_executable(path: &Path) -> bool {
-    use rustix::fs::{Access, AtFlags, CWD, accessat};
-    path.is_file() && accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
+        .find(|path| crate::is_executable(path))
 }
 
 fn internal_launcher(launcher: &Path) -> bool {
