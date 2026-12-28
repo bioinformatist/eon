@@ -982,7 +982,19 @@ else:
         signal.alarm(90)
         wrapper = os.pidfd_open(pid)
         if mode == 'held':
-            while not open(f'/proc/{pid}/syscall').read().startswith('WAIT_NR '):
+            import errno
+            path = f'/proc/{pid}/syscall'
+            first_poll = True
+            while True:
+                try:
+                    # During exec the kernel can briefly deny access to the wrapper's syscall.
+                    if first_poll:
+                        first_poll = False
+                        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
+                    if open(path).read().startswith('WAIT_NR '):
+                        break
+                except PermissionError:
+                    pass
                 assert not select.select([control, wrapper], [], [], 0)[0]
                 os.sched_yield()
             assert os.path.exists('state/slots/holders/1.json')
