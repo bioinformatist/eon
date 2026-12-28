@@ -4505,6 +4505,9 @@ fn dispatch_as(
     let request = match incoming {
         Incoming::Stop(target) => {
             super::diagnostics::bench_trace("dispatch_begin", "");
+            if state.stopping.is_none() {
+                reconcile(state, inputs, config);
+            }
             let reply = match admission::admit(
                 principal,
                 None,

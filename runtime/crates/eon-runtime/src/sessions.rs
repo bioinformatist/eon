@@ -1160,26 +1160,29 @@ fn advance_request(lease: &mut UnixStream, request: &mut LeaseRequest) -> ReplyP
             Err(_) => return ReplyProgress::Closed,
         }
     }
+    let progress = advance_reply(lease, &mut request.reply);
+    if matches!(progress, ReplyProgress::Complete) {
+        request.observed.get_or_insert_with(|| request.clock.now());
+    }
+    progress
+}
+
+fn advance_reply(lease: &mut UnixStream, reply: &mut Vec<u8>) -> ReplyProgress {
     loop {
-        let Ok(length) = management::server_message_len(&request.reply) else {
-            request.observed.get_or_insert_with(|| request.clock.now());
+        let Ok(length) = management::server_message_len(reply) else {
             return ReplyProgress::Complete;
         };
         let length = length.unwrap_or(management::HEADER_BYTES);
-        let start = request.reply.len();
+        let start = reply.len();
         if start == length {
-            request.observed.get_or_insert_with(|| request.clock.now());
             return ReplyProgress::Complete;
         }
         // Appends into spare capacity, so each byte is initialized once: a
         // reply sized and zeroed per read costs quadratic time over a small
         // socket buffer (8 KiB on macOS).
-        request.reply.reserve_exact(length - start);
-        match lease
-            .take((length - start) as u64)
-            .read_to_end(&mut request.reply)
-        {
-            Ok(_) if request.reply.len() < length => return ReplyProgress::Closed,
+        reply.reserve_exact(length - start);
+        match lease.take((length - start) as u64).read_to_end(reply) {
+            Ok(_) if reply.len() < length => return ReplyProgress::Closed,
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 return ReplyProgress::WouldBlock;
@@ -3179,10 +3182,32 @@ pub(super) fn stop_managed_sessions(
     sessions: &mut [RunningSession],
     timeout: Duration,
 ) -> Result<Vec<String>, String> {
+    use ManagementServerMessage::{Failure as Rejected, Stopped};
+    enum StopRead {
+        Lease(bool, Vec<u8>),
+        Closed,
+        Record,
+        Queued(Vec<u8>),
+    }
     let deadline = Instant::now() + timeout;
     let request = management::encode_client_message(&ManagementClientMessage::Stop)
         .map_err(|error| format!("cannot encode terminal stop: {error}"))?;
-    let write_stop = |session: &mut RunningSession| {
+    let write_stop = |session: &mut RunningSession, malformed: bool| {
+        // The lease is still nonblocking. Discard at most one frame's worth
+        // of unsolicited bytes so even a continuous writer gets Stop.
+        let mut queued = Vec::new();
+        let mut lease = (&session.lease).take(management::MAX_MESSAGE_BYTES as u64);
+        let read = match lease.read_to_end(&mut queued) {
+            Ok(management::MAX_MESSAGE_BYTES) => StopRead::Record,
+            Ok(1..) => StopRead::Queued(queued),
+            _ if session.stop_sent
+                && matches!(management::decode_server_message(&queued), Ok(Stopped(_))) =>
+            {
+                StopRead::Queued(queued)
+            }
+            // Only silent EOF can turn a failed Stop into a natural exit.
+            _ => StopRead::Lease(queued.is_empty() && !malformed, Vec::new()),
+        };
         let remaining = operation_timeout(deadline, "terminal stop")?;
         session
             .lease
@@ -3200,7 +3225,12 @@ pub(super) fn stop_managed_sessions(
             Err(error) if matches!(error.kind(), BrokenPipe | ConnectionReset) => Ok(()),
             Err(error) if error.raw_os_error() == Some(libc::EPROTOTYPE) => Ok(()),
             written => written.map_err(|error| format!("cannot send terminal stop: {error}")),
-        }
+        }?;
+        session
+            .lease
+            .set_nonblocking(true)
+            .map_err(|error| format!("cannot bound terminal stop: {error}"))?;
+        Ok(read)
     };
     // Each lease gets Stop once its in-flight reply is drained, so a silent
     // terminal delays only its own Stop.
@@ -3208,7 +3238,7 @@ pub(super) fn stop_managed_sessions(
         .iter()
         .filter(|session| !session.is_finished())
         .map(|_| None)
-        .collect::<Vec<Option<Result<(), String>>>>();
+        .collect::<Vec<Option<Result<StopRead, String>>>>();
     loop {
         for (session, write) in sessions
             .iter_mut()
@@ -3217,12 +3247,47 @@ pub(super) fn stop_managed_sessions(
             .filter(|(_, write)| write.is_none())
         {
             *write = match drain_request(session) {
-                Ok(true) | Err((_, true)) => Some(write_stop(session)),
                 Ok(false) => continue,
-                Err((error, false)) => Some(Err(error)),
+                // A malformed header cleared the slot. A failed reader or
+                // partial reply still owns it and must not be pipelined.
+                Err((error, false)) if session.request.is_some() => Some(Err(error)),
+                Err((_, false)) => Some(write_stop(session, true)),
+                _ => Some(write_stop(session, false)),
             };
         }
-        if writes.iter().all(Option::is_some) {
+        let live = sessions.iter_mut().filter(|s| !s.is_finished());
+        for (session, write) in live.zip(&mut writes) {
+            let mut buffered: Option<u64> = None;
+            while let Some(Ok(StopRead::Lease(silent, bytes))) = write {
+                match advance_reply(&mut session.lease, bytes) {
+                    ReplyProgress::Complete => match management::decode_server_message(bytes) {
+                        Ok(Stopped(_) | Rejected(_)) => {
+                            *write = Some(Ok(StopRead::Queued(std::mem::take(bytes))));
+                        }
+                        Err(_) => *write = Some(Ok(StopRead::Record)),
+                        Ok(_) => {
+                            // Drain what followed Busy, bounded even for a continuous writer.
+                            let left = match buffered {
+                                None => rustix::io::ioctl_fionread(&session.lease)
+                                    .unwrap_or(management::MAX_MESSAGE_BYTES as u64),
+                                Some(n) => n.saturating_sub(bytes.len() as u64),
+                            };
+                            *silent = false;
+                            bytes.clear();
+                            if left == 0 {
+                                break;
+                            }
+                            buffered = Some(left);
+                        }
+                    },
+                    ReplyProgress::WouldBlock => break,
+                    _ if *silent && bytes.is_empty() => *write = Some(Ok(StopRead::Closed)),
+                    _ => *write = Some(Ok(StopRead::Record)),
+                }
+            }
+        }
+        let pending = |w: &_| matches!(w, None | Some(Ok(StopRead::Lease(..))));
+        if !writes.iter().any(pending) {
             break;
         }
         if Instant::now() >= deadline {
@@ -3241,28 +3306,27 @@ pub(super) fn stop_managed_sessions(
         .filter(|session| !session.is_finished())
         .zip(writes)
     {
-        let mut closed = false;
-        let response = match write.and_then(|()| {
-            read_management_response(&mut session.lease, deadline, "terminal stop response")
-        }) {
-            Ok(Some(ManagementServerMessage::Stopped(tombstone)))
+        let closed = matches!(write, Ok(StopRead::Closed));
+        let reply = match write {
+            Ok(StopRead::Queued(bytes)) => management::decode_server_message(&bytes).ok(),
+            _ => None,
+        };
+        let response = match reply {
+            Some(Stopped(tombstone))
                 if tombstone.identity == session.identity
                     && tombstone.reason == TerminationReason::ExplicitStop =>
             {
                 Ok(Some(tombstone))
             }
-            Ok(Some(ManagementServerMessage::Failure(failure))) => Err(format!(
+            Some(Rejected(failure)) => Err(format!(
                 "terminal rejected stop for {}: {}",
                 session.id, failure.detail
             )),
-            Ok(Some(_)) => Err(format!(
+            Some(_) => Err(format!(
                 "terminal returned the wrong stop result for {}",
                 session.id
             )),
-            other => {
-                closed = matches!(other, Ok(None));
-                Ok(None)
-            }
+            _ => Ok(None),
         };
         let result = response.and_then(|tombstone| {
             wait_and_finalize_tombstone(
@@ -5912,6 +5976,127 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn stop_discards_broken_or_unsolicited_lease_bytes_before_writing() {
+        use ManagementClientMessage::{ProgramStatus, Stop};
+        use TerminationReason::ExplicitStop;
+
+        let busy = management::encode_server_message(&ManagementServerMessage::Busy).unwrap();
+        let junk = [0xff; management::HEADER_BYTES];
+        let trailing = [busy.as_slice(), &junk].concat();
+        let flood = [vec![0xff; management::MAX_MESSAGE_BYTES], busy.clone()].concat();
+        let mut failures = Vec::new();
+        for (case, poll, queued, capped, wrong_run) in [
+            ("header", true, junk.as_slice(), false, false),
+            ("trailing", true, trailing.as_slice(), false, false),
+            ("busy", false, busy.as_slice(), false, false),
+            ("flood", false, flood.as_slice(), true, false),
+            ("wrong run", false, flood.as_slice(), true, true),
+        ] {
+            let root = TempDir::new();
+            let (other, mut sibling, _) = tombstoned_session(&root, 1, ExplicitStop);
+            let (mut session, mut peer, mut end) = tombstoned_session(&root, 2, ExplicitStop);
+            let record = session.record.clone();
+            let process = crate::platform::process(std::process::id())
+                .unwrap()
+                .unwrap();
+            session.identity.process_start = process.start;
+            end.identity = session.identity.clone();
+            let live = ManagementRecord::Live(session.identity.clone());
+            fs::write(&record, management::encode_record(&live).unwrap()).unwrap();
+            peer.set_read_timeout(Some(HANG)).unwrap();
+            peer.set_write_timeout(Some(HANG)).unwrap();
+            if poll {
+                assert!(super::send_program_status(&mut session, Instant::now() + HANG).unwrap());
+                assert_eq!(read_request(&mut peer), ProgramStatus);
+            }
+            peer.write_all(queued).unwrap();
+            let worker = thread::spawn(move || {
+                let stop = management::encode_client_message(&Stop).unwrap();
+                let mut sent = vec![0; stop.len()];
+                if peer.read_exact(&mut sent).is_err() {
+                    return false;
+                }
+                assert_eq!(sent, stop);
+                if wrong_run {
+                    end.identity.run_id = "run-3".into();
+                }
+                let bytes =
+                    management::encode_record(&ManagementRecord::Tombstone(end.clone())).unwrap();
+                super::private_file::publish(&record, &bytes).unwrap();
+                if !capped {
+                    let stopped = ManagementServerMessage::Stopped(end);
+                    peer.write_all(&management::encode_server_message(&stopped).unwrap())
+                        .unwrap();
+                }
+                true
+            });
+
+            let result =
+                stop_managed_sessions(std::slice::from_mut(&mut session), Duration::from_secs(5));
+            close_writes(&session.lease);
+            let sent = worker.join().unwrap();
+            let mut unread = Vec::new();
+            session.lease.read_to_end(&mut unread).unwrap();
+            let expected = if capped { busy.as_slice() } else { &[] };
+            let correct = if wrong_run {
+                result.is_err() && session.stop_failed() && session.record.exists()
+            } else {
+                matches!(&result, Ok(ids) if ids.as_slice() == ["terminal-2"]) && session.stopped()
+            };
+            if !sent || !correct || unread != expected {
+                failures.push((case, sent, result, unread.len()));
+            }
+            sibling.set_nonblocking(true).unwrap();
+            assert_eq!(
+                sibling.read(&mut [0]).unwrap_err().kind(),
+                io::ErrorKind::WouldBlock
+            );
+            assert!(!other.is_finished());
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn stop_checks_late_replies_and_remembers_noise_across_the_write() {
+        use ManagementClientMessage::{ProgramStatus, Stop};
+        use ManagementServerMessage::{Busy, Stopped};
+        use TerminationReason::{ExplicitStop, NaturalExit};
+        let root = TempDir::new();
+        let stop = |s: &mut RunningSession| stop_managed_sessions(std::slice::from_mut(s), HANG);
+        let encode = |msg| management::encode_server_message(&msg).unwrap();
+        let (mut retry, mut peer, end) = tombstoned_session(&root, 1, ExplicitStop);
+        retry.stop_sent = true;
+        peer.write_all(&encode(Stopped(end))).unwrap();
+        drop(peer);
+        let late = stop(&mut retry);
+
+        let (mut exited, mut peer, _) = tombstoned_session(&root, 2, NaturalExit);
+        peer.set_read_timeout(Some(HANG)).unwrap();
+        assert!(super::send_program_status(&mut exited, Instant::now() + HANG).unwrap());
+        assert_eq!(read_request(&mut peer), ProgramStatus);
+        peer.write_all(&[0xff; management::HEADER_BYTES]).unwrap();
+        let worker = thread::spawn(move || assert_eq!(read_request(&mut peer), Stop));
+        let noisy = stop(&mut exited);
+        worker.join().unwrap();
+
+        let (mut live, mut peer, end) = tombstoned_session(&root, 3, ExplicitStop);
+        peer.set_read_timeout(Some(HANG)).unwrap();
+        let worker = thread::spawn(move || {
+            assert_eq!(read_request(&mut peer), Stop);
+            peer.write_all(&encode(Busy)).unwrap();
+            peer.write_all(&encode(Stopped(end))).unwrap();
+        });
+        let busy = stop(&mut live);
+        worker.join().unwrap();
+        let stopped = |id: &str| Ok(vec![id.to_owned()]);
+        assert_eq!(
+            (late, noisy.is_err() && exited.is_finished(), busy),
+            (stopped("terminal-1"), true, stopped("terminal-3")),
+            "after malformed poll: {noisy:?}"
+        );
+    }
+
+    #[test]
     fn eof_probe_and_stop_never_misread_an_in_flight_program_status_reply() {
         let root = TempDir::new();
         let mut session = leased_orbit(
@@ -6825,6 +7010,80 @@ pub(crate) mod tests {
             ["terminal-1"]
         );
         other.finish();
+    }
+
+    #[test]
+    fn busy_does_not_hide_another_terminals_silent_exit() {
+        use TerminationReason::{ExplicitStop, NaturalExit};
+        let root = TempDir::new();
+        let (busy, peer, _) = tombstoned_session(&root, 1, ExplicitStop);
+        let (exit, mut quiet, _) = tombstoned_session(&root, 2, NaturalExit);
+        let noise = answer(&peer, vec![ManagementServerMessage::Busy]);
+        let end = thread::spawn(move || read_request(&mut quiet));
+        let result = stop_managed_sessions(&mut [busy, exit], Duration::from_secs(1));
+        assert_eq!(noise.join().unwrap(), [ManagementClientMessage::Stop]);
+        assert_eq!(end.join().unwrap(), ManagementClientMessage::Stop);
+        assert_eq!(result.unwrap(), ["terminal-1"]);
+    }
+
+    #[test]
+    fn stop_keeps_partial_and_silent_peers_from_hiding_other_results() {
+        use ManagementServerMessage::{Busy, Failure, Stopped};
+        let root = TempDir::new();
+        let send = |mut peer: UnixStream, result| {
+            assert_eq!(read_request(&mut peer), ManagementClientMessage::Stop);
+            let mut bytes = management::encode_server_message(&Busy).unwrap();
+            bytes.extend(management::encode_server_message(&result).unwrap());
+            peer.write_all(&bytes).unwrap();
+        };
+        let (a, first, end) = tombstoned_session(&root, 1, TerminationReason::ExplicitStop);
+        let (b, mut quiet, _) = tombstoned_session(&root, 2, TerminationReason::NaturalExit);
+        let (c, mut partial, _) = tombstoned_session(&root, 3, TerminationReason::ExplicitStop);
+        let probe = c.lease.try_clone().unwrap();
+        let worker = thread::spawn(move || {
+            assert_eq!(read_request(&mut quiet), ManagementClientMessage::Stop);
+            assert_eq!(read_request(&mut partial), ManagementClientMessage::Stop);
+            partial.write_all(&[0]).unwrap();
+            send(first, Stopped(end));
+            let until = Instant::now() + HANG;
+            while super::unread(&probe) {
+                assert!(Instant::now() < until);
+                thread::yield_now();
+            }
+            partial
+        });
+        let three = stop_managed_sessions(&mut [a, b, c], Duration::from_secs(1));
+        worker.join().unwrap();
+        let (a, first, _) = tombstoned_session(&root, 4, TerminationReason::ExplicitStop);
+        let (b, _held, _) = tombstoned_session(&root, 5, TerminationReason::ExplicitStop);
+        let code = management::FailureCode::InvalidRequest;
+        let detail = "denied".into();
+        let denial = Failure(management::Failure { code, detail });
+        let worker = thread::spawn(move || send(first, denial));
+        let two = stop_managed_sessions(&mut [a, b], Duration::from_secs(1));
+        worker.join().unwrap();
+        let rejected = two.as_ref().is_err_and(|e| e.contains("denied"));
+        assert!(three.is_ok() && rejected, "{three:?} {two:?}");
+    }
+
+    #[test]
+    fn malformed_stop_reply_uses_the_record_without_waiting_for_eof() {
+        let root = TempDir::new();
+        let (mut session, mut peer, _) =
+            tombstoned_session(&root, 1, TerminationReason::ExplicitStop);
+        peer.set_read_timeout(Some(HANG)).unwrap();
+        let worker = thread::spawn(move || {
+            assert_eq!(read_request(&mut peer), ManagementClientMessage::Stop);
+            peer.write_all(&[0xff; management::HEADER_BYTES]).unwrap();
+            peer
+        });
+        let start = Instant::now();
+        let result =
+            stop_managed_sessions(std::slice::from_mut(&mut session), SESSION_CLEANUP_TIMEOUT);
+        let elapsed = start.elapsed();
+        let _open = worker.join().unwrap();
+        assert_eq!(result.unwrap(), ["terminal-1"]);
+        assert!(elapsed < SESSION_CLEANUP_TIMEOUT, "Stop took {elapsed:?}");
     }
 
     #[test]
