@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- The installer rejects empty or dot path segments in release URLs and identifies the tag and archive filename when their versions differ (`eon-uicx2`).
 - Managed Bash now puts the packaged `eon` and `hx` first after system startup
   files run, while still honoring PATH changes in `~/.bashrc` (`eon-drxt8`).
 - When a window has 32 event subscribers and one disconnects, a new subscriber
@@ -23,6 +24,7 @@ names the old key and its replacement.
   (eon-igwnm).
 
 - When the sidebar empties, Hide returns keyboard focus to the active terminal (`eon-i9hob`).
+- The installer rejects missing archive versions before download and refuses symlink chains that loop or leave the archive (`eon-tb7ae`).
 - Eon now preserves the reason when an editor sends a long error with accented
   characters and accepts complete Neovim replies already read at the deadline (`eon-xa293`).
 - Close prompts and column close warnings now escape characters in names that

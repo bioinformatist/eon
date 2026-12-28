@@ -19,6 +19,86 @@ fn archive(entries: &[(&str, tar::EntryType, &str)]) -> Vec<u8> {
 }
 
 #[test]
+fn archive_requires_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let prefix = temp.path().join("prefix");
+    let statuses = ["eon", "eon-"].map(|stem| {
+        let url = format!("https://host/{stem}-x86_64-linux.tar.zst");
+        let error = install(&prefix, &url, &temp.path().join("missing"), false).unwrap_err();
+        error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<Failure>())
+            .map_or(1, |failure| failure.status)
+    });
+    assert_eq!(statuses, [1, 1]);
+    assert!(!prefix.exists());
+}
+
+#[test]
+fn regular_file_replaces_link_through_directory_alias() {
+    use tar::EntryType as T;
+    let entries = [
+        ("root/alias", T::Symlink, "."),
+        ("root/item", T::Symlink, "later"),
+        ("root/alias/item", T::Regular, ""),
+        ("root/later", T::Symlink, "item"),
+    ];
+    let stage = tempfile::tempdir().unwrap();
+    extract(archive(&entries).as_slice(), stage.path(), "root").unwrap();
+    assert!(!stage.path().join("root/item").is_symlink());
+    assert!(stage.path().join("root/later").is_file());
+
+    for (source, valid) in [("root/item", true), ("root/root/item", false)] {
+        let mut entries = entries[..3].to_vec();
+        entries.push(("root/root/item", T::Symlink, ".."));
+        entries.push(("root/later", T::Link, source));
+        let stage = tempfile::tempdir().unwrap();
+        let result = extract(archive(&entries).as_slice(), stage.path(), "root");
+        let later = stage.path().join("root/later");
+        if valid {
+            assert!(later.symlink_metadata().unwrap().is_file());
+        } else {
+            assert_eq!(fs::read_link(later).unwrap(), Path::new(".."));
+        }
+        assert_eq!(result.is_ok(), valid, "{source}: {result:?}");
+    }
+}
+
+#[test]
+fn extraction_checks_link_chains() {
+    use tar::EntryType as T;
+    for (target, valid) in [
+        ("d/up/d/up/file", true),
+        ("d/up/../outside", false),
+        ("d/up/link", false),
+    ] {
+        let entries = [
+            ("root/link", T::Symlink, target),
+            ("root/d/up", T::Symlink, ".."),
+            ("root/file", T::Regular, ""),
+        ];
+        let stage = tempfile::tempdir().unwrap();
+        let outside = stage.path().join("outside");
+        fs::write(&outside, "keep").unwrap();
+        let result = extract(archive(&entries).as_slice(), stage.path(), "root");
+        assert_eq!(result.is_ok(), valid, "{target}: {result:?}");
+        if valid {
+            assert!(stage.path().join("root/link").is_file());
+        }
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "keep");
+    }
+    let alias = ("root/alias", T::Symlink, ".");
+    for link in [
+        ("root/alias/link", T::Symlink, "../outside"),
+        ("root/link", T::Link, "root/d/up"),
+    ] {
+        let entries = [alias, ("root/d/up", T::Symlink, ".."), link];
+        let stage = tempfile::tempdir().unwrap();
+        assert!(extract(archive(&entries).as_slice(), stage.path(), "root").is_err());
+    }
+}
+
+#[test]
 fn extraction_rejects_escapes_and_special_files() {
     use tar::EntryType as T;
     let temp = tempfile::tempdir().unwrap();
@@ -206,6 +286,51 @@ fn checksums_reject_ambiguous_bindings_and_arguments_reject_invalid_requests() {
         ],
     ] {
         assert!(options(args.into_iter().map(Into::into)).is_err());
+    }
+}
+
+#[test]
+fn release_refuses_ambiguous_path_segments_before_download() {
+    let temp = tempfile::tempdir().unwrap();
+    let missing = temp.path().join("missing");
+    let paths = [
+        ".", "x/..", "%2e", "%2E", ".%2E", "%2e.", "%2E%2e", "", "x//y", "mirror.1",
+    ];
+    let statuses = paths.map(|path| {
+        let url = format!("https://host/v0.2.1/{path}/eon-0.2.0-x86_64-linux.tar.zst");
+        let error = install(temp.path(), &url, &missing, false).unwrap_err();
+        error
+            .get_ref()
+            .and_then(|error| error.downcast_ref::<Failure>())
+            .map_or(1, |failure| failure.status)
+    });
+    assert_eq!(statuses, [1, 1, 1, 1, 1, 1, 1, 1, 1, 14]);
+}
+
+#[test]
+fn numbered_release_matches_archive() {
+    let temp = tempfile::tempdir().unwrap();
+    let prefix = temp.path();
+    let hash = "a".repeat(64);
+    symlink(format!("versions/{hash}"), prefix.join("current")).unwrap();
+    let before = selected(prefix).unwrap();
+    for (parent, status) in [
+        ("v0.2.0", 14),
+        ("v0.2.0-rc.1", 14),
+        ("latest", 14),
+        ("v0.2.1-rc.1", 10),
+        ("v0.2.1", 10),
+    ] {
+        let url = format!("https://host/releases/download/{parent}/eon-0.2.0-x86_64-linux.tar.zst");
+        let error = install(prefix, &url, &prefix.join("missing"), false).unwrap_err();
+        let failure = error.get_ref().unwrap().downcast_ref::<Failure>().unwrap();
+        assert_eq!(selected(prefix).unwrap(), before);
+        assert_eq!(failure.status, status, "{parent}");
+        if status == 10 {
+            let message = error.to_string();
+            assert!(message.contains(parent), "{message}");
+            assert!(message.contains("eon-0.2.0-x86_64-linux.tar.zst"));
+        }
     }
 }
 

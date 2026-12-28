@@ -1,6 +1,6 @@
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env, fs,
     fs::{File, OpenOptions},
     io::{self, Read, Write},
@@ -110,6 +110,51 @@ fn extract(reader: impl Read, destination: &Path, root: &str) -> io::Result<()> 
     }
     // Consume the decoder through EOF so a truncated/compressed trailer cannot be ignored.
     io::copy(&mut archive.into_inner(), &mut io::sink())?;
+    if !fs::symlink_metadata(destination.join(root))?.is_dir() {
+        return Err(invalid(format!("unsafe archive entry: {root}")));
+    }
+    let mut links = HashMap::new();
+    let mut dirs = vec![PathBuf::from(root)];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(destination.join(&dir))? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push(dir.join(entry.file_name()));
+            } else if kind.is_symlink() {
+                links.insert(dir.join(entry.file_name()), fs::read_link(entry.path())?);
+            }
+        }
+    }
+    links
+        .keys()
+        .try_for_each(|path| resolve(path, root, &links))
+}
+
+fn resolve(path: &Path, root: &str, links: &HashMap<PathBuf, PathBuf>) -> io::Result<()> {
+    let mut resolved = PathBuf::new();
+    let mut pending: Vec<_> = path.components().rev().collect();
+    let mut hops = 0;
+    while let Some(part) = pending.pop() {
+        match part {
+            Component::Normal(name) => resolved.push(name),
+            Component::CurDir => continue,
+            Component::ParentDir if resolved != Path::new(root) => {
+                resolved.pop();
+                continue;
+            }
+            _ => return Err(invalid("symlink escapes archive root")),
+        }
+        if let Some(target) = links.get(&resolved) {
+            // Linux follows at most 40 symlinks in one pathname.
+            hops += 1;
+            if hops > 40 {
+                return Err(invalid("too many symlinks in archive link chain"));
+            }
+            resolved.pop();
+            pending.extend(target.components().rev());
+        }
+    }
     Ok(())
 }
 
@@ -378,24 +423,47 @@ fn download(url: &str, destination: &Path) -> io::Result<()> {
     }
 }
 
-fn release(url: &str) -> io::Result<(&str, &str, &str)> {
+fn release(url: &str) -> io::Result<(&str, &str, &str, &str)> {
     let (base, filename) = url
         .rsplit_once('/')
         .ok_or_else(|| invalid("expected exact HTTPS archive URL"))?;
-    if !base.starts_with("https://")
-        || base.len() <= 8
+    let name = filename.strip_prefix("eon-").unwrap_or("");
+    let version = name.strip_suffix("-x86_64-linux.tar.zst").unwrap_or("");
+    let address = base.strip_prefix("https://").unwrap_or("");
+    if address.is_empty()
+        || address.split('/').skip(1).any(|segment| {
+            matches!(
+                segment.to_ascii_lowercase().as_str(),
+                "" | "." | ".." | "%2e" | ".%2e" | "%2e." | "%2e%2e"
+            )
+        })
         || url.chars().any(|c| c.is_control() || c == '?' || c == '#')
         || !filename
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
-        || !filename.starts_with("eon-")
-        || !filename.ends_with("-x86_64-linux.tar.zst")
+        || version.is_empty()
     {
         return Err(invalid(
             "expected pinned HTTPS eon-<version>-x86_64-linux.tar.zst URL",
         ));
+    } else if let Some((_, tag)) = address.rsplit_once('/')
+        && let Some(tag) = tag.strip_prefix('v')
+        && let Some(number) = tag.split('-').next()
+        && number.split('.').count() == 3
+        && number
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+        && filename != format!("eon-{number}-x86_64-linux.tar.zst")
+    {
+        return Err(failure(
+            10,
+            invalid(format!(
+                "release tag v{tag} and archive filename {filename} specify different versions; current unchanged"
+            )),
+        ));
     }
-    Ok((base, filename, filename.strip_suffix(".tar.zst").unwrap()))
+    let root = filename.strip_suffix(".tar.zst").unwrap();
+    Ok((base, filename, root, version))
 }
 
 fn checksum(text: &str, filename: &str) -> io::Result<String> {
@@ -429,7 +497,7 @@ fn open_record(path: &Path) -> Option<(File, fs::Metadata)> {
 }
 
 fn install(prefix: &Path, url: &str, signers: &Path, dry_run: bool) -> io::Result<()> {
-    let (base, filename, root) = release(url)?;
+    let (base, filename, root, expected) = release(url)?;
     let invalid_signers = || {
         failure(
             14,
@@ -541,11 +609,6 @@ fn install(prefix: &Path, url: &str, signers: &Path, dry_run: bool) -> io::Resul
         Err(error) if error.kind() == io::ErrorKind::NotFound => false,
         Err(error) => return Err(error),
     };
-    let expected = root
-        .strip_prefix("eon-")
-        .unwrap()
-        .strip_suffix("-x86_64-linux")
-        .unwrap();
     if !present {
         let staging = tempfile::Builder::new()
             .prefix(".eon-stage-")
