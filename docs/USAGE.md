@@ -1582,7 +1582,7 @@ line points agents to `eon --skill`.
 | `eon tab move left\|right [--json]` | Move the active tab, or the calling terminal's tab, one position |
 | `eon pane create [--json] [--no-focus] [--tab TAB]` | Create a pane in the active tab's selected column, or in the calling pane's column; with `--no-focus`, the tab's selected pane and any shown popup stay as they are. With `--tab TAB`, the pane goes to tab TAB of the same session instead, and the active tab stays as it is. The JSON reply names the new pane and its tab in `created`, as `{"tab": "tN", "pane": "pN"}` |
 | `eon pane create [--json] [--no-focus] [--tab TAB] -- COMMAND...` | From an Eon terminal, run COMMAND exactly as given (no shell) in a new pane of the caller's column, or of tab TAB, at that tab's directory, with `--no-focus` and `created` as above; refused with exit 1 outside an Eon terminal |
-| `eon edit [--json] -- FILE` | Open FILE in the configured editor: packaged Helix and selected Neovim use the tab's Editor popup by default, retaining loaded buffers and unsaved edits (Neovim works without Helix too); `[editor] open_in = "pane"`, other editors, directories, disabled Editor and an existing Editor without Eon's listener use a new pane placed as `pane create` places it; JSON names Editor in the tab's `selected_popup`, or the new pane in `created` |
+| `eon edit [--json] -- FILE` | Open FILE in the configured editor: packaged Helix and selected Neovim use the tab's Editor popup by default, retaining loaded buffers and unsaved edits (Neovim works without Helix too); `[editor] open_in = "pane"`, other editors, directories, disabled Editor and an existing Editor without Eon's listener use a new pane placed as `pane create` places it. JSON names Editor in `edited_popup` or the new pane in `created` |
 | `eon pane close PANE [--yes] [--json]` | Close a named pane in the addressed session. Busy closes ask first. Closing a background pane leaves the active tab, selection and shown popup alone. When the last pane closes, the tab closes if its remaining popups are idle, or shows its most recently shown busy popup. Closing the final tab this way quits the window or closes its session while others remain |
 | `eon column close PANE --yes [--json]` | Close the column (Stack) holding PANE. Without `--yes`, list every terminal it would stop and fail `not-confirmed` (exit 1); never reads stdin. A changed scope fails `close-changed` (exit 1) and stops nothing |
 | `eon pane move up\|down [--json]` | Move the selected pane, or the calling pane, one position within its column |
@@ -1689,8 +1689,8 @@ names the invoked build, not a lifetime.
 `terminal`, `run`, `origin_build`, `management_version`, `record_generation`,
 `orbs` and `orbf`. When `state` is not `live` (`incompatible`, `unreachable`,
 or `corrupt`), both `terminals` and `terminal_inventory` are `null` (unknown,
-not empty). An `unreachable` window did not answer within one second and may
-just be busy. Launch facts that are unknown after recovery are null; they
+not empty). A window can be `unreachable` if it refuses inspection while busy
+or takes over a second to reply. Unknown launch facts after recovery are null. They
 are not replaced with the current assembly's values. Full in-place Update
 remains planned.
 Full-Eon windows keep those build facts and their optional active launcher
@@ -1780,6 +1780,12 @@ Each tab's `selected_popup` names its shown popup, null when hidden; for an
 inactive tab it is the retained popup selection. `selected_pane` and popup
 `chosen` retain selection state and do not establish actual keyboard focus.
 These are reported facts, not a synchronous compositor query.
+
+For a popup edit, `eon edit --json` names Editor in the top-level
+`edited_popup` field. If you bring another popup to the front while Editor
+opens the file, that popup stays in front and the tab's `selected_popup`
+names it. A request without a caller can report the wrong Editor if you
+switch tabs during the request.
 
 In session JSON and action replies, each pane and popup has `attention`: null
 without attention, otherwise an object with `state`, `app`, `name`, `kind`,

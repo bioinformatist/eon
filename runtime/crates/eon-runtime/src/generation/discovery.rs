@@ -205,7 +205,7 @@ fn scan_namespace(
         if let [owner] = scan.owners.as_slice()
             && let Some(origin) = &scan.origin
             && origin != owner
-            && scan.failures.iter().any(|(_, e)| e.kind == Unreachable)
+            && let Some((_, error)) = scan.failures.iter().find(|(_, e)| e.kind == Unreachable)
         {
             let label = |id: &str| {
                 namespace.window_id().map_or_else(
@@ -213,8 +213,13 @@ fn scan_namespace(
                     |window| format!("{window} (generation {id})"),
                 )
             };
+            let reason = if error.busy_refusal {
+                format!(": {}", error.detail)
+            } else {
+                ", which did not answer".into()
+            };
             return Err(format!(
-                "Eon window {} validates the caller, but its Orbit log names Eon window {}, which did not answer; no action sent",
+                "Eon window {} validates the caller, but its Orbit log names Eon window {}{reason}; no action sent",
                 label(owner),
                 label(origin)
             ));
@@ -392,23 +397,24 @@ pub(crate) fn resolve_or_route_window_generation(
             window: window.clone(),
         })
     };
-    let classify = |kind, dispatched| {
+    let classify = |error: &EndpointFailure| {
         if let ResolutionPolicy::Subscription(lost) = policy {
             lost.set(
-                matches!(kind, Unreachable | Dead | Denied | Starting)
-                    || (dispatched && kind != Incompatible),
+                !error.busy_refusal
+                    && (matches!(error.kind, Unreachable | Dead | Denied | Starting)
+                        || (error.dispatched && error.kind != Incompatible)),
             );
         }
     };
     let failed = |id: &str, error: EndpointFailure| {
-        classify(error.kind, error.dispatched);
+        classify(&error);
         let tail = advice(error.kind, false);
         unavail(format!("Eon window {}: {}{tail}", label(id), error.detail))
     };
     let unavailable = |id: &str, detail: String| failed(id, corrupt(detail));
     let code = |r, w| if reload { r } else { w };
     let refused = |id: &str, error: EndpointFailure| {
-        classify(error.kind, error.dispatched);
+        classify(&error);
         if error.kind == Incompatible
             && let Some(version) = live_legacy_protocol(error.protocol)
         {
@@ -527,7 +533,9 @@ pub(crate) fn resolve_or_route_window_generation(
                 && scan.origin.is_none()
                 && Instant::now() >= deadline
             {
-                classify(Unreachable, false);
+                if let ResolutionPolicy::Subscription(lost) = policy {
+                    lost.set(true);
+                }
                 return Err(unavail(
                     "caller discovery exceeded the supervisor inspection deadline; no action sent"
                         .into(),
@@ -638,9 +646,10 @@ fn validates_caller(
     match send_action_from_until(socket, Some(caller.into()), action, deadline)? {
         ControlResponse::Workspace(Response::Snapshot(_)) => Ok(true),
         ControlResponse::Workspace(Response::Failure(e)) if e.code == "unknown-caller" => Ok(false),
-        ControlResponse::Workspace(Response::Failure(Failure { code, detail })) => Err(corrupt(
-            format!("supervisor rejected caller inspection: {code}: {detail}"),
-        )),
+        ControlResponse::Workspace(Response::Failure(Failure { code, detail })) => {
+            let detail = format!("supervisor rejected caller inspection: {code}: {detail}");
+            Err(EndpointFailure::inspection_refusal(&code, true, detail))
+        }
         _ => Err(corrupt(
             "supervisor returned the wrong result for caller inspection",
         )),

@@ -1818,7 +1818,9 @@ shorter `EON_RUNTIME_DIR`.
 `[editor] command`. The default `["hx"]` is Eon's packaged Helix. With
 `open_in = "popup"` (the default), it opens in the tab's Editor popup: an existing
 editor receives the file as a buffer and retains its other buffers and unsaved
-edits; otherwise Editor starts with the file. Editor shows in place of Files.
+edits. Otherwise Editor starts with the file. Editor shows in place of Files
+unless another popup comes to the front while the live Editor opens the file.
+In that case the other popup stays in front.
 `FILE:LINE[:COL]` works as in Helix, with an existing literal filename taking
 priority. Set `open_in = "pane"` to open a new pane instead.
 

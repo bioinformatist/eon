@@ -605,6 +605,12 @@ fn default_generation(
     }
     let ids: Vec<_> = records.iter().map(|record| record.id.clone()).collect();
     if let Some(preferred) = preferred_window_generation(default, &current, &ids).unwrap_or(None) {
+        if let Some(record) = records
+            .iter()
+            .find(|record| record.id == preferred && record.busy_refusal)
+        {
+            return Err(unavailable(record.detail.clone()));
+        }
         return Ok(preferred.to_owned());
     }
     Err(cli_failure(
@@ -1513,6 +1519,14 @@ pub(super) fn list_windows(inputs: &Inputs, json: bool) -> Result<i32, String> {
         .filter(|window| !window.record.stop.available)
     {
         if window.record.state == "unreachable" {
+            if window.record.busy_refusal {
+                output.push_str(&format!(
+                    "{}: {}. Try again.\n",
+                    window.short_id.escape_debug(),
+                    crate::workspace::inline_text(&window.record.detail)
+                ));
+                continue;
+            }
             output.push_str(&format!(
                 "{} did not answer within one second. Try again.\n",
                 window.short_id.escape_debug()
@@ -1552,6 +1566,10 @@ mod tests {
         let mut runtime = fixture_runtime_reply(id, ((id, id), Some("test"), true, true, false));
         if case == "legacy" {
             runtime[4..6].copy_from_slice(&51_u16.to_le_bytes());
+        }
+        if case.starts_with("busy") {
+            let refusal = crate::control::failure("supervisor-unavailable", "full\nqueue");
+            runtime = encode_lifecycle_response(&LifecycleResponse::Failure(refusal)).unwrap();
         }
         let mut snapshot = crate::workspace::tests::one_terminal_set().snapshot();
         snapshot.generation = id.into();
@@ -1594,6 +1612,16 @@ mod tests {
                             case.starts_with("slow") || (case == "independent" && probes == 2),
                         )
                     }
+                    Action::Workspace(WorkspaceAction::Inspect)
+                        if probes == 1
+                            && matches!(case, "supervisor-unavailable" | "stop-incomplete") =>
+                    {
+                        let refusal = crate::control::failure(case, "try again");
+                        stream
+                            .write_all(&encode_response(&Response::Failure(refusal)).unwrap())
+                            .unwrap();
+                        continue;
+                    }
                     Action::Workspace(WorkspaceAction::Inspect) => (&snapshot, false),
                     Action::CreateColumn if case == "exact" => (&snapshot, true),
                     other => panic!("unexpected request {other:?}"),
@@ -1622,7 +1650,16 @@ mod tests {
         use std::time::{Duration, Instant};
         let inputs = crate::fixtures::inputs();
         let base = base_runtime_directory("eon");
-        if matches!(case, "ls" | "human") {
+        if case == "busy-attach" {
+            assert_eq!(super::attach_window(&inputs, None).unwrap(), 4);
+            return;
+        }
+        if case == "busy-stop" {
+            let id = OsStr::new(super::DEFAULT_WINDOW);
+            assert_eq!(super::stop_window(&inputs, id, None, true).unwrap(), 1);
+            return;
+        }
+        if matches!(case, "ls" | "human" | "busy") {
             assert_eq!(super::list_windows(&inputs, case == "ls").unwrap(), 0);
             return;
         }
@@ -1636,7 +1673,7 @@ mod tests {
             return;
         }
         let window = match case {
-            "exact" => Some(format!("w-{OWNER}")),
+            "exact" | "busy-subscribe" => Some(format!("w-{OWNER}")),
             "independent" => Some("w-abcd1234".into()),
             _ => None,
         };
@@ -1652,7 +1689,25 @@ mod tests {
             deadline: Some(Instant::now() + Duration::from_secs(seconds)),
             ..Default::default()
         };
+        if case == "busy-subscribe" {
+            let lost = std::cell::Cell::new(false);
+            let policy = super::ResolutionPolicy::Subscription(&lost);
+            let error = super::resolve_or_route_window_generation(&inputs, target, caller, policy)
+                .err()
+                .unwrap();
+            assert_eq!(error.code, "supervisor-unavailable");
+            assert!(error.detail.contains("full\nqueue"), "{error:?}");
+            assert!(!lost.get(), "explicit refusal classified as transport loss");
+            return;
+        }
         let result = resolve_workspace(&inputs, target, caller);
+        if case == "conflict-busy" {
+            let error = result.err().unwrap();
+            assert!(error.detail.contains("full\nqueue"), "{error:?}");
+            assert!(!error.detail.contains("did not answer"));
+            assert!(error.detail.contains("no action sent"));
+            return;
+        }
         if matches!(case, "dead" | "stale") {
             let error = result.err().unwrap();
             assert_eq!(error.code, "unknown-caller");
@@ -1717,6 +1772,13 @@ mod tests {
             "stale",
             "legacy",
             "human",
+            "busy",
+            "busy-subscribe",
+            "busy-attach",
+            "busy-stop",
+            "conflict-busy",
+            "supervisor-unavailable",
+            "stop-incomplete",
         ] {
             let base = crate::test_support::TempDir::private();
             let root = if case == "independent" {
@@ -1725,7 +1787,7 @@ mod tests {
                 base.clone()
             };
             let origin = match case {
-                "conflict-first" | "stale" => Some(FIRST),
+                "conflict-first" | "conflict-busy" | "stale" => Some(FIRST),
                 "conflict-last" => Some(LAST),
                 "slow-origin" | "dead" | "legacy" => Some(OWNER),
                 _ => None,
@@ -1742,7 +1804,8 @@ mod tests {
                     case,
                     "before" | "conflict-first" | "slow-second" | "slow-origin"
                 ))
-            .then(|| discovery_peer(&base, FIRST, "silent"));
+            .then(|| discovery_peer(&base, FIRST, "silent"))
+            .or_else(|| (case == "conflict-busy").then(|| discovery_peer(&base, FIRST, "busy")));
             let last = (listing
                 || matches!(
                     case,
@@ -1767,6 +1830,19 @@ mod tests {
                 stop();
             }
             let out = String::from_utf8_lossy(&output.stdout);
+            if case == "busy-stop"
+                && (!out.contains(r#""results":["#) || !out.contains(r#""code":"stop-failed""#))
+            {
+                failures.push(format!("{case}: {output:?}"));
+            }
+            if case == "busy"
+                && (!out.contains("no (busy)")
+                    || !out.contains(r"full\nqueue")
+                    || !out.contains("Try again")
+                    || out.contains("did not answer"))
+            {
+                failures.push(format!("{case}: {output:?}"));
+            }
             if !output.status.success()
                 || (case == "human"
                     && (!out.contains("did not answer within one second")
@@ -1830,6 +1906,37 @@ mod tests {
                 .join(current.file_name().unwrap());
             assert!(super::socket_path_fits(&current));
             assert_eq!(super::socket_path_fits(&legacy), legacy_fits);
+        }
+    }
+
+    #[test]
+    fn default_selection_only_reports_a_busy_preferred_generation() {
+        let inputs = crate::fixtures::inputs();
+        let current = super::current_generation(&inputs).unwrap();
+        for (preferred, other) in [("busy", "healthy"), ("healthy", "busy")] {
+            let base = crate::test_support::TempDir::private();
+            let peers = [(current.as_str(), preferred), (FIRST, other)].map(|(id, case)| {
+                let stop = discovery_peer(&base, id, case);
+                crate::generation::Identity::initial(id, id, None)
+                    .publish(&base.join("generations").join(id))
+                    .unwrap();
+                stop
+            });
+            let selected = super::default_generation(
+                &inputs,
+                &base,
+                super::InventoryInspection::workspace(None),
+            );
+            for stop in peers {
+                stop();
+            }
+            if preferred == "busy" {
+                let error = selected.unwrap_err();
+                assert_eq!(error.code, "supervisor-unavailable");
+                assert!(error.detail.contains("full\nqueue"), "{error:?}");
+            } else {
+                assert_eq!(selected.unwrap(), current);
+            }
         }
     }
 

@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- A late Editor reply leaves a newer popup running in front, and `eon edit --json` names the Editor popup in `edited_popup` (eon-gkt87).
+- Eon reports when a window is busy or stopping instead of marking it as corrupt (eon-jl7gj).
 - Action needed: On macOS, `eon session registry set-aside` now refuses group-writable
   state directories, so if yours is private, set `dir` to the reported directory
   and run `chmod go-w "$dir"` (`eon-sqxeh`).

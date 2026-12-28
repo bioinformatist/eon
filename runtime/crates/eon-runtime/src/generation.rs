@@ -495,6 +495,7 @@ pub(super) struct GenerationRecord {
     terminals: Option<KnownTerminals>,
     kind: &'static str,
     pub(super) state: &'static str,
+    pub(super) busy_refusal: bool,
     pub(super) runtime: PathBuf,
     pub(super) name: Option<String>,
     started_at: Option<u64>,
@@ -964,6 +965,7 @@ fn inspect_generation(
                 }),
                 kind,
                 state: "live",
+                busy_refusal: false,
                 name: info.name,
                 started_at: Some(info.started_at),
                 eon_version: Some(info.eon_version),
@@ -1086,6 +1088,7 @@ fn failed_generation(
         terminals: None,
         kind,
         state,
+        busy_refusal: error.busy_refusal,
         runtime,
         name: None,
         started_at: None,
@@ -1275,6 +1278,7 @@ pub(super) fn window_cells(record: &GenerationRecord, current_components: &str) 
         }
         "live" => "no",
         "incompatible" => "no (other EONW)",
+        "unreachable" if record.busy_refusal => "no (busy)",
         "unreachable" => "no (not answering)",
         _ => "no (corrupt)",
     };

@@ -111,7 +111,9 @@ session elsewhere, because providers lock an open session.
 When asked to open a file for the person, run `eon edit --json -- FILE` to open
 the file in the person's configured editor in your tab. Packaged Helix and
 selected Neovim use Editor by default, retaining loaded buffers and unsaved
-edits and showing in place of Files; read its ID from that tab's selected_popup.
+edits. Read Editor's ID from the top-level `edited_popup` field. If another
+popup came to the front during the edit, it stays there and the tab's
+`selected_popup` names it.
 Neovim also works without packaged Helix. Other editors, directories, a disabled
 Editor, an existing Editor without Eon's listener, and [editor] open_in = "pane"
 use a new pane named in created. Neovim FILE:LINE[:COL] uses one-based byte

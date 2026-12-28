@@ -65,6 +65,7 @@ pub(super) enum EndpointFailureKind {
 pub(super) struct EndpointFailure {
     pub(super) kind: EndpointFailureKind,
     pub(super) detail: String,
+    pub(super) busy_refusal: bool,
     /// The EONW version an incompatible supervisor reported, when it did.
     pub(super) protocol: Option<u16>,
     /// Whether the whole request was written before the failure, so the
@@ -77,9 +78,20 @@ impl EndpointFailure {
         Self {
             kind,
             detail: detail.into(),
+            busy_refusal: false,
             protocol: None,
             dispatched: false,
         }
+    }
+
+    pub(super) fn inspection_refusal(code: &str, workspace: bool, detail: String) -> Self {
+        if code == "supervisor-unavailable" || (workspace && code == "stop-incomplete") {
+            return Self {
+                busy_refusal: true,
+                ..Self::new(EndpointFailureKind::Unreachable, detail)
+            };
+        }
+        Self::new(EndpointFailureKind::Corrupt, detail)
     }
 
     fn incompatible(protocol: u16, detail: String) -> Self {
@@ -544,12 +556,14 @@ fn runtime_response(response: ControlResponse) -> Result<Runtime, EndpointFailur
             ))
         }
         ControlResponse::Lifecycle(LifecycleResponse::Failure(failure)) => {
-            Err(EndpointFailure::new(
-                EndpointFailureKind::Corrupt,
-                format!(
-                    "supervisor rejected generation inspection: {}",
-                    failure.detail
-                ),
+            let detail = format!(
+                "supervisor rejected generation inspection: {}",
+                failure.detail
+            );
+            Err(EndpointFailure::inspection_refusal(
+                &failure.code,
+                false,
+                detail,
             ))
         }
         _ => Err(EndpointFailure::new(
@@ -616,17 +630,23 @@ pub(super) fn probe_launch_mode(socket: &Path) -> Result<LaunchMode, EndpointFai
         {
             Ok(LaunchMode::Terminal)
         }
-        ControlResponse::Workspace(Response::Failure(failure)) => Err(EndpointFailure::new(
-            if failure.code == "unsupported-version" {
-                EndpointFailureKind::Incompatible
-            } else {
-                EndpointFailureKind::Corrupt
-            },
-            format!(
+        ControlResponse::Workspace(Response::Failure(failure)) => {
+            let detail = format!(
                 "supervisor rejected launch-mode inspection: {}",
                 failure.detail
-            ),
-        )),
+            );
+            if failure.code == "unsupported-version" {
+                return Err(EndpointFailure::new(
+                    EndpointFailureKind::Incompatible,
+                    detail,
+                ));
+            }
+            Err(EndpointFailure::inspection_refusal(
+                &failure.code,
+                true,
+                detail,
+            ))
+        }
         ControlResponse::Workspace(
             Response::Ended(_)
             | Response::Confirm(_)
@@ -2171,6 +2191,36 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn launch_mode_probe_distinguishes_busy_windows_from_broken_replies() {
+        use super::EndpointFailureKind::{Corrupt, Unreachable};
+        use rustix::event::{PollFd, PollFlags, poll};
+        let root = crate::test_support::TempDir::new();
+        let socket = root.join("eon.sock");
+        let listener = crate::generation::tests::bind_private_socket(&socket);
+        for (code, detail, expected) in [
+            ("unexpected", "bad answer", Corrupt),
+            ("stop-incomplete", "window is stopping", Unreachable),
+            ("supervisor-unavailable", "too many replies", Unreachable),
+        ] {
+            let error = thread::scope(|scope| {
+                scope.spawn(|| {
+                    let mut fds = [PollFd::new(&listener, PollFlags::IN)];
+                    let timeout = super::poll_timeout(super::CONTROL_TIMEOUT);
+                    assert_eq!(poll(&mut fds, Some(&timeout)).unwrap(), 1);
+                    let (stream, _) = listener.accept().unwrap();
+                    let client = super::read_client(stream).unwrap();
+                    assert!(client.incoming.is_ok());
+                    let reply = Response::Failure(super::failure(code, detail));
+                    super::complete(client.stream, CR::Workspace(reply));
+                });
+                super::probe_launch_mode(&socket).unwrap_err()
+            });
+            assert!(error.detail.contains(detail), "{error:?}");
+            assert_eq!(error.kind, expected, "{code}");
+        }
+    }
+
+    #[test]
     fn pending_reply_saturation_refuses_cleanly_and_disconnects_clear() {
         use super::ClientKey::{Caller, Peer};
         use eon_workspace_protocol::stop::{self, Reply as SR};
@@ -2195,6 +2245,12 @@ pub(super) mod tests {
                 let r = read_response(p, lc, dl(), Instant::now).unwrap();
                 let ok = matches!(&r, CR::Workspace(Response::Failure(f)) | CR::Lifecycle(LR::Failure(f)) if f.code == "supervisor-unavailable");
                 assert!(ok, "{r:?}");
+                if let CR::Lifecycle(LR::Failure(f)) = &r {
+                    let detail = f.detail.clone();
+                    let error = super::runtime_response(r).unwrap_err();
+                    assert!(error.detail.contains(&detail), "{error:?}");
+                    assert_eq!(error.kind, super::EndpointFailureKind::Unreachable);
+                }
             }
         };
         let send_stop = |reply: SR, sd| {

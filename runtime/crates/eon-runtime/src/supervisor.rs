@@ -324,7 +324,7 @@ pub(super) fn launch_current(
             let runtime = namespace.lifetime(&generation)?;
             let socket = runtime.join("eon.sock");
             reason = Some("supervisor inspection failed");
-            match probe_supervisor(inputs, &socket, &generation) {
+            let probe_error = match probe_supervisor(inputs, &socket, &generation) {
                 Ok((active_mode, supervisor)) => {
                     missing_deadline = None;
                     reason = None;
@@ -359,9 +359,9 @@ pub(super) fn launch_current(
                         Err(_) => return Err(presentation_error),
                     }
                 }
-                Err(error) if retryable_probe(&error) => {}
+                Err(error) if retryable_probe(&error) => error,
                 Err(error) => return Err(error.detail),
-            }
+            };
             // A live supervisor holds its lifecycle lock for its whole life, so
             // re-probe a busy or starting one rather than wait for the lock.
             reason = Some("supervisor lifecycle lock failed");
@@ -371,6 +371,9 @@ pub(super) fn launch_current(
                 });
                 if Instant::now() >= *deadline {
                     reason = Some("supervisor lifecycle wait expired");
+                    if probe_error.busy_refusal {
+                        return Err(probe_error.detail);
+                    }
                     return Err(format!(
                         "timed out waiting for Eon supervisor lifecycle {}",
                         lifecycle_lock_path.display()
@@ -7681,7 +7684,7 @@ mod tests {
             &super::LaunchOptions::default(),
         );
         fs::write(root.join("launch-result"), format!("{result:?}")).unwrap();
-        if matches!(case.as_str(), "inspection" | "expiration") {
+        if matches!(case.as_str(), "inspection" | "expiration" | "overloaded") {
             let window = crate::report::diagnostic_window(&inputs, true);
             let facts = crate::report::report_facts(&inputs, window);
             let tail = facts.log.map(|(_, tail)| tail).unwrap_or_default();
@@ -7703,6 +7706,7 @@ mod tests {
         for (case, expected, reason) in [
             ("inspection", "inspection: private", "inspection failed"),
             ("expiration", "timed out waiting", "lifecycle wait expired"),
+            ("overloaded", "private-peer", "lifecycle wait expired"),
             ("reuse", "Ok(0)", ""),
             ("refusal", "already has a live Eon supervisor", ""),
             ("present", "cannot present", "presentation failed"),
@@ -7789,7 +7793,11 @@ mod tests {
                         encode_lifecycle_response(&LifecycleResponse::Runtime(status.clone()))
                     } else {
                         encode_lifecycle_response(&LifecycleResponse::Failure(super::failure(
-                            "fixture",
+                            if case == "overloaded" {
+                                "supervisor-unavailable"
+                            } else {
+                                "fixture"
+                            },
                             "private-peer",
                         )))
                     };
@@ -7813,7 +7821,11 @@ mod tests {
                 assert!(!raw.contains("private-peer") && !raw.contains("supervisor started"));
                 if !live {
                     let report = fs::read_to_string(root.join("report-result")).unwrap();
-                    assert_eq!(report, raw);
+                    if case == "overloaded" {
+                        assert_eq!(report, "existing supervisor log\n");
+                    } else {
+                        assert_eq!(report, raw);
+                    }
                 }
             }
         }
@@ -15100,7 +15112,6 @@ rows = 30
 
     #[test]
     fn hung_editor_reuse_does_not_stall_window_actions_and_serializes_same_editor() {
-        use crate::cli::send_control;
         use crate::editor::ListenerKind::Neovim;
         use WorkspaceAction::{FocusId, Inspect, NewWorkspace, SwitchWorkspace};
         use eon_workspace_protocol::v52 as p;
@@ -15218,34 +15229,20 @@ rows = 30
             assert_eq!(e.code, "editor-unresponsive");
             assert!(e.detail.contains("may be waiting for input"));
             req("hide2", toggle());
-            let res = crate::generation::ResolvedWorkspace {
-                generation: ADMISSION_GENERATION.into(),
-                window: None,
-                label: "default".into(),
-                shown: "default".into(),
-                socket: eon_sock.clone(),
-            };
+            let socket = eon_sock.clone();
             let edit2 = std::thread::spawn(move || {
-                let mut out = String::new();
-                let act = edit(b"/first.rs");
-                let rc = send_control(&res, None, act, None, (true, false), |s| {
-                    out = s;
-                    Ok(())
-                });
-                assert_eq!(rc.unwrap(), 0);
-                out
+                crate::workspace::tests::edit_json(socket, edit(b"/first.rs"))
             });
             ready_rx.recv_timeout(t5).unwrap();
             let edit3 = send("edit-3", edit(b"/second.rs"));
             req("sync", Action::Workspace(Inspect));
             req("sw-t2", Action::Workspace(FocusId("t2".into())));
             go_tx.send(()).unwrap();
-            let out2 = edit2.join().unwrap();
-            let j: serde_json::Value = serde_json::from_str(&out2).unwrap();
+            let j = edit2.join().unwrap();
             let t = &j["tabs"];
             assert!(j["session"] == "s1" && j["active_tab"] == "t2");
             assert!(t[0]["selected_popup"] == pop.as_str() && t[1]["selected_popup"].is_null());
-            assert!(j.get("created").is_none(), "CLI reported created: {out2}");
+            assert!(j.get("created").is_none(), "CLI reported created: {j}");
             req("sw-t1", Action::Workspace(FocusId("t1".into())));
             req("hide3", toggle());
             let workspace = p::WorkspaceTarget::LocalId("s2".into());

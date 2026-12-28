@@ -1823,6 +1823,10 @@ names its socket. CLI JSON names a session `session` and a terminal
 
 ## EON-C10 — Typed workspace control
 
+- Amended on 2026-12-28 (approved by eon-desk) by `eon-gkt87`. A late
+  Editor reply preserves a newer popup. The edit reply distinguishes the
+  Editor that received the file from the popup in front.
+
 - Amended on 2026-12-11 (approved by eon-desk (recorded on the bead)) by `eon-laoe4`: an `eon edit` request never reloads a buffer itself, and the
   editor's own focus reload may refresh an unmodified buffer whose file changed
   on disk. Unsaved buffers are never touched.
@@ -2400,10 +2404,16 @@ names its socket. CLI JSON names a session `session` and a terminal
     changes. A live Editor without an owned marker uses the ordinary pane route;
     an invalid marker fails with editor-unavailable rather than permitting fallback.
 
-    On the popup route, Editor shows: when its editor is live, FILE opens there
-    through its private socket, preserving unsaved buffers, and the request never
-    reloads an already-loaded target buffer itself; otherwise a fresh Editor
-    popup starts with FILE. The editor's own focus reload may refresh an
+    On the popup route, FILE opens in the live Editor through its private
+    socket, preserving unsaved buffers, and the request never reloads an
+    already-loaded target buffer itself. Without a live Editor, a fresh Editor
+    popup opens in front with FILE. When a live Editor is used, Eon remembers
+    the popup that the target tab shows at the start of the request, if any. On
+    success, Editor comes to the front if that tab shows no popup, still shows
+    the same one or already shows Editor, replacing another popup as usual. If
+    a different popup other than Editor is now in front, including when none
+    was shown at the start, that popup stays in front and keeps running, and
+    Editor holds FILE behind it. The editor's own focus reload may refresh an
     unmodified buffer whose file changed on disk; it never touches unsaved
     buffers. Reopening the same file selects its existing buffer. Different files
     open as separate buffers. Unmodified buffers follow the editor's native
@@ -2443,9 +2453,10 @@ names its socket. CLI JSON names a session `session` and a terminal
     would for the same caller, with the tab directory as its working directory.
     The pane runs the configured editor argv with FILE's absolute path appended
     as its last argument, preserving raw Unix bytes. The result names the popup
-    or pane that shows FILE. Editor argv and sockets are runtime policy and do
-    not cross EONW. The current EONW protocol distinguishes this edit result
-    from earlier builds that assume pane creation.
+    or pane that holds FILE, even when another popup is in front of Editor.
+    Editor argv and sockets are runtime policy and do not cross EONW. The
+    current EONW protocol distinguishes this edit result from earlier builds
+    that assume pane creation.
   - `eon pane create [--json] -- COMMAND [ARGS...]`, run from an Eon terminal,
     opens a new pane exactly where `pane create` would for that caller, with
     the tab directory as its working directory, running COMMAND and its
@@ -2519,12 +2530,20 @@ names its socket. CLI JSON names a session `session` and a terminal
     and its one pane, with `pane` null for a bare `tab create`, whose pending
     tab has no pane until its pick. An `edit` that opens or reuses the Editor
     popup starts no pane and omits `created`.
-    In the workspace snapshot, the target tab's `selected_popup`
-    names the Editor popup. A pick (`tab directory` on a pending tab) and
+    Every successful `edit --json` on the popup route includes the top-level
+    string `edited_popup`, the ID (`uN`) of the Editor that received FILE. A
+    pane edit omits `edited_popup` and reports `created` as above. For a popup
+    edit, the target tab's `selected_popup` names the popup that is really in
+    front. It equals `edited_popup` unless a different popup stayed in front.
+    Only when the two differ does the human reply add a line that names Editor,
+    its tab and the popup in front of it. A request that names no caller does
+    not pin its tab. If the person switches tabs before it ends, the reply can
+    name the Editor of another tab.
+    A pick (`tab directory` on a pending tab) and
     `popup hide` of a pending tab's pair start that tab's first pane without
     reporting it in `created`. No other session reply carries `created` except
     `session new`, whose `created` is its `sN`, and the human output is
-    unchanged.
+    unchanged except for the covered Editor case above.
   - `eon tab directory TAB [--json] -- DIRECTORY` on a pending tab is a pick:
     it commits exactly as a pair pick does (EON-C18).
   - `eon tab switch TAB [--json]` makes live tab TAB the active tab of the
@@ -2967,9 +2986,10 @@ names its socket. CLI JSON names a session `session` and a terminal
   recorded in the diagnostic log. Only after its process exits does the
   next invocation start a fresh instance at the tab directory.
   In Files, Yazi's edit opener runs `eon edit`, so Enter on a text file opens it
-  as `eon edit` does, by default in the tab's Editor popup, which then shows in
-  place of Files. Enter
-  on a folder enters it, and other file types keep Yazi's default openers. For
+  as `eon edit` does, by default in the tab's Editor popup. Editor shows in
+  place of Files unless another popup comes to the front while the live Editor
+  opens the file. In that case the other popup stays in front.
+  Enter on a folder enters it, and other file types keep Yazi's default openers. For
   Git and other keep-alive popups except Files and Editor, retargeting changes
   no process until the next invocation, which stops the exact old terminal before starting
   a fresh one at the new directory. A stop failure preserves the old instance;

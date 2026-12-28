@@ -102,6 +102,7 @@ pub(crate) struct EditReuse {
     pub(crate) workspace: String,
     pub(crate) tab: String,
     pub(crate) popup: String,
+    selected_popup: Option<String>,
     pub(crate) endpoint: PathBuf,
     pub(crate) file: PathBuf,
     pub(crate) kind: super::editor::ListenerKind,
@@ -1078,6 +1079,7 @@ impl WorkspaceSet {
                     workspace: workspace.id.clone(),
                     tab: workspace.tabs[target].id.clone(),
                     popup: popup.id,
+                    selected_popup: workspace.tabs[target].selected_popup.clone(),
                     endpoint: popup.session.endpoint,
                     file,
                     kind,
@@ -1137,6 +1139,12 @@ impl WorkspaceSet {
             .ok_or_else(miss)?;
         if !ws.tabs[target].popups.iter().any(|p| p.id == r.popup) {
             return Err(miss());
+        }
+        if let Some(shown) = &ws.tabs[target].selected_popup
+            && shown != &r.popup
+            && Some(shown) != r.selected_popup.as_ref()
+        {
+            return Ok(());
         }
         if let Some(displaced) = ws.displaced_transient(target, Some(&r.popup))? {
             ws.stop_popup(target, displaced, &mut operate)?;
@@ -4971,8 +4979,9 @@ pub(crate) mod checkpoint;
 
 #[cfg(test)]
 pub(crate) mod tests {
+    const GENERATION: &str = "g1-00000000000000000000000000000001";
     fn wire_snapshot(mut snapshot: Snapshot) -> Snapshot {
-        snapshot.generation = "g1-00000000000000000000000000000001".into();
+        snapshot.generation = GENERATION.into();
         snapshot.created_build = snapshot.generation.clone();
         snapshot.active_build = snapshot.generation.clone();
         snapshot
@@ -5606,15 +5615,129 @@ pub(crate) mod tests {
         }
     }
 
-    #[test]
-    fn a_failed_edit_leaves_no_empty_session() {
-        use super::super::editor::EditCommand;
-        let mut set = two_workspace_set(|_| Ok(()));
+    pub(crate) fn edit_json(socket: PathBuf, act: Action) -> serde_json::Value {
+        use crate::cli::send_control;
+        let res = crate::generation::ResolvedWorkspace {
+            generation: GENERATION.into(),
+            window: None,
+            label: "default".into(),
+            shown: "default".into(),
+            socket,
+        };
+        let mut out = String::new();
+        let rc = send_control(&res, None, act, None, (true, false), |s| {
+            out = s;
+            Ok(())
+        });
+        assert_eq!(rc.unwrap(), 0);
+        serde_json::from_str(&out).unwrap()
+    }
+
+    fn add_editor(set: &mut WorkspaceSet) {
         let mut editor = set.workspaces[0].catalog.entries[1].clone();
         editor.id = "editor".into();
         editor.command = PopupCommand::Editor;
         editor.shortcut = PopupKey::Unbound;
         set.workspaces[0].catalog.entries.push(editor);
+    }
+
+    #[test]
+    fn callerless_edit_reports_the_new_pane_after_a_tab_switch() {
+        use crate::generation::tests::{bind_private_socket, serve_replies};
+        use eon_workspace_protocol::v52::{Response, encode_response};
+        let mut set = one_terminal_set();
+        add_editor(&mut set);
+        let apply = |s: &mut WorkspaceSet, id, act| {
+            s.dispatch(id, None, act, prepared, |_| Ok(())).unwrap();
+        };
+        let launch = Action::LaunchTab {
+            directory: b"/".to_vec(),
+            argv: Vec::new(),
+            focus: false,
+        };
+        apply(&mut set, "tab", launch);
+        apply(&mut set, "editor", invoke("t1", "editor"));
+        apply(&mut set, "files", invoke("t1", "files"));
+        let frame = |s| encode_response(&Response::Snapshot(wire_snapshot(s))).unwrap();
+        let before = frame(set.snapshot());
+        let switch = Action::Workspace(WorkspaceAction::FocusId("t2".into()));
+        apply(&mut set, "switch", switch);
+        apply(&mut set, "pane", new_pane(true));
+        let after = frame(set.snapshot());
+        let root = TempDir::private();
+        let socket = root.join("eon.sock");
+        let listener = bind_private_socket(&socket);
+        let peer = std::thread::spawn(move || serve_replies(listener, &[&before, &after]));
+        let j = edit_json(socket, Action::Edit { file: vec![b'/'] });
+        peer.join().unwrap();
+        assert_eq!(j["created"], serde_json::json!({"tab": "t2", "pane": "p3"}));
+        assert!(j.get("edited_popup").is_none());
+    }
+
+    #[test]
+    fn editor_reuse_only_displaces_the_original_popup() {
+        use crate::editor::{EditCommand::Reuse, ListenerKind::Helix};
+        use crate::generation::tests::{bind_private_socket, serve_replies};
+        use eon_workspace_protocol::v52::{Response, encode_response};
+        let root = TempDir::private();
+        let mut set = one_terminal_set();
+        add_editor(&mut set);
+        let open = |set: &mut WorkspaceSet, id| {
+            set.dispatch(id, None, invoke("t1", id), prepared, |_| Ok(()))
+                .unwrap();
+        };
+        open(&mut set, "editor");
+        let socket = root.join("eon.sock");
+        let mut listener = bind_private_socket(&socket);
+        let frame = |s| encode_response(&Response::Snapshot(wire_snapshot(s))).unwrap();
+        for case in ["late", "hidden", "same", "editor"] {
+            let mut set = set.clone();
+            let late = matches!(case, "late" | "hidden");
+            if case == "hidden" {
+                let focus = Action::Workspace(WorkspaceAction::FocusId("p1".into()));
+                set.dispatch("hide", None, focus, prepared, |_| panic!())
+                    .unwrap();
+                assert!(set.snapshot().tabs[0].selected_popup.is_none());
+            } else if !late {
+                open(&mut set, "commands");
+            }
+            let before = frame(set.snapshot());
+            let reuse = |_: &Path, _: &Path, _: Option<&Path>, _| Ok(Reuse(Helix));
+            let file = b"/f".to_vec();
+            let pending = set.edit("e", None, file.clone(), reuse, |_| panic!());
+            let edit = pending.unwrap().unwrap();
+            if late {
+                open(&mut set, "commands");
+            }
+            let cmd = set.snapshot().tabs[0].popups[1].clone();
+            if case == "editor" {
+                set.session_ended(&cmd.session, SessionEnd::Exited, |_| Ok(()))
+                    .unwrap();
+                assert!(set.snapshot().tabs[0].selected_popup.as_ref() == Some(&edit.popup));
+            }
+            let mut stop = (case == "same").then_some(SessionOperation::Stop(cmd.session));
+            set.finish_edit_reuse(&edit, |op| {
+                assert_eq!(Some(op), stop.take());
+                Ok(())
+            })
+            .unwrap();
+            assert!(stop.is_none());
+            let shown = if late { &cmd.id } else { &edit.popup };
+            let after = frame(set.snapshot());
+            let peer = std::thread::spawn(move || serve_replies(listener, &[&before, &after]));
+            let j = edit_json(socket.clone(), Action::Edit { file });
+            listener = peer.join().unwrap();
+            assert_eq!(j["edited_popup"], edit.popup);
+            assert_eq!(j["tabs"][0]["selected_popup"], *shown);
+            assert!(j.get("created").is_none());
+        }
+    }
+
+    #[test]
+    fn a_failed_edit_leaves_no_empty_session() {
+        use super::super::editor::EditCommand;
+        let mut set = two_workspace_set(|_| Ok(()));
+        add_editor(&mut set);
         let commands = leave_commands_paneless(&mut set);
         let mut hidden = set.clone();
         let workspace = WorkspaceTarget::LocalId("s2".into());

@@ -2315,6 +2315,7 @@ pub(crate) fn send_control(
     let inspecting = !list
         && (explicit_inspection || matches!(action, Action::Workspace(WorkspaceAction::Inspect)));
     // Opening or reusing Editor can stop a transient caller or outlive a tab switch.
+    // shortcut: a callerless switch can change the target until EONW returns the edited ID.
     let edited_tab = if editing {
         let before = match inspect(socket, caller.as_deref(), &resolved.label) {
             Ok(snapshot) => snapshot,
@@ -2330,7 +2331,7 @@ pub(crate) fn send_control(
             },
             None => before.active_tab,
         };
-        Some((before.workspace, tab))
+        Some((before.workspace, tab, before.tabs))
     } else {
         None
     };
@@ -2349,17 +2350,30 @@ pub(crate) fn send_control(
     let window = resolved.window.as_deref();
     match response {
         ControlResponse::Workspace(Response::Snapshot(snapshot)) => {
-            let target = edited_tab
-                .as_ref()
-                .filter(|(ws, _)| ws == &snapshot.workspace)
-                .map_or(snapshot.active_tab.as_str(), |(_, tab)| tab.as_str());
-            let edit_popup = editing
-                && snapshot.tabs.iter().any(|t| {
-                    t.id == target
-                        && t.popups.iter().any(|p| {
-                            p.entry == "editor" && t.selected_popup.as_deref() == Some(&p.id)
-                        })
-                });
+            // A pane edit clears the target tab's popup selection. Editor can stay covered.
+            let edited_popup = edited_tab.as_ref().and_then(|(ws, tab, before)| {
+                let target = if ws == &snapshot.workspace {
+                    tab
+                } else {
+                    &snapshot.active_tab
+                };
+                let tab = snapshot.tabs.iter().find(|t| &t.id == target)?;
+                let shown = tab.selected_popup.as_deref()?;
+                let editor = tab.popups.iter().find(|p| p.entry == "editor")?;
+                // A switch before dispatch can leave the old Editor covered as it was.
+                if caller.is_none() && target != &snapshot.active_tab && shown != editor.id {
+                    let old = before.iter().find(|t| &t.id == target)?;
+                    let active = snapshot.tabs.iter().find(|t| t.id == snapshot.active_tab)?;
+                    if old.selected_popup == tab.selected_popup
+                        && active.selected_popup.is_none()
+                        && let Some(id) = &active.selected_pane
+                        && !before.iter().flat_map(Tab::panes).any(|p| &p.id == id)
+                    {
+                        return None;
+                    }
+                }
+                Some((target, &editor.id, shown))
+            });
             let member = snapshot
                 .workspaces
                 .iter()
@@ -2388,7 +2402,6 @@ pub(crate) fn send_control(
             fn terminal<'a>(tab: &'a Tab, pane: Option<&'a Pane>) -> impl Serialize {
                 object! { tab: &tab.id, pane: pane.map(|pane| &pane.id) }
             }
-            // The JSON value, and the human line only a new workspace prints.
             // A pending tab has no pane until its directory is picked.
             let created_workspace = match creation {
                 Some(Creation::Workspace) => newest(&snapshot.workspaces, 's', |item| &item.id),
@@ -2398,8 +2411,8 @@ pub(crate) fn send_control(
                 Ok(id) => id,
                 Err(error) => return report_failure(&error, json),
             };
-            let (created_session, created_terminal, created_line) = match creation {
-                Some(Creation::Workspace) => match created_workspace.zip(created_id) {
+            let (created_session, created_terminal, result_line) = match (creation, edited_popup) {
+                (Some(Creation::Workspace), _) => match created_workspace.zip(created_id) {
                     Some((item, persistent_id)) => (
                         Some(&item.id),
                         None,
@@ -2410,14 +2423,20 @@ pub(crate) fn send_control(
                     ),
                     None => (None, None, None),
                 },
-                Some(Creation::Tab) => (
+                (Some(Creation::Tab), _) => (
                     None,
                     newest(&snapshot.tabs, 't', |tab| &tab.id)
                         .map(|tab| terminal(tab, newest(tab.panes(), 'p', |pane| &pane.id))),
                     None,
                 ),
-                Some(Creation::Pane) if edit_popup => (None, None, None),
-                Some(Creation::Pane) => (
+                (Some(Creation::Pane), Some((tab, editor, shown))) => (
+                    None,
+                    None,
+                    (editor != shown).then(|| {
+                        format!("Editor {editor} opened the requested file in tab {tab} behind popup {shown}.\n")
+                    }),
+                ),
+                (Some(Creation::Pane), None) => (
                     None,
                     newest(
                         snapshot
@@ -2430,7 +2449,7 @@ pub(crate) fn send_control(
                     .map(|(tab, pane)| terminal(tab, Some(pane))),
                     None,
                 ),
-                None => (None, None, None),
+                (None, _) => (None, None, None),
             };
             write(if json {
                 reply_json(
@@ -2448,6 +2467,8 @@ pub(crate) fn send_control(
                         session_created: created_session.map(|created| object! { created }),
                         #[serde(flatten)]
                         terminal_created: created_terminal.map(|created| object! { created }),
+                        #[serde(flatten)]
+                        edit: edited_popup.map(|(_, edited_popup, _)| object! { edited_popup }),
                         #[serde(flatten)]
                         persistent_id: created_id.map(|id| object! { created_persistent_id: id }),
                         #[serde(flatten)] sessions: list.then(|| list_json(&snapshot)),
@@ -2484,7 +2505,7 @@ pub(crate) fn send_control(
                             )
                         )
                     },
-                    created_line.unwrap_or_default(),
+                    result_line.unwrap_or_default(),
                     if list {
                         list_human(&snapshot)
                     } else {
