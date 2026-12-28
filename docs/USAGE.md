@@ -573,7 +573,9 @@ history.
 
 ### Reload window configuration
 
-After editing `config.toml`, focus the window and run:
+After editing `config.toml` with the Linux bundle, open a fresh window with
+`eon window new`. The bundle cannot reload a running window.
+With Nix, run this command while the window has keyboard focus.
 
 ```sh
 eon window reload ID
@@ -628,10 +630,10 @@ Quit can act without asking. It cannot see background jobs in an idle
 shell and treats Files, Git and an idle Agent popup as idle.
 With `--json`, `eon window stop` and `eon quit` never ask.
 
-To stop exactly one window, run `eon window ls --json`. Copy `id` and
-`generation` from the same row and use them for `ID` and `GEN` below.
-This works for both default and independent windows. Without
-`--generation GEN`, Stop ends every running window with that independent ID.
+To stop just one run, even on a cleanup retry, run `eon window ls --json`.
+Find the run you want to stop. Copy `id` and `generation` from that same row
+and use them for `ID` and `GEN` below. This works for default and independent
+windows. Without `--generation GEN`, Stop ends every run with that independent ID.
 
 ```sh
 eon window stop ID --generation GEN
@@ -653,14 +655,11 @@ same rule with a prompt in the window that names the busy terminals: Enter
 quits, Esc cancels, and Alt+Shift+D detaches instead; closing again leaves the prompt open. If a quit
 does not finish, the window says `Quit did not finish; press Alt+Shift+Q to
 retry.` The first failed Stop reports what went wrong. If cleanup is
-incomplete, use the [steps for one window](#stop-terminals) to retry.
-When this version of `eon` sees the 0.2.1 cleanup refusal while inspecting an
-independent window for `window attach` or `window ls --json`, it adds
-`--generation GEN` to the retry command. An older version can still omit it
-when it takes over during attach or answers another command such as
-`eon --window ID pane create --json`. If a Stop command for an independent
-window lacks `--generation`, copy `id` and `generation` from the same row of
-`eon window ls --json` and run `eon window stop ID --generation GEN`.
+incomplete, retry with the [command for one run](#stop-terminals) above.
+In 0.2.1 the retry hint can omit `--generation GEN`. After 0.2.1,
+`eon window attach` and `eon window ls --json` add it when they see that
+hint for an independent window. An older build can still omit it when it
+takes over during attach or answers a different command.
 A terminal started for an explicit command, such as `pane create -- COMMAND`,
 counts as running. Files and Git count as idle. An Agent popup counts as
 idle when a fresh Orbit report says its agent is idle, or when a fresh
@@ -957,9 +956,11 @@ enabled = false
 
 `config.toml` uses physical key names (`Alt`, `Ctrl` or `Control`, `Shift`,
 `Super`) on both Linux and macOS. Run `eon config check` after editing.
-`[session] number_keys` applies on open, reopen or `eon window reload ID`;
-`[keys] release`, `[sidebar]` and `[popups.*]` changes apply in a fresh window. An
-edited `conversation` of `[popups.agent]` applies to the next Agent popup that starts.
+`[session] number_keys` applies on open or reopen. With Nix, you can
+also apply it with `eon window reload ID`.
+Open a fresh window for changes to `[keys] release`, `[sidebar]` or
+`[popups.*]`. After 0.2.1, changes to `[popups.agent] conversation`
+take effect the next time the Agent popup starts.
 `eon edit` honors `[popups.editor] enabled = false` immediately. If Editor was
 disabled at startup, open a fresh window after enabling it.
 
@@ -1585,7 +1586,7 @@ line points agents to `eon --skill`.
 | `eon tab move left\|right [--json]` | Move the active tab, or the calling terminal's tab, one position |
 | `eon pane create [--json] [--no-focus] [--tab TAB]` | Create a pane in the active tab's selected column, or in the calling pane's column; with `--no-focus`, the tab's selected pane and any shown popup stay as they are. With `--tab TAB`, the pane goes to tab TAB of the same session instead, and the active tab stays as it is. The JSON reply names the new pane and its tab in `created`, as `{"tab": "tN", "pane": "pN"}` |
 | `eon pane create [--json] [--no-focus] [--tab TAB] -- COMMAND...` | From an Eon terminal, run COMMAND exactly as given (no shell) in a new pane of the caller's column, or of tab TAB, at that tab's directory, with `--no-focus` and `created` as above; refused with exit 1 outside an Eon terminal |
-| `eon edit [--json] -- FILE` | Open FILE in the configured editor: packaged Helix and selected Neovim use the tab's Editor popup by default, retaining loaded buffers and unsaved edits (Neovim works without Helix too); `[editor] open_in = "pane"`, other editors, directories, disabled Editor and an existing Editor without Eon's listener use a new pane placed as `pane create` places it. JSON names Editor in `edited_popup` or the new pane in `created` |
+| `eon edit [--json] -- FILE` | Open FILE in the configured editor: packaged Helix and selected Neovim use the tab's Editor popup by default, retaining loaded buffers and unsaved edits (Neovim works without Helix too); `[editor] open_in = "pane"`, other editors, directories, disabled Editor and an existing Editor without Eon's listener use a new pane placed as `pane create` places it. JSON reports a new pane in `created`. Find Editor in the target tab's `popups` |
 | `eon pane close PANE [--yes] [--json]` | Close a named pane in the addressed session. Busy closes ask first. Closing a background pane leaves the active tab, selection and shown popup alone. When the last pane closes, the tab closes if its remaining popups are idle, or shows its most recently shown busy popup. Closing the final tab this way quits the window or closes its session while others remain |
 | `eon column close PANE --yes [--json]` | Close the column (Stack) holding PANE. Without `--yes`, list every terminal it would stop and fail `not-confirmed` (exit 1); never reads stdin. A changed scope fails `close-changed` (exit 1) and stops nothing |
 | `eon pane move up\|down [--json]` | Move the selected pane, or the calling pane, one position within its column |
@@ -1784,11 +1785,12 @@ inactive tab it is the retained popup selection. `selected_pane` and popup
 `chosen` retain selection state and do not establish actual keyboard focus.
 These are reported facts, not a synchronous compositor query.
 
-For a popup edit, `eon edit --json` names Editor in the top-level
-`edited_popup` field. If you bring another popup to the front while Editor
-opens the file, that popup stays in front and the tab's `selected_popup`
-names it. A request without a caller can report the wrong Editor if you
-switch tabs during the request.
+For a popup edit, find the object with `entry` set to `"editor"` in the
+target tab's `popups`. Read its `id` in the output of `eon edit --json`.
+After 0.2.1, the top-level `edited_popup` field also gives Editor's ID.
+A request without a caller can report the wrong Editor if you switch tabs
+during the request. If you bring another popup to the front while Editor
+opens the file, it stays in front and the tab's `selected_popup` names it.
 
 In session JSON and action replies, each pane and popup has `attention`: null
 without attention, otherwise an object with `state`, `app`, `name`, `kind`,
@@ -2231,11 +2233,14 @@ Once a command recognizes `--json`, its failures, invalid arguments included
 on stdout with the status above. Three keep their own error shapes: `eon update`
 reports `error.code`, `stage`, `message` and `next_step` in its report, `eon
 tutor` prints `error.code` and `error.message`, and a bulk Stop reports each
-window's failure as an `error` in its `results`. After editing configuration, run `eon config check`: it checks settings
-Eon would reject at startup or during later use, using this build's defaults.
-It needs no supervisor and creates no directories; a missing `config.toml` uses
-the defaults. It exits 0 when valid or 1 on a read or validation failure;
-invalid arguments exit 2. `--json` prints `{path, valid, error, warnings}` on
+window's failure as an `error` in its `results`.
+After editing configuration, run `eon config check`. In 0.2.1 it can miss
+invalid `terminal.focus_color` and `terminal.cursor_trail_color` values that
+prevent a window from opening. After 0.2.1, it checks both colors.
+The check needs no supervisor and creates no directories. A missing
+`config.toml` uses this build's defaults. The check exits 0 on success
+or 1 on a read or validation failure.
+Invalid arguments exit 2. `--json` prints `{path, valid, error, warnings}` on
 stdout with no stderr: `path` is the absolute file path (a string when it is
 valid UTF-8, otherwise an array of its byte values, and null if root discovery
 failed), and `error` is null or `{code, detail}`. `invalid-configuration` means a
@@ -2262,10 +2267,10 @@ profile or entry does not exist; and 130 for a handled interrupt. Both modes
 stop their owned helper processes when interrupted.
 `eon quit --all` and `eon window stop previous|all` exit with the
 largest status among their attempts. `eon window attach|stop ID` exits with
-the selected window's status, and `eon window attach ID` exits 4 once that
-window has ended. An `eon window attach` that runs the `eon` of another build
-exits with that `eon`'s status. Commands that run another program instead
-exit with its status:
+the selected window's status. `eon window attach ID` exits 3 for an unknown
+window ID and 4 for a missing or unavailable supervisor. If it runs another
+build's `eon`, it exits with that command's status.
+Commands that run another program instead exit with its status:
 `eon anima` with Anima's, and `eon run -- COMMAND` or `eonbase -- COMMAND` with
 the initial command's once it has ended after management acquisition (its exit
 code, `128 + signal` when killed by a signal, or `1` if Orbit exits without

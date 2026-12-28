@@ -3,9 +3,11 @@
 Settings live in `config.toml`; `eon config path` prints its full path, normally
 `~/.config/eon/config.toml`. `eon config dir` prints the configuration root
 that holds it, which also holds the managed tools' configuration directories.
-After editing, run `eon config check` to check for settings Eon would reject at
-startup or during later use. It needs no running Eon and changes no state; a
-missing file uses this build's defaults. It exits 0 when valid, 1 on read or
+After editing, run `eon config check`. In 0.2.1 it can miss invalid
+`terminal.focus_color` and `terminal.cursor_trail_color` values that prevent
+a window from opening. After 0.2.1, it checks both colors.
+The check needs no running Eon and changes no state. A missing file uses
+this build's defaults. The check exits 0 on success, 1 on read or
 validation failure, and 2 for invalid arguments. Errors name the file and the
 key or source location when available. `terminal.focus_color`,
 `terminal.cursor_trail_color`, `bar.disk_path`, `updates.nix_profile`,
@@ -761,6 +763,8 @@ use Runtime's configuration checking for validation, rather than parsing rules.
 object. Neither reads your configuration or creates directories, so both work
 even when `config.toml` is broken. Unset settings remain comments in TOML and
 are omitted in JSON. Eon-owned popup settings are omitted as editable keys.
+In 0.2.1, omit `conversation` under `[popups.agent]`. After 0.2.1, it
+defaults to `"same"` for Claude.
 The following block is checked against the command by the test suite.
 
 <!-- defaults:start -->
@@ -1345,8 +1349,9 @@ sizing.
 The terminal settings apply when a surface opens or reopens. Shell settings are
 read for each terminal. Invalid startup configuration creates no fresh terminal;
 a failed replacement leaves existing terminals and commands alive.
-In full Eon, [`eon window reload ID`](USAGE.md#reload-window-configuration)
+With Nix, [`eon window reload ID`](USAGE.md#reload-window-configuration)
 rereads presentation settings by replacing Venus while terminals keep running.
+With the Linux bundle, open a fresh window with `eon window new`.
 
 On a fresh full-Eon window, Anima plays after the desktop is ready and before
 the first tab's quick search. Press any key other than its previous/next style
@@ -1742,9 +1747,9 @@ shared daemon so its `eon` commands act for the popup's own terminal (see
 [Codex's shared daemon](USAGE.md#sending-to-a-terminal)).
 Files opens Yazi with Eon's own popup keys on Alt+Shift+Y and reads no Yazi
 configuration of yours. It is the tab's directory pair, so it is required and
-rejects `command`, `enabled = false` and `keep_alive = false`. For a Yazi
-that reads the `yazi` directory under Eon's configuration root, add a custom
-popup such as `[popups.user-yazi]` with `command = ["eon-yazi"]` and a free
+rejects `command`, `enabled = false` and `keep_alive = false`. To use the
+`yazi` folder under the directory printed by `eon config dir`, add a custom
+popup such as `[popups.user-yazi]` with `command = ["yazi"]` and a free
 `keybinding`.
 Anima opens a random animation and stops when dismissed or replaced.
 Scrollback opens what the tab shows, its shown popup or else its selected
