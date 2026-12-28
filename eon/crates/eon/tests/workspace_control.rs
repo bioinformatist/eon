@@ -29394,7 +29394,7 @@ fn update_direct_checks_and_installs_only_through_the_owned_payload_helper() {
     let identity: Vec<_> = text.lines().next().unwrap().split_whitespace().collect();
     let (version, build) = (identity[1], identity[2]);
     let hash = "a".repeat(64);
-    let prefix = root.join("managed prefix ' with spaces");
+    let prefix = root.join("-managed prefix ' with spaces");
     let archive_url = format!(
         "https://github.com/eonterm/eon/releases/download/v{version}/eon-{version}-x86_64-linux.tar.zst"
     );
@@ -29678,14 +29678,62 @@ fn update_direct_checks_and_installs_only_through_the_owned_payload_helper() {
     fs::create_dir(&config).unwrap();
     let signers = root.join("person's signers");
     fs::write(&signers, "independently provisioned fixture signer\n").unwrap();
-    fs::write(
-        config.join("config.toml"),
-        format!(
-            "[updates]\nallowed_signers = {:?}\n",
-            signers.to_str().unwrap()
-        ),
-    )
-    .unwrap();
+    let advice = |program: &Path| {
+        let mut command = eon_command(program);
+        command
+            .env("HOME", &root)
+            .env("EON_CONFIG_HOME", &config)
+            .env("EON_CURL", &curl)
+            .env("EON_UPDATE_FIXTURE", &metadata)
+            .env("EON_INSTALLER", &installer)
+            .stdin(Stdio::null());
+        command
+    };
+    let settings = format!("[updates]\nallowed_signers = {signers:?}\n");
+    let profile = root.join("profile");
+    let nix = format!("nix_profile = {profile:?}\nnix_entry = 'eon'\n");
+    let direct = format!("bundle_prefix = {prefix:?}\n");
+    for (target, explicit, first) in [
+        ("", false, &bin),
+        (&direct, false, &bin),
+        (&nix, true, &bin),
+        (&nix, true, &other.join("bin")),
+    ] {
+        fs::write(config.join("config.toml"), format!("{settings}{target}")).unwrap();
+        let path = std::env::join_paths([first, &bin, &tools]).unwrap();
+        let mut check = advice(&bin.join("eon"));
+        check.env("PATH", &path);
+        check.args(["update", "--check", "--json"]);
+        if explicit {
+            check.arg("--prefix").arg(&prefix);
+        }
+        let output = check.output().unwrap();
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["capability"]["install"], true, "{report}");
+        let step = report["capability"]["next_step"].as_str().unwrap();
+        if !explicit {
+            assert!(!step.contains("--prefix"), "{step}");
+            continue;
+        }
+        let command = step
+            .lines()
+            .find(|line| line.contains(" update --install "))
+            .unwrap_or_else(|| panic!("Missing copyable prefix command in {step}"));
+        if first == &bin {
+            assert!(command.starts_with("eon update --install "), "{command}");
+        }
+        let output = advice(&path_executable("sh"))
+            .env("PATH", path)
+            .arg("-c")
+            .arg(format!("{command} --json"))
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["target"]["prefix"], serde_json::json!(prefix));
+        assert_eq!(report["error"]["code"], "not-confirmed");
+    }
+    fs::write(config.join("config.toml"), settings).unwrap();
     let args_file = root.join("installer-argv");
     let second_hash = "b".repeat(64);
     let second = prefix.join("versions").join(&second_hash);

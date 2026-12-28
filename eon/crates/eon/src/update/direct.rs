@@ -62,6 +62,14 @@ fn private_directory(path: &Path) -> bool {
     })
 }
 
+fn write_problem(prefix: &Path) -> Option<String> {
+    let paths = [prefix, &prefix.join("bin"), &prefix.join("versions")];
+    paths
+        .into_iter()
+        .find(|path| rustix::fs::access(*path, rustix::fs::Access::WRITE_OK).is_err())
+        .map(|path| format!("Restore write access to {}.", path.display()))
+}
+
 /// Takes the update lock at `path`, beside the `what` it serializes; reports why not.
 pub(super) fn update_lock(report: &mut Report, path: &Path, what: &str) -> Option<fs::File> {
     let failed = |report: &mut Report, message| report.fail("selection-failed", "resolve", message);
@@ -94,6 +102,9 @@ fn text(path: &Path) -> Option<String> {
 
 fn unavailable(report: &mut Report, reason: &'static str, message: impl Into<String>) {
     report.availability = unknown(Some(reason));
+    if report.capability.reason == Some("target-unwritable") {
+        return;
+    }
     report.capability = Capability {
         install: false,
         reason: Some(reason),
@@ -328,7 +339,28 @@ pub(super) fn inspect(
             })
     });
     if helper.is_some() && signer_ready {
-        report.capability = Capability { install: true, reason: None, next_step: Some("Run eon update --install for this prefix; the installed helper verifies signed checksums with your independently trusted signer.".into()) };
+        let step = if places.cli_prefix {
+            let launcher = if path_launcher() == report.launcher {
+                Some("eon")
+            } else {
+                report.launcher.as_deref().and_then(Path::to_str)
+            };
+            match (launcher, report.prefix.as_deref().and_then(Path::to_str)) {
+                (Some(program), Some(path)) if !path.contains(char::is_control) => format!(
+                    "The installed helper verifies signed checksums with your independently trusted signer.\n{} update --install --prefix {}",
+                    shell_word(program),
+                    shell_word(path)
+                ),
+                _ => "To install, reuse the original --prefix argument with --install.".into(),
+            }
+        } else {
+            "Run eon update --install for this prefix; the installed helper verifies signed checksums with your independently trusted signer.".into()
+        };
+        report.capability = Capability {
+            install: true,
+            reason: None,
+            next_step: Some(step),
+        };
     } else if helper.is_some() {
         unavailable(
             &mut report,
@@ -341,6 +373,11 @@ pub(super) fn inspect(
             "installer-unavailable",
             "No bundled installer belongs to this running eon's selected payload; verify and install an official release manually with your independently trusted signer.",
         );
+    }
+    if report.capability.install
+        && let Some(message) = write_problem(&report.direct.as_ref().unwrap().prefix)
+    {
+        unavailable(&mut report, "target-unwritable", message);
     }
     Some(report)
 }
@@ -458,19 +495,8 @@ fn transact(
         return;
     }
     let before = report.direct.clone().unwrap();
-    let writable = [
-        &before.prefix,
-        &before.prefix.join("bin"),
-        &before.prefix.join("versions"),
-    ]
-    .iter()
-    .all(|path| rustix::fs::access(*path, rustix::fs::Access::WRITE_OK).is_ok());
-    if !writable {
-        report.refuse(
-            "target-unwritable",
-            "resolve",
-            "The managed prefix is not writable".into(),
-        );
+    if let Some(message) = write_problem(&before.prefix) {
+        report.refuse("target-unwritable", "resolve", message);
         return;
     }
     let Some(_lock) = update_lock(report, &before.prefix.join(".eon-update.lock"), "prefix") else {
@@ -606,7 +632,7 @@ fn releases(
             ),
         )
     };
-    let mut latest: Option<([u64; 3], Value)> = None;
+    let mut latest = None;
     let mut seen = std::collections::HashSet::new();
     // Fixed network safety budget; reaching it cannot establish currentness.
     for page in 1..=10 {
@@ -644,19 +670,28 @@ fn releases(
             let tag = entry["tag_name"]
                 .as_str()
                 .ok_or_else(|| metadata("Release lacks a tag"))?;
-            let Some(number) = tag.strip_prefix('v').and_then(version) else {
+            let Some(number) = tag.strip_prefix('v') else {
+                continue;
+            };
+            let Some(rank) = version(number) else {
                 continue;
             };
             if entry["published_at"].as_str().is_none_or(str::is_empty) {
                 return Err(metadata("Release lacks publication status"));
             }
-            if !seen.insert(number) {
+            if !seen.insert(rank) {
                 return Err(metadata("Duplicate numbered release"));
             }
-            match &latest {
-                Some((previous, _)) if previous > &number => (),
-                _ => latest = Some((number, entry.clone())),
+            if matches!(&latest, Some((previous, _)) if previous > &rank) {
+                continue;
             }
+            let result = match linux_assets(number, &entry["assets"]) {
+                Ok(LinuxAssets::MissingArchive) => continue,
+                Ok(LinuxAssets::Incomplete) => Ok(None),
+                Ok(LinuxAssets::Ready(release)) => Ok(Some(release)),
+                Err(error) => Err(error),
+            };
+            latest = Some((rank, result));
         }
         if entries.len() < 100 {
             break;
@@ -665,31 +700,37 @@ fn releases(
             return Err(metadata("Release discovery exceeded its page budget"));
         }
     }
-    let Some((_, entry)) = latest else {
-        return Ok(None);
-    };
-    let number = entry["tag_name"]
-        .as_str()
-        .unwrap()
-        .strip_prefix('v')
-        .unwrap();
-    let assets = entry["assets"]
+    if Instant::now() >= deadline {
+        return Err(timeout());
+    }
+    latest.map_or(Ok(None), |(_, result)| result)
+}
+
+enum LinuxAssets {
+    MissingArchive,
+    Incomplete,
+    Ready(Release),
+}
+
+fn linux_assets(number: &str, assets: &Value) -> Result<LinuxAssets, Trouble> {
+    let assets = assets
         .as_array()
         .ok_or_else(|| metadata("Release lacks assets"))?;
     let archive = format!("eon-{number}-x86_64-linux.tar.zst");
+    let required = [archive.as_str(), "SHA256SUMS", "SHA256SUMS.sig"];
+    let mut seen = std::collections::HashSet::new();
     let mut hash = None;
-    for name in [&archive, "SHA256SUMS", "SHA256SUMS.sig"] {
-        let matches: Vec<_> = assets
-            .iter()
-            .filter(|asset| asset["name"].as_str() == Some(name))
-            .collect();
-        if matches.is_empty() {
-            return Ok(None);
+    for asset in assets {
+        let name = asset["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .ok_or_else(|| metadata("Release asset lacks a name"))?;
+        if !required.contains(&name) {
+            continue;
         }
-        if matches.len() != 1 {
+        if !seen.insert(name) {
             return Err(metadata("Release has duplicate assets"));
         }
-        let asset = matches[0];
         let url = format!("{REPOSITORY}/releases/download/v{number}/{name}");
         if asset["browser_download_url"].as_str() != Some(&url) {
             return Err(metadata(
@@ -697,7 +738,7 @@ fn releases(
             ));
         }
         if asset["state"] != "uploaded" || asset["size"].as_u64().is_none_or(|size| size == 0) {
-            return Ok(None);
+            return Ok(LinuxAssets::Incomplete);
         }
         if name == archive {
             hash = Some(
@@ -710,14 +751,15 @@ fn releases(
             );
         }
     }
-    if Instant::now() >= deadline {
-        return Err(timeout());
+    match hash {
+        None => Ok(LinuxAssets::MissingArchive),
+        Some(_) if seen.len() != required.len() => Ok(LinuxAssets::Incomplete),
+        Some(sha256) => Ok(LinuxAssets::Ready(Release {
+            archive_url: format!("{REPOSITORY}/releases/download/v{number}/{archive}"),
+            version: number.into(),
+            sha256,
+        })),
     }
-    Ok(Some(Release {
-        version: number.into(),
-        archive_url: format!("{REPOSITORY}/releases/download/v{number}/{archive}"),
-        sha256: hash.unwrap(),
-    }))
 }
 
 pub(super) fn check_remote(mut report: Report, host: &dyn Host) -> Report {
@@ -891,6 +933,74 @@ pub(super) mod tests {
             inspect(Some(prefix), invoked(), places, UNIX_EPOCH).unwrap(),
             &fake,
         )
+    }
+
+    #[test]
+    fn check_names_each_unwritable_directory() {
+        if rustix::process::geteuid().as_raw() == 0 {
+            eprintln!("Skipping write permission checks because root can bypass mode 0500");
+            return;
+        }
+        let tree = Tree::new();
+        let (prefix, mut places) = payload(&tree);
+        let helper = prefix.join("current/nix/store/product/bin/eon-install");
+        fs::write(&helper, "").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        places.installer = Some(helper);
+        let signer = tree.0.join("signers");
+        fs::write(&signer, "fixture signer").unwrap();
+        places.signers = Some(signer);
+        for path in [&prefix, &prefix.join("bin"), &prefix.join("versions")] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o500)).unwrap();
+            let report = remote_report(&prefix, &places, json!([]));
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(report.availability.reason, Some("release-unavailable"));
+            let capability = report.capability;
+            assert!(!capability.install, "{path:?}");
+            assert_eq!(capability.reason, Some("target-unwritable"));
+            let step = capability.next_step.unwrap();
+            assert!(step.contains(path.to_str().unwrap()));
+        }
+    }
+
+    #[test]
+    fn only_an_absent_linux_archive_allows_an_earlier_release() {
+        let tree = Tree::new();
+        let (prefix, places) = payload(&tree);
+        let check = |latest: &Value, earlier| {
+            remote_report(&prefix, &places, json!([latest, release(earlier, HASH)]))
+        };
+        let mut latest = release("0.1.23", HASH);
+        latest["assets"].as_array_mut().unwrap().remove(0);
+        let report = check(&latest, "0.1.22");
+        assert_eq!(report.availability.state, "available");
+        assert_eq!(report.candidate_release.unwrap().version, "0.1.22");
+        let older = check(&latest, "0.1.20");
+        assert_eq!(older.availability.reason, Some("no-newer-release"));
+        assert!(!older.capability.install);
+        for fault in ["duplicate", "url", "pending", "size"] {
+            let mut broken = latest.clone();
+            let assets = broken["assets"].as_array_mut().unwrap();
+            match fault {
+                "duplicate" => assets.push(assets[0].clone()),
+                "url" => assets[1]["browser_download_url"] = Value::Null,
+                "pending" => assets[0]["state"] = "new".into(),
+                _ => assets[1]["size"] = 0.into(),
+            }
+            let report = check(&broken, "0.1.22");
+            assert!(report.candidate_release.is_none(), "{fault}");
+            let reason = match fault {
+                "duplicate" | "url" => "metadata-invalid",
+                _ => "release-unavailable",
+            };
+            assert_eq!(report.availability.reason, Some(reason), "{fault}");
+        }
+        latest["assets"][0]["name"] = Value::Null;
+        assert_eq!(check(&latest, "0.1.22").status(), 1);
+        let mut unsigned = release("0.1.23", HASH);
+        unsigned["assets"].as_array_mut().unwrap().pop();
+        assert!(check(&unsigned, "0.1.22").candidate_release.is_none());
+        assert_eq!(check(&release("0.1.23", "bad"), "0.1.22").status(), 1);
     }
 
     #[test]

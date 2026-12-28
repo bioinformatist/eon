@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- For archive installs, `eon update --check` names the first directory that needs write access and skips releases missing the Linux archive (`eon-vfqel`).
+- `eon update --check --prefix DIR` now quotes the same directory in the suggested install command so a configured Nix profile cannot redirect it (`eon-0cnuh`).
 - When several generations share a window ID, `eon window stop all`,
   `eon window stop previous` and `eon quit --all` now stop the caller's
   generation last if selected (`eon-k823e`).

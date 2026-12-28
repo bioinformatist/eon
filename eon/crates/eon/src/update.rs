@@ -129,10 +129,10 @@ pub(crate) fn run(arguments: &[OsString], invoked: Build) -> u8 {
     let mut config_error = None;
     let mut signers = None;
     if matches!(request.selection, Ok(None)) {
-        let explicit = request.prefix.is_some();
-        match eon_runtime::update_target(explicit) {
+        places.cli_prefix = request.prefix.is_some();
+        match eon_runtime::update_target(places.cli_prefix) {
             Ok(target) => {
-                if !explicit {
+                if !places.cli_prefix {
                     request.prefix = target.bundle_prefix;
                     request.selection =
                         Ok(configured_profile(target.nix_profile, target.nix_entry));
@@ -298,6 +298,12 @@ fn external_launcher(path: &OsStr) -> Option<PathBuf> {
         .filter(|directory| directory.is_absolute())
         .map(|directory| directory.join("eon"))
         .find(|launcher| is_executable(launcher) && !internal_launcher(launcher))
+}
+
+fn path_launcher() -> Option<PathBuf> {
+    env::split_paths(&env::var_os("PATH")?)
+        .map(|dir| dir.join("eon"))
+        .find(|path| is_executable(path))
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -597,6 +603,7 @@ struct Places {
     launcher: Option<PathBuf>,
     installer: Option<PathBuf>,
     signers: Option<PathBuf>,
+    cli_prefix: bool,
     /// HOME is unset or relative, so the default profile is unknown.
     homeless: bool,
     /// The user's default profile, as Nix names it with and without XDG
@@ -642,11 +649,8 @@ impl Places {
                 .map(|directory| directory.join(program))
         } else if program == Path::new("eon") {
             // The archive wrapper preserves a bare argv[0]. Only the first PATH hit counts.
-            env::var_os("PATH").and_then(|path| {
+            path_launcher().and_then(|first| {
                 let directory = invoked.as_deref()?;
-                let first = env::split_paths(&path)
-                    .map(|dir| dir.join(program))
-                    .find(|path| is_executable(path))?;
                 let launcher = std::path::absolute(first).ok()?;
                 resolves_to(&launcher, directory).then_some(launcher)
             })
@@ -658,6 +662,7 @@ impl Places {
             launcher,
             installer: absolute("EON_INSTALLER"),
             signers: None,
+            cli_prefix: false,
             homeless: home.is_none(),
             user_profiles: home
                 .map(|home| home.join(".nix-profile"))
@@ -2729,6 +2734,7 @@ mod tests {
                 launcher: Some(launcher.to_path_buf()),
                 installer: None,
                 signers: None,
+                cli_prefix: false,
                 homeless: false,
                 user_profiles: vec![
                     self.0.join("home/.nix-profile"),
