@@ -1789,8 +1789,10 @@ For a popup edit, find the object with `entry` set to `"editor"` in the
 target tab's `popups`. Read its `id` in the output of `eon edit --json`.
 After 0.2.1, the top-level `edited_popup` field also gives Editor's ID.
 A request without a caller can report the wrong Editor if you switch tabs
-during the request. If you bring another popup to the front while Editor
-opens the file, it stays in front and the tab's `selected_popup` names it.
+during the request. In 0.2.1, a live Editor returns to the front when it has
+opened the file and stops another front popup with `keep_alive = false`.
+After 0.2.1, a popup that you bring to the front meanwhile stays there and
+the tab's `selected_popup` names it.
 
 In session JSON and action replies, each pane and popup has `attention`: null
 without attention, otherwise an object with `state`, `app`, `name`, `kind`,
@@ -2268,8 +2270,9 @@ stop their owned helper processes when interrupted.
 `eon quit --all` and `eon window stop previous|all` exit with the
 largest status among their attempts. `eon window attach|stop ID` exits with
 the selected window's status. `eon window attach ID` exits 3 for an unknown
-window ID and 4 for a missing or unavailable supervisor. If it runs another
-build's `eon`, it exits with that command's status.
+window ID, 4 when no supervisor runs for it or Eon cannot look it up, and 1
+when its supervisor does not answer or the window cannot be attached. If it
+runs another build's `eon`, it exits with that command's status.
 Commands that run another program instead exit with its status:
 `eon anima` with Anima's, and `eon run -- COMMAND` or `eonbase -- COMMAND` with
 the initial command's once it has ended after management acquisition (its exit

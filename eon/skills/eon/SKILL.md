@@ -113,8 +113,10 @@ the file in the person's configured editor in your tab. Packaged Helix and
 selected Neovim use Editor by default, retaining loaded buffers and unsaved
 edits. In the target tab's `popups`, find the object whose `entry` is
 `"editor"` and read its `id`. After 0.2.1, the top-level `edited_popup`
-field also gives Editor's ID. If another popup came to the front during
-the edit, it stays there and the tab's `selected_popup` names it.
+field also gives Editor's ID. In 0.2.1, a live Editor returns to the front
+after the edit and stops another front popup with `keep_alive = false`.
+After 0.2.1, a popup that came to the front during the edit stays there and
+the tab's `selected_popup` names it.
 Neovim also works without packaged Helix. Other editors, directories, a disabled
 Editor, an existing Editor without Eon's listener, and [editor] open_in = "pane"
 use a new pane named in created. Neovim FILE:LINE[:COL] uses one-based byte
