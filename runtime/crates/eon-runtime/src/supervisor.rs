@@ -4935,9 +4935,6 @@ fn dispatch_registered_request(
                     parsed.animate_working_badge(&inputs.defaults),
                     parsed.number_keys(&inputs.defaults),
                 );
-                if let Some(quotas) = &mut state.quotas {
-                    quotas.show(&bar.widgets);
-                }
                 state.venus = Some(
                     PresentationProcess::start(
                         command,
@@ -4949,6 +4946,9 @@ fn dispatch_registered_request(
                     )
                     .inspect_err(|_| state.venus_path = None)?,
                 );
+                if let Some(quotas) = &mut state.quotas {
+                    quotas.show(&bar.widgets);
+                }
                 Ok(())
             });
             match result.and_then(|()| {
@@ -9996,7 +9996,19 @@ mod tests {
         for outcome in [9, 0] {
             let root = temporary_directory();
             let (mut fixture, _agent_gate) = finishing_window(&root);
-            fs::write(root.join("config.toml"), "[terminal]\nfont_size = 16\n").unwrap();
+            let widgets = |items: &str| {
+                let config = format!("[terminal]\nfont_size = 16\n[bar]\nwidgets = [{items}]\n");
+                fs::write(root.join("config.toml"), config).unwrap();
+            };
+            widgets("'codex_quota_5h'");
+            if outcome == 0 {
+                let backend = root.join("codexbar");
+                let provider = r#"#!/bin/sh
+printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
+"primary":{"usedPercent":23,"windowMinutes":300}}}]' "$(date -u +%FT%TZ)""#;
+                script(&backend, provider);
+                fixture.state.quotas = Some(super::quota::Quotas::without_store(&backend));
+            }
             let mut inputs = crate::fixtures::inputs();
             inputs.venus = reload_venus(&root, "own-venus");
             let command = venus_command(
@@ -10048,6 +10060,35 @@ mod tests {
             let host = orbit_pid(&fixture.state.sessions[0]);
             super::reload_presentation(&mut fixture.state, &inputs, &root, &root, &newer).unwrap();
             assert_eq!(fixture.state.venus_path.as_ref(), Some(&newer));
+            let mut accepted = layout.clone();
+            if let Some(quotas) = &fixture.state.quotas {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !matches!(&accepted.codex_quota, Some(q) if q.windows[0].remaining_percent == 77)
+                {
+                    assert!(Instant::now() < deadline, "missing Codex reading");
+                    thread::yield_now();
+                    quotas.apply(&mut accepted);
+                }
+            }
+            let unchanged = |state: &SupervisorState| {
+                let quotas = state.quotas.as_ref().unwrap();
+                assert_eq!(quotas.polled(), ["codex"]);
+                let mut snapshot = state.workspaces.as_ref().unwrap().snapshot();
+                quotas.apply(&mut snapshot);
+                assert_eq!(snapshot, accepted);
+                assert_eq!(state.sessions[0].run_id(), run);
+                assert_eq!(orbit_pid(&state.sessions[0]), host);
+            };
+            if outcome == 0 {
+                widgets("'claude_quota_5h', 'claude_quota_5h'");
+                let pid = fixture.state.venus.as_ref().unwrap().child.id();
+                let error =
+                    super::reload_presentation(&mut fixture.state, &inputs, &root, &root, &newer)
+                        .unwrap_err();
+                assert!(error.detail.contains("bar.widgets repeats"));
+                assert_eq!(fixture.state.venus.as_ref().unwrap().child.id(), pid);
+                unchanged(&fixture.state);
+            }
             let deadline = Instant::now() + Duration::from_secs(5);
             loop {
                 match fs::OpenOptions::new()
@@ -10102,6 +10143,13 @@ mod tests {
                     Some(&newer),
                     "clean detach keeps the accepted build"
                 );
+                let (response, ended) = present(&mut fixture.state);
+                assert!(!ended && fixture.state.venus.is_none());
+                assert!(matches!(response, super::ControlResponse::Lifecycle(
+                    LifecycleResponse::Failure(e)) if e.detail.contains("bar.widgets repeats")));
+                assert_eq!(fixture.state.venus_path.as_ref(), Some(&newer));
+                unchanged(&fixture.state);
+                widgets("'claude_quota_5h'");
                 fs::write(&failed, "fail").unwrap();
                 let (response, ended) = present(&mut fixture.state);
                 assert!(!ended);
@@ -10109,6 +10157,7 @@ mod tests {
                     response,
                     super::ControlResponse::Lifecycle(LifecycleResponse::Failure(_))
                 ));
+                unchanged(&fixture.state);
             }
             assert!(
                 fixture.state.venus_path.is_none(),
@@ -10119,6 +10168,11 @@ mod tests {
             assert!(
                 matches!(response, super::ControlResponse::Lifecycle(LifecycleResponse::Runtime(info)) if info.venus.as_deref() == inputs.venus.to_str())
             );
+            if let Some(quotas) = &fixture.state.quotas {
+                assert_eq!(quotas.polled(), ["claude"]);
+                quotas.apply(&mut accepted);
+                assert!(accepted.codex_quota.is_none());
+            }
             assert_eq!(fixture.state.sessions[0].run_id(), run);
             assert_eq!(orbit_pid(&fixture.state.sessions[0]), host);
             assert_eq!(

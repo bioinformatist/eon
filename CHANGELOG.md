@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- If reopening a window fails after you change the quota widgets, Eon keeps polling the previous providers and retains their readings (`eon-p6t6l`).
 - Eon disconnects event followers that send data after subscribing so they cannot hold up the window (`eon-td61x`).
 - Install instructions now use v0.2.1, and the guides, help and tutor clarify
   window commands, popups and keys (`eon-iy7y6`).

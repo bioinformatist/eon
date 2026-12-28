@@ -1004,6 +1004,11 @@ impl Quotas {
         Self::start_every(program, UNIT, store_directory(), widgets)
     }
 
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn without_store(program: &Path) -> Self {
+        Self::start_every(program, UNIT, None, &[])
+    }
+
     pub(crate) fn resume(program: &Path, widgets: &[String]) -> Self {
         Self::start_with_clock(
             program,
