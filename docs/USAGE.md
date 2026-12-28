@@ -1791,8 +1791,9 @@ After 0.2.1, the top-level `edited_popup` field also gives Editor's ID.
 A request without a caller can report the wrong Editor if you switch tabs
 during the request. In 0.2.1, a live Editor returns to the front when it has
 opened the file and stops another front popup with `keep_alive = false`.
-After 0.2.1, a popup that you bring to the front meanwhile stays there and
-the tab's `selected_popup` names it.
+After 0.2.1, if you meanwhile show a popup other than Editor and other than
+the one selected when the edit began, that popup stays in front and the
+tab's `selected_popup` names it.
 
 In session JSON and action replies, each pane and popup has `attention`: null
 without attention, otherwise an object with `state`, `app`, `name`, `kind`,
@@ -2222,7 +2223,7 @@ Editing an example or configuration does not restart an existing Agent popup.
 | 1 | The command was understood but refused or failed, including a confirmation that got no yes when stdin is not a terminal, or a `pane wait` that timed out |
 | 2 | Invalid command or arguments, such as a malformed tab or window ID |
 | 3 | The named tab, pane, terminal, popup, generation or window was not found, or a window ID prefix matched several windows, or a `pane wait` target went away first |
-| 4 | The supervisor is not running or did not answer; outside Eon, run `eon` first |
+| 4 | The supervisor is not running or did not answer; outside Eon, run `eon` first (`eon window attach` differs, see below) |
 | 5 | `pane send` refused because a person is typing; nothing was sent |
 | 130 | Interrupted with Ctrl+C |
 
@@ -2270,9 +2271,11 @@ stop their owned helper processes when interrupted.
 `eon quit --all` and `eon window stop previous|all` exit with the
 largest status among their attempts. `eon window attach|stop ID` exits with
 the selected window's status. `eon window attach ID` exits 3 for an unknown
-window ID, 4 when no supervisor runs for it or Eon cannot look it up, and 1
-when its supervisor does not answer or the window cannot be attached. If it
-runs another build's `eon`, it exits with that command's status.
+window ID. Statuses 1 and 4 both mean that Eon could not attach the window:
+for example, 4 when it has ended with nothing to recover or runs EONW older
+than v52, and 1 when its supervisor does not answer or Eon finds several
+records to recover. When Eon recovers a window whose supervisor died, attach
+exits 0. If it runs another build's `eon`, it exits with that command's status.
 Commands that run another program instead exit with its status:
 `eon anima` with Anima's, and `eon run -- COMMAND` or `eonbase -- COMMAND` with
 the initial command's once it has ended after management acquisition (its exit
