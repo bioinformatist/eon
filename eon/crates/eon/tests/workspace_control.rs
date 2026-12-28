@@ -5496,8 +5496,16 @@ fn initial_command_survives_only_a_retryable_start_on_its_own_tab() {
         match row {
             "close" => {}
             "failed-dismiss" => {
-                run(&["pane", "create", "--tab", "t1"]);
+                let before = snapshot_sessions(&window.inspect("before-refusal"));
+                let refused = window.eon(&["pane", "create", "--tab", "t1", "--json"]);
+                assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+                let error: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+                assert_eq!(error["error"]["code"], "choose-directory-first");
+                assert_eq!(snapshot_sessions(&window.inspect("after-refusal")), before);
                 assert!(!initial.exists());
+                run(&hide);
+                let args = process::cmdline(live_identity(&initial).process_id);
+                assert!(args.ends_with(b"sleep\x00300\x00"));
             }
             _ => {
                 run(if row == "dismiss" { &hide } else { &first_pick });

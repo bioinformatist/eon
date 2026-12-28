@@ -2178,9 +2178,7 @@ impl Workspace {
             && self.tabs[target].selected_popup.is_some()
             && !self.shows_transient(target);
         let target = if focus && !keep_until_started {
-            if named {
-                self.require_surviving_dismissal(target)?;
-            }
+            self.require_surviving_dismissal(target, named)?;
             self.dismiss_for_pane_action(ids, allowance, target, operate)?
         } else {
             target
@@ -3099,7 +3097,6 @@ impl Workspace {
         tab_index: usize,
         operate: &mut impl FnMut(SessionOperation) -> Result<(), String>,
     ) -> Result<(), Failure> {
-        self.tabs[tab_index].pending = false;
         if let Err(detail) = self.start_pane(ids, allowance, tab_index, operate) {
             // A tab whose first pane cannot start goes, its pair with it. A
             // pair that does not stop keeps its pending mark, so a recovery
@@ -3107,11 +3104,14 @@ impl Workspace {
             while !self.tabs[tab_index].popups.is_empty()
                 && self.stop_popup(tab_index, 0, operate).is_ok()
             {}
+            let tab = &mut self.tabs[tab_index];
+            tab.pending = !tab.popups.is_empty();
             let failure = action_error("terminal-start", detail);
             let failure = self.restore_pair_marks(tab_index, operate, failure);
             self.remove_empty_tab(tab_index);
             return Err(failure);
         }
+        self.tabs[tab_index].pending = false;
         Ok(())
     }
 
@@ -3158,9 +3158,9 @@ impl Workspace {
         failure
     }
 
-    /// Refuses a caller's pane action, before anything changes, when dismissing
-    /// its tab's popup would stop the tab's last terminal and remove the tab.
-    fn require_surviving_dismissal(&self, tab_index: usize) -> Result<(), Failure> {
+    /// Before stopping a tab's last terminal, check that the pane can go
+    /// to the tab that would become active. Named targets cannot fall back.
+    fn require_surviving_dismissal(&self, tab_index: usize, named: bool) -> Result<(), Failure> {
         let tab = &self.tabs[tab_index];
         let Some(selected) = &tab.selected_popup else {
             return Ok(());
@@ -3173,6 +3173,16 @@ impl Workspace {
             .transpose()?
             .unwrap_or(false);
         if transient && tab.columns.is_empty() && tab.popups.len() == 1 {
+            if !named {
+                // remove_empty_tab selects the next tab, or the previous one
+                // at the end. A sole tab stays in place.
+                let survivor = if tab_index + 1 < self.tabs.len() {
+                    tab_index + 1
+                } else {
+                    tab_index.saturating_sub(1)
+                };
+                return self.require_established(survivor);
+            }
             return Err(action_error(
                 "unavailable",
                 "the popup is this tab's last terminal; close it before changing panes",
@@ -9933,6 +9943,59 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn outside_pane_creation_refuses_a_pending_survivor_before_dismissal() {
+        use crate::editor::EditCommand;
+        use eon_workspace_protocol::v52::{Response, encode_response};
+
+        let mut set = one_terminal_set();
+        set.workspaces[0].home = Some("/".into());
+        leave_commands_paneless(&mut set);
+        for (id, action) in [
+            ("new", WorkspaceAction::CreateTab),
+            ("focus", WorkspaceAction::FocusId("t1".into())),
+            ("right", WorkspaceAction::Move(Direction::Right)),
+        ] {
+            set.dispatch(id, None, Action::Workspace(action), prepared, |_| Ok(()))
+                .unwrap();
+        }
+        let before = set.snapshot();
+        assert!(before.tabs[0].pending);
+        assert_eq!(before.active_tab, "t1");
+
+        let outcomes = [false, true].map(|edit| {
+            let mut set = set.clone();
+            let mut operations = Vec::new();
+            let operate = |operation| {
+                operations.push(operation);
+                Ok(())
+            };
+            let result = if edit {
+                let command = prepared(&PopupCommand::Editor, Path::new("/")).unwrap();
+                set.edit(
+                    "edit",
+                    None,
+                    b"/src/main.rs".to_vec(),
+                    |_, _, _, _| Ok(EditCommand::Pane(command.clone())),
+                    operate,
+                )
+                .map(|_| ())
+            } else {
+                set.dispatch("create", None, new_pane(true), prepared, operate)
+            };
+            (result, operations, set.snapshot())
+        });
+        let codes = outcomes
+            .each_ref()
+            .map(|(result, _, _)| result.as_ref().err().map(|failure| failure.code.as_str()));
+        assert_eq!(codes, [Some("choose-directory-first"); 2]);
+        for (_, operations, after) in outcomes {
+            assert!(operations.is_empty(), "{operations:?}");
+            assert_eq!(after, before);
+            encode_response(&Response::Snapshot(wire_snapshot(after))).unwrap();
+        }
+    }
+
+    #[test]
     fn a_named_pane_cannot_dismiss_the_sole_tabs_last_transient() {
         let ok = |_| Ok(());
         let mut workspace = WorkspaceSet::with_recovered_sessions(
@@ -12034,6 +12097,8 @@ pub(crate) mod tests {
     /// recovery would then adopt it instead of stopping it (eon-0nn1p.4).
     #[test]
     fn a_pair_that_survives_a_failed_dismissal_keeps_its_mark() {
+        use eon_workspace_protocol::v52::{Response, encode_response};
+
         let mut workspace = WorkspaceSet::pending(
             "/runtime".into(),
             "/start".into(),
@@ -12044,29 +12109,23 @@ pub(crate) mod tests {
         )
         .unwrap();
         let pair = workspace.snapshot().tabs[0].popups[0].clone();
+        let dismiss = Action::DismissPopup(PopupTarget {
+            tab: "t1".into(),
+            instance: pair.id.clone(),
+        });
         let mut operations = Vec::new();
         let failure = workspace
-            .dispatch(
-                "hide",
-                None,
-                Action::DismissPopup(PopupTarget {
-                    tab: "t1".into(),
-                    instance: pair.id.clone(),
-                }),
-                prepared,
-                |operation| {
-                    operations.push(operation.clone());
-                    match operation {
-                        SessionOperation::Start { .. } => Err("start failed".into()),
-                        SessionOperation::Stop(_) => Err("stop failed".into()),
-                        SessionOperation::MarkPair { .. } => Ok(()),
-                        SessionOperation::RevealFiles { .. }
-                        | SessionOperation::MoveFiles { .. } => {
-                            unreachable!("no reveal was requested")
-                        }
+            .dispatch("hide", None, dismiss.clone(), prepared, |operation| {
+                operations.push(operation.clone());
+                match operation {
+                    SessionOperation::Start { .. } => Err("start failed".into()),
+                    SessionOperation::Stop(_) => Err("stop failed".into()),
+                    SessionOperation::MarkPair { .. } => Ok(()),
+                    SessionOperation::RevealFiles { .. } | SessionOperation::MoveFiles { .. } => {
+                        unreachable!("no reveal was requested")
                     }
-                },
-            )
+                }
+            })
             .unwrap_err();
         assert_eq!(failure.code, "terminal-start");
         let mark = |pending| SessionOperation::MarkPair {
@@ -12077,6 +12136,28 @@ pub(crate) mod tests {
         assert_eq!(operations[0], mark(false));
         assert_eq!(operations[2], SessionOperation::Stop(pair.session.clone()));
         assert_eq!(operations[3..], [mark(true)]);
+
+        let snapshot = wire_snapshot(workspace.snapshot());
+        let tab = &snapshot.tabs[0];
+        assert!(tab.pending);
+        assert_eq!(tab.selected_popup.as_ref(), Some(&pair.id));
+        assert_eq!(tab.panes().count(), 0);
+        encode_response(&Response::Snapshot(snapshot)).unwrap();
+
+        operations.clear();
+        workspace
+            .dispatch("retry", None, dismiss, prepared, |operation| {
+                operations.push(operation);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(operations[0], mark(false));
+        assert!(matches!(operations[1..], [SessionOperation::Start { .. }]));
+        let tab = &workspace.snapshot().tabs[0];
+        assert!(!tab.pending);
+        assert_eq!(tab.panes().count(), 1);
+        assert_eq!(tab.selected_popup, None);
+        assert_eq!(tab.popups, [pair]);
     }
 
     /// Fails when detachment names only the first pending pair whose mark

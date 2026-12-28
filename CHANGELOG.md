@@ -51,6 +51,8 @@ names the old key and its replacement.
 
 - An unannounced quiet window that ended while the scheduler was down stays expired when it restarts (eon-9j83z).
 
+- If a new tab’s first pane fails to start and its folder picker stays open,
+  you can try again in the same tab (eon-72s3n).
 - A `PATH` folder on a network drive that no longer answers does not freeze the window at each
   new terminal. Eon waits at most two seconds for such folders when the window starts and leaves
   them in `PATH`. Eon's Nushell and Bash still look at every `PATH` folder themselves, so such a
@@ -72,6 +74,10 @@ names the old key and its replacement.
   another folder, the Agent popup starts a new Claude conversation instead
   of trying to reopen one from the previous folder (`eon-qpx39`).
 - Eon's Bash keeps commands pinned by `hash -p` in `~/.bashrc` when the bundled Atuin is already last on `PATH` and you have no `carapace/bin` folder of your own (`eon-s8wec`).
+- When closing a popup would move a new pane to a tab still waiting for a
+  folder, outside requests from `eon pane create` and `eon edit` in pane mode
+  now leave the popup open and return `choose-directory-first`. The window's
+  New pane and New column keys leave the popup open too (eon-rjvc4).
 - If a pane or tab switch succeeds before its updated view arrives, or its
   answer is lost, Alt+W and Alt+Shift+W wait for that view instead of closing
   the previous selection (`eon-iarra`).
