@@ -274,9 +274,8 @@ A private read-only `/etc` preserves the host's other entries and symlinks,
 but replaces `passwd` and `nsswitch.conf` with ordinary read-only files. This
 also handles NixOS links through `/etc/static` without masking their store
 targets or exposing the hidden `/run`. A host UID above 9999 becomes UID 1000
-in the sandbox, because the runtime root of `eon-bench` has room for four
-digits. The startup probe checks OS account lookup as well as canonical-home
-mount isolation before starting tests.
+in the sandbox. The startup probe checks OS account lookup as well as
+canonical-home mount isolation before starting tests.
 Existing canonical-account `.config/eon` and `.local/state/eon` directories are
 hidden with private mounts. Writable checkout, Cargo cache and target paths
 inside those directories or containing them are refused before directory
@@ -1535,8 +1534,9 @@ nix build .#bench --out-link "$response_root/bench"
 ```
 
 Follow the active machine coordinator's load gate and heavy-command wrapper for
-the builds. `--out` must not exist. The probe creates private directories below
-`/run/user/<uid>`; the Eon root must fit the existing 19-byte limit. No seed from
+the builds. `--out` must not exist. The probe creates private runtime directories
+under `/run/user/<uid>`. For paths longer than 19 bytes, the probe creates
+private directories under `/tmp` instead. No seed from
 the person's Zoxide database is needed: the probe dismisses its startup picker
 with the documented Escape action after the surface is presented. All terminals
 run the benchmark's raw-input fixture, including its configured Git popup.

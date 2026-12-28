@@ -420,6 +420,18 @@ fn cancelled() -> bool {
     cancel_marker(&Path::new(ROOT).join("cancel"))
 }
 
+fn installed_paths(eon: &Path, inherited: &str, session: Option<&str>) -> (String, String) {
+    let session = session.filter(|s| !s.is_empty());
+    let mut paths: Vec<_> = inherited
+        .split(':')
+        .filter(|&p| Some(p) != session && !Path::new(p).ends_with("libexec/eon/bin"))
+        .collect();
+    let base = paths.join(":");
+    let bin = eon.parent().unwrap().to_string_lossy();
+    paths.insert(0, &bin);
+    (base, paths.join(":"))
+}
+
 fn inside(eon: &Path, configured: bool, driver: &[String]) -> Result<i32> {
     let mut launch = Headless::create(
         Path::new(ROOT),
@@ -428,6 +440,9 @@ fn inside(eon: &Path, configured: bool, driver: &[String]) -> Result<i32> {
         OutputSize::DEFAULT,
         true,
     )?;
+    let session = std::env::var("EON_SESSION_BIN").ok();
+    let (base, path) = installed_paths(eon, &launch.env["PATH"], session.as_deref());
+    launch.env.insert("PATH".into(), base);
     let until = Instant::now() + Duration::from_secs(30);
     let result = (|| -> Result<i32> {
         Renderer("lavapipe".into()).apply(&mut launch)?;
@@ -451,7 +466,6 @@ fn inside(eon: &Path, configured: bool, driver: &[String]) -> Result<i32> {
         };
         launch.start_eon_with(&["--dir", "/tmp/p/home", "--no-anima"])?;
         let (window, pane) = readiness(&mut launch, configured, until)?;
-        let path = format!("{}:{}", eon.parent().unwrap().display(), launch.env["PATH"]);
         let pid = launch.processes.children[launch.eon_child.unwrap()].id();
         let mut command = launch.command(&driver[0]);
         command.envs([
@@ -633,6 +647,21 @@ mod tests {
     use super::*;
     use crate::json::object;
     use eon_process::socket::{SOCKET_PATH_BYTES, socket_path_fits};
+
+    #[test]
+    fn installed_paths_skip_outer_bin() {
+        let eon = Path::new("/new/bin/eon");
+        let inherited = "/host:/old/libexec/eon/bin::/alias:/other-libexec/eon/bin:/host";
+        for (session, expected) in [
+            (Some("/alias"), "/host::/other-libexec/eon/bin:/host"),
+            (None, "/host::/alias:/other-libexec/eon/bin:/host"),
+            (Some(""), "/host::/alias:/other-libexec/eon/bin:/host"),
+        ] {
+            let (base, driver) = installed_paths(eon, inherited, session);
+            assert_eq!(base, expected);
+            assert_eq!(driver, format!("/new/bin:{expected}"));
+        }
+    }
 
     #[test]
     fn options_accept_any_flag_order_and_require_an_absolute_driver() {

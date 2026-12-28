@@ -60,20 +60,29 @@ fn capture_output(command: &mut Command, runtime: &Path) -> std::io::Result<Outp
 
 struct Roots(Vec<PathBuf>, bool);
 impl Roots {
+    const MAX_BYTES: usize = 19;
+
+    fn path(parent: &Path, slot: usize) -> PathBuf {
+        let path = parent.join(format!("b{slot:03x}"));
+        if path.as_os_str().len() <= Self::MAX_BYTES {
+            return path;
+        }
+        let uid = parent.file_name().unwrap().to_string_lossy();
+        PathBuf::from(format!("/tmp/b{uid}{slot:03x}"))
+    }
+
     fn create() -> Result<Self> {
         let parent = crate::environment::user_runtime_parent();
         let mut roots = Self(Vec::new(), false);
         for index in 0..4096 {
-            let path = parent.join(format!(
-                "b{:03x}",
-                (SystemTime::now()
-                    .duration_since(SystemTime::UNIX_EPOCH)
-                    .map_err(failure)?
-                    .as_nanos() as usize
-                    + index)
-                    % 4096
-            ));
-            if path.as_os_str().len() > 19 {
+            let slot = (SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .map_err(failure)?
+                .as_nanos() as usize
+                + index)
+                % 4096;
+            let path = Self::path(&parent, slot);
+            if path.as_os_str().len() > Self::MAX_BYTES {
                 return Err("Eon test needs a runtime root <=19 bytes".into());
             }
             match fs::DirBuilder::new().mode(0o700).create(&path) {
@@ -404,7 +413,9 @@ impl Headless {
         let eon_root = PathBuf::from(&launch.env["EON_RUNTIME_DIR"]);
         // Sway runs any command its IPC socket is sent, outside the jail, so
         // the socket lives where no jail bind reaches.
-        let mut ipc = runtime.into_os_string();
+        let mut ipc = crate::environment::user_runtime_parent()
+            .join(runtime.file_name().unwrap())
+            .into_os_string();
         ipc.push("-ipc");
         let ipc = PathBuf::from(ipc);
         fs::DirBuilder::new()
@@ -416,7 +427,6 @@ impl Headless {
             "SWAYSOCK".into(),
             ipc.join("sway.sock").display().to_string(),
         );
-        let runtime = PathBuf::from(&launch.env["XDG_RUNTIME_DIR"]);
         let mounts = Jail::mounts(
             &host,
             Path::new(crate::bundle::HOST_ROOT),
@@ -977,6 +987,26 @@ fn hardware_icds(directory: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn high_uid_roots_fit() {
+        for uid in [9999, 10000, u32::MAX - 1, u32::MAX] {
+            let parent = crate::environment::user_runtime_parent().with_file_name(uid.to_string());
+            let first = Roots::path(&parent, 0);
+            let second = Roots::path(&parent, 4095);
+            if uid == 9999 {
+                assert_eq!(first, parent.join("b000"));
+                assert_eq!(second, parent.join("bfff"));
+            }
+            assert_ne!(first, second);
+            for path in [first, second] {
+                if uid > 9999 {
+                    assert_eq!(path.parent(), Some(Path::new("/tmp")));
+                }
+                assert!(path.as_os_str().len() <= 19, "{path:?} exceeds 19 bytes");
+            }
+        }
+    }
 
     #[test]
     fn hardware_vulkan_omits_lavapipe_and_requires_a_manifest() {

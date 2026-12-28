@@ -1980,6 +1980,7 @@
                   --prefix PATH : ${lib.makeBinPath [
                     pkgs.sway
                     pkgs.dbus
+                    pkgs.bash
                     pkgs.coreutils
                     pkgs.grim
                     pkgs.git
