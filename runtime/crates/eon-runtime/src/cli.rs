@@ -3235,9 +3235,11 @@ fn show_popup(inputs: &Inputs, show: PopupShow, target: WorkspaceTarget) -> Resu
         Ok(caller) => caller,
         Err(error) => return report_failure(&error, show.json),
     };
-    let snapshot = match resolve_workspace(inputs, target.clone(), caller.as_deref())
-        .and_then(|resolved| inspect(&resolved.socket, caller.as_deref(), &resolved.label))
-    {
+    let resolved = match resolve_workspace(inputs, target, caller.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(error) => return report_failure(&error, show.json),
+    };
+    let snapshot = match inspect(&resolved.socket, caller.as_deref(), &resolved.label) {
         Ok(snapshot) => snapshot,
         Err(error) => return report_failure(&error, show.json),
     };
@@ -3260,13 +3262,13 @@ fn show_popup(inputs: &Inputs, show: PopupShow, target: WorkspaceTarget) -> Resu
             show.json,
         );
     }
-    control(
-        inputs,
+    send_control(
+        &resolved,
+        caller,
         show.action(&snapshot.active_tab),
-        show.json,
-        false,
-        target,
-        false,
+        None,
+        (show.json, false),
+        write_stdout,
     )
 }
 
@@ -3282,9 +3284,11 @@ fn hide_popup(
         Ok(caller) => caller,
         Err(error) => return report_failure(&error, json),
     };
-    let snapshot = match resolve_workspace(inputs, target.clone(), caller.as_deref())
-        .and_then(|resolved| inspect(&resolved.socket, caller.as_deref(), &resolved.label))
-    {
+    let resolved = match resolve_workspace(inputs, target, caller.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(error) => return report_failure(&error, json),
+    };
+    let snapshot = match inspect(&resolved.socket, caller.as_deref(), &resolved.label) {
         Ok(snapshot) => snapshot,
         Err(error) => return report_failure(&error, json),
     };
@@ -3300,7 +3304,7 @@ fn hide_popup(
         tab: tab.id.clone(),
         instance: popup,
     });
-    control(inputs, action, json, false, target, false)
+    send_control(&resolved, caller, action, None, (json, false), write_stdout)
 }
 
 /// `eon sidebar`'s verb.
@@ -3413,19 +3417,20 @@ fn close_column(
     if let Err(error) = validate_action(caller.clone(), action.clone()) {
         return report_failure(&failure("malformed-action", error.detail), json);
     }
-    let resolved = match resolve_workspace(inputs, target.clone(), caller.as_deref()) {
+    let resolved = match resolve_workspace(inputs, target, caller.as_deref()) {
         Ok(resolved) => resolved,
         Err(error) => return report_failure(&error, json),
     };
-    let response = match send_action_from(Ok(&resolved.socket), caller, action) {
+    let response = match send_action_from(Ok(&resolved.socket), caller.clone(), action) {
         Ok(response) => response,
         Err(error) => return report_failure(&unreachable_supervisor(error, &resolved.label), json),
     };
     match response {
         ControlResponse::Workspace(Response::Confirm(scope)) => {
             if yes {
-                control(
-                    inputs,
+                send_control(
+                    &resolved,
+                    caller,
                     Action::CloseColumn {
                         pane,
                         consent: Some(CloseConsent {
@@ -3439,10 +3444,9 @@ fn close_column(
                             end: scope.end,
                         }),
                     },
-                    json,
-                    false,
-                    target,
-                    true,
+                    None,
+                    (json, false),
+                    write_stdout,
                 )
             } else {
                 report_column_refusal(&scope, false, json)

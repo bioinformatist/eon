@@ -517,10 +517,12 @@ pub(crate) fn resolve_or_route_window_generation(
                     ));
                 }
                 None => {
-                    let msg = format!(
-                        "Eon window {shown} runs generations of {} Eon builds and none is this build's; run the command from a terminal of the one to target",
-                        scan.live.len()
+                    let mut msg = format!(
+                        "Eon window {shown} runs generations with no unique match for this build"
                     );
+                    if !reload {
+                        msg.push_str("; run the command from a terminal of the one to target");
+                    }
                     return Err(failure(
                         code("supervisor-unavailable", "ambiguous-window"),
                         msg,

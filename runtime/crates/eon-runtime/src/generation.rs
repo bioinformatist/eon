@@ -1481,8 +1481,7 @@ pub(super) fn window_generation(
             }
         }
         records => Err(format!(
-            "Eon window {id} runs generations of {} Eon builds and none is this build's; run `eon window attach {id}` with the `eon` of the one to present: {}",
-            records.len(),
+            "Eon window {id} runs generations with no unique match for this build: {}",
             records
                 .iter()
                 .map(|record| {

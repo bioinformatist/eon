@@ -10,6 +10,10 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- If the selected window ends, `popup show`, `popup hide` and `column close --yes`
+  now fail without sending the action to another window (`eon-e7758`).
+- `window ls` and `w-default` now agree on which window is selectable beside
+  damaged entries, and ambiguity errors say when this build has no unique match (`eon-1p0l8`).
 - Quit and Stop questions and refusals now escape control characters in
   terminal and window names (`eon-uppdy`).
 - If reopening a window fails after you change the quota widgets, Eon keeps polling the previous providers and retains their readings (`eon-p6t6l`).

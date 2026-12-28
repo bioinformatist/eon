@@ -12447,7 +12447,7 @@ fn workspace_control_follows_the_exact_caller_across_generations() {
     );
     assert_eq!(ambiguous.status.code(), Some(1), "{}", stdout(&ambiguous));
     assert!(stdout(&ambiguous).contains("\"code\":\"ambiguous-window\""));
-    assert!(stdout(&ambiguous).contains("none is this build's"));
+    assert!(stdout(&ambiguous).contains("no unique match for this build"));
     assert!(!stdout(&ambiguous).contains("--generation"));
     assert!(!stdout(&ambiguous).contains(previous_id));
     // `--generation` no longer narrows a window to one of its generations.
@@ -20989,6 +20989,285 @@ fn record_window_identity(
     let path = generation_parent(runtime).join(generation).join("identity");
     fs::write(&path, bytes).unwrap();
     fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn before_window_ends(action: ProtocolAction) -> Response {
+    use eon_workspace_protocol::v52 as v;
+    if let ProtocolAction::CloseColumn { pane, .. } = action {
+        return Response::Confirm(v::CloseScope {
+            generation: OTHER_BUILD.into(),
+            pane: pane.clone(),
+            end: v::CloseEnd::Column,
+            session: "s1".into(),
+            terminals: vec![v::CloseTerminal {
+                target: TerminalTarget {
+                    workspace: "s1".into(),
+                    tab: "t1".into(),
+                    id: TargetId::Pane(pane),
+                    terminal: "terminal-1".into(),
+                },
+                run: "fixture-run".into(),
+                name: "shell".into(),
+                busy: false,
+            }],
+            untracked: vec![],
+        });
+    }
+    assert!(matches!(action, ProtocolAction::Workspace(Action::Inspect)));
+    Response::Snapshot(Snapshot {
+        focus: None,
+        released_shortcuts: Default::default(),
+        input_locked: false,
+        input_lock: v::Shortcut {
+            modifiers: v::ALT | SHIFT,
+            key: "KeyI".into(),
+        },
+        generation: OTHER_BUILD.into(),
+        created_build: OTHER_BUILD.into(),
+        active_build: OTHER_BUILD.into(),
+        workspace: "s1".into(),
+        active_workspace: "s1".into(),
+        workspaces: vec![v::WorkspaceInfo {
+            id: "s1".into(),
+            persistent_id: None,
+            registration_error: None,
+            name: None,
+            tab_count: 1,
+            attention: None,
+            recency: 0,
+        }],
+        active_tab: "t1".into(),
+        geometry: v::PopupGeometry {
+            side_margin: 8.5,
+            vertical_margin: 4.0,
+        },
+        entries: vec![v::PopupEntry {
+            id: "files".into(),
+            label: "Files".into(),
+            shortcut: v::PopupKey::Unbound,
+        }],
+        tabs: vec![Tab {
+            id: "t1".into(),
+            directory: b"/".to_vec(),
+            pending: true,
+            selected_pane: None,
+            selected_popup: Some("u1".into()),
+            columns: vec![],
+            popups: vec![Popup {
+                id: "u1".into(),
+                entry: "files".into(),
+                session: "terminal-1".into(),
+                endpoint: b"/u1".to_vec(),
+                attention: None,
+            }],
+            attention_rollup: None,
+        }],
+        codex_quota: None,
+        claude_quota: None,
+        google_quota: None,
+        codex_quota_failure: None,
+        claude_quota_failure: None,
+        google_quota_failure: None,
+        sidebar: v::Sidebar::Closed,
+        attention_queue: vec![],
+        running: None,
+        busy: None,
+    })
+}
+
+#[test]
+fn popup_and_column_actions_never_follow_a_replacement_window() {
+    use Action::{InspectPresentation, InspectRuntime};
+    const NEXT: &str = "g1-00000000000000000000000000000002";
+    let cases: [&[&str]; 3] = [
+        &["popup", "show", "scrollback", "--json"],
+        &["popup", "hide", "u1", "--json"],
+        &["column", "close", "p1", "--yes", "--json"],
+    ];
+    let results = cases.map(|args| {
+        let root = temporary_directory();
+        let runtime = root.join("r");
+        let mut listener = generation_listener(&runtime, OTHER_BUILD);
+        let replacement = generation_parent(&runtime).join(NEXT).join("eon.sock");
+        let server = thread::spawn(move || {
+            let mut id = OTHER_BUILD;
+            let mut attempted = 0;
+            loop {
+                let (mut stream, _) = listener.accept().unwrap();
+                let bytes = read_request(&mut stream);
+                if stop::is_reserved(&bytes) {
+                    return attempted;
+                }
+                let response = match decode_request(&bytes).unwrap().action {
+                    ProtocolAction::Workspace(InspectPresentation | InspectRuntime) => {
+                        encode_lifecycle_response(&LifecycleResponse::Runtime(previous_runtime(id)))
+                    }
+                    action if id == OTHER_BUILD => {
+                        let reply = before_window_ends(action);
+                        // Publish the replacement before the client can read the first reply.
+                        drop(listener);
+                        fs::remove_dir_all(generation_parent(&runtime).join(id)).unwrap();
+                        id = NEXT;
+                        listener = generation_listener(&runtime, id);
+                        encode_response(&reply)
+                    }
+                    _ => {
+                        attempted += 1;
+                        continue;
+                    }
+                };
+                stream.write_all(&response.unwrap()).unwrap();
+            }
+        });
+        let mut command = quit_command(&root);
+        command.args(["--window", "w-default"]);
+        let output = command.args(args).output().unwrap();
+        let mut end = UnixStream::connect(replacement).unwrap();
+        end.write_all(&stop::encode_request(NEXT).unwrap()).unwrap();
+        let attempted = server.join().unwrap();
+        fs::remove_dir_all(root).unwrap();
+        (output.status.code(), attempted)
+    });
+    assert_eq!(results, [(Some(4), 0); 3]);
+}
+
+#[test]
+fn default_listing_checks_the_reserved_path_even_when_inventory_spells_it_differently() {
+    for name in ["default", "w-default"] {
+        let root = temporary_directory();
+        let runtime = root.join("r");
+        let run = |args: &[&str]| quit_command(&root).args(args).output().unwrap();
+        let versions = run(&["versions"]);
+        let current = stdout(&versions).split_whitespace().nth(2).unwrap();
+        let listener = generation_listener(&runtime, GEN_STOP_DEF);
+        let parent = generation_parent(&runtime);
+        let upper = name.to_ascii_uppercase();
+        mkdir_700(&parent.join(&upper));
+        record_window_identity(&runtime, GEN_STOP_DEF, OTHER_BUILD, current, None);
+        let mut reply = previous_runtime(GEN_STOP_DEF);
+        reply.active_build = current.into();
+        let peer = thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let action = decode_request(&read_request(&mut stream)).unwrap().action;
+            assert!(matches!(action, ProtocolAction::Workspace(_)));
+            // On case-sensitive volumes, make the same path resolve after enumeration.
+            let reserved = parent.join(name);
+            if !reserved.exists() {
+                symlink(upper, reserved).unwrap();
+            }
+            let bytes = encode_lifecycle_response(&LifecycleResponse::Runtime(reply)).unwrap();
+            stream.write_all(&bytes).unwrap();
+            listener
+        });
+        let rows = collection(&run(&["window", "ls", "--json"]), "windows");
+        let _listener = peer.join().unwrap();
+        let stop = run(&["window", "stop", "w-default", "--json"]);
+        fs::remove_dir_all(root).unwrap();
+        json_error(&stop, "unknown-window", 3);
+        assert_eq!(rows[0]["state"], "live");
+        assert_eq!(rows[0]["default"], false, "{rows}");
+        assert_ne!(rows[0]["short_id"], "w-default");
+    }
+}
+
+#[test]
+fn listing_and_ambiguity_advice_respect_what_can_be_selected() {
+    let mut f = GenerationStopFixture::new(&[], &[]);
+    let dir = f.root.join("r");
+    let w = f.window_dir();
+    let versions = f.run(&["versions"]);
+    let current = stdout(&versions).split_whitespace().nth(2).unwrap();
+    for (root, id) in [(&dir, GEN_STOP_DEF), (&w, GEN_STOP_A), (&w, GEN_STOP_B)] {
+        let mut reply = previous_runtime(id);
+        reply.active_build = current.into();
+        let server = serving_supervisor(root, reply, None, &f.stops);
+        f.servers.push(server);
+        record_window_identity(root, id, OTHER_BUILD, current, None);
+    }
+    let list = || collection(&f.run(&["window", "ls", "--json"]), "windows");
+    let mut advertised = Vec::new();
+    for name in ["default", "w-default"] {
+        let path = generation_parent(&dir).join(name);
+        mkdir_700(&path);
+        let rows = list();
+        let stop = f.run(&["window", "stop", "w-default", "--json"]);
+        fs::remove_dir(path).unwrap();
+        json_error(&stop, "unknown-window", 3);
+        assert_eq!(rows[0]["state"], "live");
+        advertised.push(rows[0]["default"].as_bool().unwrap());
+    }
+    record_window_identity(&dir, GEN_STOP_DEF, OTHER_BUILD, OTHER_BUILD, None);
+    let rows = list();
+    record_window_identity(&dir, GEN_STOP_DEF, OTHER_BUILD, current, None);
+    assert_eq!(rows[0]["state"], "corrupt");
+    assert_eq!(rows[0]["default"], false);
+    for (action, hint) in [("attach", "window attach"), ("reload", "from a terminal")] {
+        let out = f.run(&["window", action, "w-01234567"]);
+        let error = String::from_utf8_lossy(&out.stderr);
+        assert!(error.contains("no unique match"), "{error}");
+        advertised.push(error.contains(hint));
+    }
+    assert_eq!(advertised, [false; 4]);
+}
+
+fn stop_default_with_sibling(second_match: bool) -> (serde_json::Value, Output, Vec<String>) {
+    let root = temporary_directory();
+    let runtime = root.join("r");
+    let run = |args: &[&str]| quit_command(&root).args(args).output().unwrap();
+    let versions = run(&["versions"]);
+    let current = stdout(&versions).split_whitespace().nth(2).unwrap();
+    let stops = Arc::new(Mutex::new(Vec::new()));
+    let mut servers = Vec::new();
+    for n in 1..=2 {
+        if n == 2 && !second_match {
+            mkdir_700(&generation_parent(&runtime).join("broken"));
+            break;
+        }
+        let id = format!("g1-{n:032x}");
+        let mut reply = previous_runtime(&id);
+        reply.active_build = current.into();
+        let server = serving_supervisor(&runtime, reply, None, &stops);
+        record_window_identity(&runtime, &id, OTHER_BUILD, current, None);
+        servers.push((id, server));
+    }
+    let windows = collection(&run(&["window", "ls", "--json"]), "windows");
+    let output = run(&["window", "stop", "w-default", "--json"]);
+    let reached = stops.lock().unwrap().clone();
+    for (id, server) in servers {
+        if !reached.contains(&id) {
+            let cleanup = run(&["window", "stop", &format!("w-{id}"), "--json"]);
+            assert!(cleanup.status.success(), "{cleanup:?}");
+        }
+        server.join().unwrap();
+    }
+    fs::remove_dir_all(root).unwrap();
+    (windows, output, reached)
+}
+
+#[test]
+fn default_stop_selects_the_advertised_lifetime_beside_damage() {
+    let (windows, output, reached) = stop_default_with_sibling(false);
+    let rows = windows.as_array().unwrap();
+    assert!(rows.iter().any(|row| row["state"] == "corrupt"));
+    let row = rows.iter().find(|row| row["default"] == true).unwrap();
+    assert_eq!(row["short_id"], "w-default");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(reached.len(), 1);
+    assert_eq!(row["id"], format!("w-{}", reached[0]));
+}
+
+#[test]
+fn two_active_matches_have_no_unique_default() {
+    let (windows, output, reached) = stop_default_with_sibling(true);
+    assert!(reached.is_empty());
+    json_error(&output, "ambiguous-window", 1);
+    let rows = windows.as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for row in rows {
+        assert_eq!(row["default"], false);
+        assert!(stdout(&output).contains(row["id"].as_str().unwrap()));
+    }
+    assert!(!stdout(&output).contains("none is this build's"));
 }
 
 // A compatible older namespace, without changing the CLI binary or using the user's runtime.

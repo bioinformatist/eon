@@ -41,6 +41,7 @@ pub(super) const WINDOW_RUNTIME: &str = "EON_WINDOW_RUNTIME_DIR";
 
 /// The preferred window in the default namespace (EON-C23).
 pub(super) const DEFAULT_WINDOW: &str = "w-default";
+const DEFAULT_NAMES: [&str; 2] = ["default", DEFAULT_WINDOW];
 /// What `eon window ls --json` and `eon window stop --json` open (EON-C10, EON-C23).
 pub(super) const WINDOWS_ROOT: &str = "{\"schema_version\":1,\"windows\":[";
 
@@ -175,6 +176,29 @@ pub(super) fn default_namespace_id(generation: &str, preferred: &str) -> String 
     }
 }
 
+fn check_default_alias(base: &Path) -> Result<(), Failure> {
+    DEFAULT_NAMES.into_iter().try_for_each(|name| {
+        let entry = base.join(LEGACY_PARENT).join(name);
+        let detail = match fs::symlink_metadata(&entry) {
+            Ok(_) => return Err(damaged_window(DEFAULT_WINDOW, name)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => format!("cannot inspect {}: {e}", entry.display()),
+        };
+        Err(failure("supervisor-unavailable", detail))
+    })
+}
+
+fn preferred_default(
+    namespace: Namespace<'_>,
+    current: &str,
+    records: &[GenerationRecord],
+) -> Option<String> {
+    let ids: Vec<_> = records.iter().map(|record| record.id.clone()).collect();
+    let id = preferred_window_generation(namespace, current, &ids).ok()??;
+    let record = records.iter().find(|record| record.id == id)?;
+    (valid_generation(id) && record.state != "corrupt").then(|| id.to_owned())
+}
+
 /// Every running window, as `running_windows` orders it, with each
 /// namespace that cannot be inspected in its place. With `remove_dead`, what
 /// dead generations left is removed on the way.
@@ -190,17 +214,8 @@ fn window_listing(
     let mut preferred = None;
     match running_generations_until(inputs, default, remove_dead, inspection) {
         Ok(records) => {
-            preferred = preferred_window_generation(
-                default,
-                &current,
-                &records
-                    .iter()
-                    .map(|record| record.id.clone())
-                    .collect::<Vec<_>>(),
-            )
-            .unwrap_or(None)
-            .filter(|id| valid_generation(id))
-            .map(str::to_owned);
+            preferred = preferred_default(default, &current, &records)
+                .filter(|_| check_default_alias(base).is_ok());
             windows.extend(records.into_iter().map(|record| {
                 (
                     default_namespace_id(&record.id, preferred.as_deref().unwrap_or("")),
@@ -371,8 +386,7 @@ fn select_window(
 ) -> Result<(Window, String), Failure> {
     // A default-namespace directory that names no generation keeps its raw
     // name as its ID; an argument that names or reaches one selects nothing,
-    // and never another window. Only an entry named `default` could be
-    // `default`, so it needs no listing.
+    // and never another window.
     let unavailable = |error| failure("supervisor-unavailable", error);
     if let Some(generation) = argument
         .strip_prefix("w-")
@@ -441,20 +455,7 @@ fn select_window(
         ));
     }
     if argument == DEFAULT_WINDOW {
-        let parent = base.join(LEGACY_PARENT);
-        for name in ["default", DEFAULT_WINDOW] {
-            let entry = parent.join(name);
-            match fs::symlink_metadata(&entry) {
-                Ok(_) => return Err(damaged_window(argument, name)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(unavailable(format!(
-                        "cannot inspect {}: {error}",
-                        entry.display()
-                    )));
-                }
-            }
-        }
+        check_default_alias(base)?;
         return Ok((
             Window::Default(default_generation(inputs, base, inspection)?),
             DEFAULT_WINDOW.into(),
@@ -597,27 +598,25 @@ fn default_generation(
     if records.is_empty() {
         return Ok(current);
     }
-    if let Some(damaged) = records.iter().find(|record| !valid_generation(&record.id)) {
-        return Err(damaged_window(DEFAULT_WINDOW, &damaged.id));
-    }
-    if let Some(record) = records.iter().find(|record| record.state == "corrupt") {
-        return Err(unavailable(record.detail.clone()));
-    }
-    let ids: Vec<_> = records.iter().map(|record| record.id.clone()).collect();
-    if let Some(preferred) = preferred_window_generation(default, &current, &ids).unwrap_or(None) {
+    if let Some(preferred) = preferred_default(default, &current, &records) {
         if let Some(record) = records
             .iter()
             .find(|record| record.id == preferred && record.busy_refusal)
         {
             return Err(unavailable(record.detail.clone()));
         }
-        return Ok(preferred.to_owned());
+        return Ok(preferred);
+    }
+    if let Some(damaged) = records.iter().find(|record| !valid_generation(&record.id)) {
+        return Err(damaged_window(DEFAULT_WINDOW, &damaged.id));
+    }
+    if let Some(record) = records.iter().find(|record| record.state == "corrupt") {
+        return Err(unavailable(record.detail.clone()));
     }
     Err(cli_failure(
         "ambiguous-window",
         format!(
-            "{DEFAULT_WINDOW} runs generations of {} Eon builds and none is this build's: {}; select one with `--window ID` or `eon window attach ID`",
-            records.len(),
+            "{DEFAULT_WINDOW} runs generations with no unique match for this build: {}; select one with `--window ID` or `eon window attach ID`",
             records
                 .iter()
                 .map(|record| format!(
