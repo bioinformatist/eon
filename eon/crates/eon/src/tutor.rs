@@ -155,7 +155,7 @@ const LESSONS: &[Lesson; 10] = &[
             Text("Goal: find your configured Agent."),
             Popup("agent", "eon popup show agent"),
             Text("It may need your installed provider."),
-            Text("Hide the popup; hiding does not stop it."),
+            Text("By default, hiding Agent keeps it running."),
             Text("Tutor never starts an agent for you."),
             Text("No provider? You can continue below."),
         ],

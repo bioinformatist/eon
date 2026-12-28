@@ -1656,7 +1656,7 @@ type HelpRow = (&'static str, &'static str, &'static str);
 const HELP_SECTIONS: &[(&str, &[HelpRow])] = &[
     ("Start", &[
         ("eon", "Open or present the window", ""),
-        ("run", "Start a fresh window", "[--dir DIR] [--no-anima] [-- COMMAND...]"),
+        ("run", "Start the current window if it is not running", "[--dir DIR] [--no-anima] [-- COMMAND...]"),
         ("tutor", "Print lessons and save progress", ""),
     ]),
     #[cfg(target_os = "linux")]
@@ -1778,6 +1778,7 @@ const COMMON_HELP: &[&str] = &[
 #[rustfmt::skip]
 const HELP_NOTES: &[(&[&str], &str)] = &[
     (&["run", "eon"], "eon [--dir DIR] [--no-anima] opens or presents the current window.
+Use eon window new for an independent window.
 --dir DIR opens the first tab in DIR without quick search or startup animation,
 or adds a new tab in DIR when recovering live terminals.
 --no-anima skips startup animation. Give an exact first command after --.
@@ -1813,6 +1814,7 @@ and durable ID in created_persistent_id. Inspect after an uncertain result
 before retrying."),
     (&["tab create"], "Without --dir, choose a directory. An exact COMMAND needs an Eon terminal."),
     (&["pane create"], "Create a pane in the caller's tab, or in the active tab outside Eon.
+An exact COMMAND needs an Eon terminal.
 --no-focus keeps pane selection and any popup. With --tab, the pane goes in
 that tab and the active tab and shown session stay as they are."),
     (&["tab close", "pane close"], "Busy tab/pane closes ask in human mode and require --yes with --json.
@@ -1827,8 +1829,9 @@ Column close never reads stdin."),
 closed or its terminal ended), needs-input, attention (needs input, error or
 finished) or ended. The target follows its terminal. There is no default
 timeout. Exits 1 on wait-timeout and 3 on target-gone, as when the window ends."),
-    (&["pane send"], "Paste up to 64 KiB, or use --enter alone. --enter waits for the configured
-[agents] send_enter_delay_ms before pressing Enter. --force bypasses the typing
+    (&["pane send"], "Paste up to 64 KiB, or use --enter alone for an immediate Enter.
+With nonempty text, --enter waits for the configured [agents]
+send_enter_delay_ms before pressing Enter. --force bypasses the typing
 refusal only. focused targets the person's keyboard-focused terminal. Eon
 refuses an unknown or unfocused window or missing terminal focus. Enter after
 a focused send requires the same focused terminal after the delay.
@@ -1836,8 +1839,9 @@ a focused send requires the same focused terminal after the delay.
 It checks again before the Enter that follows TEXT and refuses focused.
 Use up to 64 --key options, in order, without TEXT, --stdin or --enter.
 KEY is escape, enter, tab, backspace, space, up, down, left, right, home, end,
-pageup, pagedown, insert, delete, f1-f12 or one character. It can begin with
-shift+, ctrl+, alt+ or super+."),
+pageup, pagedown, insert, delete, f1-f12 or one non-space printable US ASCII
+character. Use space for a space. Modifiers are shift+, ctrl+, alt+ and super+.
+For shifted punctuation after a modifier, use shift+ and the unshifted key."),
     (&["popup show"], "Start an entry only when its tab has no instance of it. Use focus uN for an
 existing popup and popup hide uN to dismiss it. --tab keeps the active tab
 and shown session. Omit it to use the active tab. Popup focus selects its tab.

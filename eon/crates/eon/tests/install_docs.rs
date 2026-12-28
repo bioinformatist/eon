@@ -39,7 +39,7 @@ fn pasted_install_commands_stop_on_failure() {
             .unwrap();
         let dir = home.path().join("downloads");
         let calls = fs::read_to_string(dir.join("calls")).unwrap_or_else(|_| panic!("{output:?}"));
-        let extracted = dir.join("eon-VERSION-x86_64-linux/extracted").exists();
+        let extracted = dir.join("eon-0.2.1-x86_64-linux/extracted").exists();
         if output.status.success() != success
             || calls.trim().replace('\n', " ") != expected
             || extracted != (case == "good")
@@ -55,7 +55,7 @@ const FIXTURE: &str = r#"
 mkdir downloads
 cd downloads
 if [ -z "$2" ]; then
-    d=eon-VERSION-x86_64-linux
+    d=eon-0.2.1-x86_64-linux
     mkdir "$d" "$HOME/.config" "$HOME/.config/eon"
     printf '#!%s\necho "${1:-launch}" >> calls\n' "$(command -v sh)" > "$d/eon"
     chmod +x "$d/eon"

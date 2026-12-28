@@ -245,7 +245,8 @@ early exit for up to 250 ms before handing off the running process.
 With a plain Nix profile install, open
 `~/.nix-profile/Applications` or `~/.local/state/nix/profile/Applications`
 through Finder's **Go > Go to Folder**, then open `Eon.app` or drag it to
-the Dock. Keep the Dock target through the
+the Dock. If your profile is elsewhere, open its `Applications` folder.
+Keep the Dock target through the
 profile path so upgrades follow the profile. Nix does not copy profile apps
 into the user's Applications folder automatically.
 

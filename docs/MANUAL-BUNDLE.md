@@ -80,19 +80,20 @@ files, then verify the signature and the archive before extraction or
 execution:
 
 ```sh
+v=0.2.1
 ssh-keygen -Y verify -f "$HOME/.config/eon/allowed_signers" \
   -I eon-release -n eon-bundle -s SHA256SUMS.sig < SHA256SUMS &&
-  awk 'NF == 2 && $2 == "eon-VERSION-x86_64-linux.tar.zst"' SHA256SUMS |
+  awk -v archive="eon-$v-x86_64-linux.tar.zst" 'NF == 2 && $2 == archive' SHA256SUMS |
     sha256sum -c - &&
-  tar --zstd -xf eon-VERSION-x86_64-linux.tar.zst &&
-  ./eon-VERSION-x86_64-linux/eon versions &&
-  ./eon-VERSION-x86_64-linux/eon
+  tar --zstd -xf "eon-$v-x86_64-linux.tar.zst" &&
+  "./eon-$v-x86_64-linux/eon" versions &&
+  "./eon-$v-x86_64-linux/eon"
 ```
 
 The signature check shows that the release key signed the checksums, and
 `sha256sum -c` checks the entry for that exact archive. If the entry is
 missing or the checksum differs, the commands stop. With the GitHub CLI,
-`gh attestation verify eon-VERSION-x86_64-linux.tar.zst -R eonterm/eon`
+`v=0.2.1 && gh attestation verify "eon-$v-x86_64-linux.tar.zst" -R eonterm/eon`
 additionally shows that this repository's release workflow built the archive.
 Published releases are signed with the release key Lucca holds. The retained
 development candidate used a disposable proof key whose private part was

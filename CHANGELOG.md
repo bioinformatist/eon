@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Install instructions now use v0.2.1, and the guides, help and tutor clarify
+  window commands, popups and keys (`eon-iy7y6`).
 - Eon skips terminal logs when it rejects the log directory and keeps live logs during cleanup (`eon-15qpb`).
 - A terminal now closes even if its host sent a broken or unexpected reply before Stop (eon-yv8v5).
 - A late Editor reply leaves a newer popup running in front, and `eon edit --json` names the Editor popup in `edited_popup` (eon-gkt87).
@@ -134,9 +136,9 @@ names the old key and its replacement.
   folder, outside requests from `eon pane create` and `eon edit` in pane mode
   now leave the popup open and return `choose-directory-first`. The window's
   New pane and New column keys leave the popup open too (eon-rjvc4).
-- If a pane or tab switch succeeds before its updated view arrives, or its
-  answer is lost, Alt+W and Alt+Shift+W wait for that view instead of closing
-  the previous selection (`eon-iarra`).
+- If a pane or tab switch succeeds before its updated view arrives, Alt+W and
+  Alt+Shift+W wait for that view. A lost reply can cancel Close. Retry after
+  the view refreshes (`eon-iarra`).
 - Once a switch is confirmed in the workspace snapshot, Alt+W and Alt+Shift+W
   use the selection at keypress, even while the sidebar is updating
   (`eon-61jnc`).
@@ -162,7 +164,7 @@ names the old key and its replacement.
   wrapper's foreground group handles Ctrl+C and continues, the wrapper
   waits and returns the command's exit status. In a terminal, processes
   the command started can keep running after it exits and the slot is free.
-  Without a terminal, the wrapper also stops and waits for adopted children
+  On cancellation without a terminal, the wrapper stops and waits for adopted children
   (`eon-unoxy`). The first cancellation sets the logged status, and
   normally the shell status, to 128 plus the signal number.
   Sending KILL to the wrapper (`eon-a66un`) or running where it cannot
@@ -238,7 +240,8 @@ names the old key and its replacement.
   the build rewrote the tag before the removal (EON-C37, `eon-bvir6`,
   `eon-w93gm`).
 - When `--wait` runs out during an admission, `eon agent launch` and
-  `eon agent run` now hold with exit 75. After the deadline the admission reads
+  `eon agent run` now hold with exit 75 unless another error ends admission.
+  After the deadline the admission reads
   no further backend and starts no quota `refresh`, folder-trust write or
   `prepare` command. A project guard, a backend check or a `prepare` command
   that already runs may still finish late. An already-started backend check may
@@ -271,8 +274,8 @@ names the old key and its replacement.
   the value of an option that needs one. (`eon-izn9v`, EON-C40)
 - A booked quiet window goes back into the queue at full length when a landing,
   a protected job or another grant gets in the way, or when a crash interrupts it.
-  It still ends if the grant cannot be made within 15 minutes after its hold
-  starts, or before the window's own end if that is sooner. Time in which the
+  A recorded waiting grant expires 15 minutes after its hold starts or at
+  the window's end, whichever comes first. Time in which the
   scheduler is down counts. It also ends if someone shortens the hold below
   the window's end (`eon-w7hv8`). Wake commands run outside the booking lock with a
   30-second limit. Their process group stops even on success, including
@@ -288,7 +291,7 @@ names the old key and its replacement.
   each time, as before, set `conversation = "new"` under `[popups.agent]`. The
   new default `"same"` reopens the tab's own Claude conversation, and asks first
   when that conversation is still open in another pane, when Eon cannot tell, or
-  when it did not open last time. For this, Eon adds hooks to the `claude`
+  when Claude did not report on the last reopen. Eon adds hooks to the `claude`
   command that report the conversation ID and never keep prompt text. This covers
   Claude started by the built-in Agent popup without an agent configuration.
   Explicit commands and other agents start as before (`eon-dol0n.2`, EON-C10,
@@ -304,9 +307,9 @@ names the old key and its replacement.
   `eon pane read` and `eon pane history` now report `terminal-ended` as soon as
   Eon sees it. Before, they could wait two seconds, and a send could still write
   its input (`eon-yymo2`, EON-C35, EON-C36).
-- Google quota checks now slow down when `agy` exits normally and its report
-  shows spent turns or tokens. This also applies when the status is missing
-  or unknown. Eon shows `provider_error` as the reason. Claude quota widgets now
+- Google quota checks now also slow down when `agy` exits normally and reports
+  spent turns or tokens with a missing or unknown status.
+  Eon shows `provider_error` as the reason. Claude quota widgets now
   skip a model window if its shortened name contains a control character,
   even at either end. Other windows remain visible (`eon-mufu7`).
 - Eon no longer links the tail of an address wrapped across the top of a pane.
@@ -319,9 +322,8 @@ names the old key and its replacement.
   wrap. Scrolling down one row usually brings it back. In a full-screen
   program, an old wrap mark can keep it hidden. Links the program marks
   itself still work (`eon-rymly`).
-- Pressing Alt+W or Alt+Shift+W just after choosing another pane or tab now
-  waits for the selection to take effect, so it no longer closes the pane
-  or tab you left (`eon-p6ssa`).
+- Pressing Alt+W or Alt+Shift+W during a pane or tab switch no longer closes
+  the pane or tab you left (`eon-p6ssa`).
 - Switching to another tab or session clears the keyboard focus on the Close tab
   button, so Enter or Space no longer closes the tab that just appeared
   (`eon-dud7p`).

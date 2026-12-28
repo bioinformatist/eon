@@ -19,8 +19,7 @@ commands are unnecessary on the target machine. `ssh-keygen`, `curl` and
 
 ## Install a release
 
-The commands below install v0.2.0, Eon's first beta, from its published GitHub
-release.
+The commands below install v0.2.1 from its published GitHub release.
 
 A release's directory, `https://github.com/eonterm/eon/releases/download/vVERSION/`,
 holds the exact archive `eon-VERSION-x86_64-linux.tar.zst`, the installer,
@@ -61,7 +60,7 @@ Download the installer, check it against the signed checksums, then install
 with a dry run first, as one chain:
 
 ```sh
-v=0.2.0
+v=0.2.1
 base=https://github.com/eonterm/eon/releases/download/v$v
 curl -fL --remote-name-all "$base/eon-install-x86_64-linux" "$base/SHA256SUMS" "$base/SHA256SUMS.sig" &&
   ssh-keygen -Y verify -f "$HOME/.config/eon/allowed_signers" -I eon-release -n eon-bundle -s SHA256SUMS.sig < SHA256SUMS &&
@@ -128,8 +127,8 @@ rollback. Neither receipt establishes trust or prefix ownership on its own.
 
 `eon update --check [--json] [--prefix /ABS/PREFIX]` discovers the greatest
 published numbered official Linux release and its exact archive URL. Without
-`--prefix`, only the managed prefix whose selected payload owns the running
-`eon` is eligible for discovery. The check validates the private prefix,
+`--prefix` or a configured target, discovery checks only the managed prefix
+whose selected payload owns the running `eon`. The check validates the private prefix,
 selectors and receipts without writing it. For an explicit prefix that does not
 own the running `eon`, the installed version is the receipt's URL version and
 has not been checked against that payload's executable. Manual extractions remain unmanaged.

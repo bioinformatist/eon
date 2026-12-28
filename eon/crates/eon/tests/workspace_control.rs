@@ -1124,6 +1124,16 @@ fn help_is_readable_and_does_not_start_or_prepare_a_workspace() {
     }
     for (args, present, absent) in [
         (
+            &["run", "-h"][..],
+            &["if it is not running", "window new"][..],
+            &["fresh window"][..],
+        ),
+        (
+            &["pane", "create", "-h"],
+            &["COMMAND needs an Eon terminal"],
+            &[],
+        ),
+        (
             &["pane", "--help"][..],
             &["pane create", "pane send", "--stdin", "--yes"][..],
             &["tab create", "edit [--json]"][..],
@@ -1142,6 +1152,9 @@ fn help_is_readable_and_does_not_start_or_prepare_a_workspace() {
                 "--force",
                 "typing",
                 "send_enter_delay_ms",
+                "With nonempty text, --enter waits",
+                "non-space printable US ASCII",
+                "unshifted key",
             ],
             &["pane create", "pane read"],
         ),

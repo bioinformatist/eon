@@ -1316,7 +1316,9 @@ decorations](../venus/docs/PRESENTATION.md#window-background-and-decorations).
 
 `detect_local_hosts`, in Eon and eonbase alike, makes plain-text
 `localhost:3000`, `127.0.0.1:8080` and `[::1]:5173`, with an optional path, a
-link like a printed `http://` URL: Ctrl+click opens and Ctrl+Shift+C copies
+link like a printed `http://` URL. On Linux, Ctrl+click opens it and Ctrl+Shift+C
+copies it. On macOS, use Command+click and Command+C. To copy the hovered
+link, first clear any text selection. The copy includes
 `http://` followed by the text. Set it to `false` to link only URLs with a
 scheme. See [Hyperlinks](../venus/docs/INTERACTION.md#hyperlinks).
 
@@ -1334,7 +1336,7 @@ default by accident). Setting `ui_font_family = "Open Sans"` also selects Eon's
 packaged copy rather than a host-installed Open Sans, the same as omitting it.
 Setting it to an unavailable or unusable family falls
 back to packaged Open Sans and logs a diagnostic rather than failing startup.
-It applies when a window opens, reopens or reloads (`eon window reload`).
+It applies when a window opens, reopens or reloads (`eon window reload ID`).
 Terminal cell font resolution (`font_family`, `font_fallbacks`) is unchanged.
 The terminal package includes Open Sans for interface text, DejaVu for ordinary
 text, Nerd Font icons, Accelerando and, on Linux, Noto Color Emoji; it does not
@@ -1731,7 +1733,7 @@ built-in route. Other agents, a managed launch and an explicit command start the
 same way with either value.
 To choose a command directly, set `[popups.agent] command` to its argv, for example
 `["claude", "--resume"]` for Claude's session picker. A window reads its popup
-commands when its supervisor starts, and `eon window reload` keeps them, so
+commands when its supervisor starts, and `eon window reload ID` keeps them, so
 open a new window to use an edited command. On Linux with an agent
 configuration, keep the picker with the backend's `popup_command` in agent.toml
 instead, because `[popups.agent] command` bypasses the managed launch and its

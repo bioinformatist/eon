@@ -141,7 +141,7 @@ prints `held: REASON; retrying for up to DURATION` once and repeats its reading
 lines only when they change; at the deadline it exits 75 with
 `REASON; still held after waiting DURATION`. Without `--wait` an admission
 makes one attempt. The popup takes no `--wait`.
-No attempt starts at the deadline. When the next retry would leave less than
+After 0.2.1, no attempt starts at the deadline. If the next retry leaves less than
 10 seconds and more than 10 seconds are left, a waiter looks once more 10
 seconds before the deadline. With the default retry interval, `--wait 30s`
 looks at 0 and 20 seconds, and a wait of 10 seconds or less looks once. Then,
@@ -958,7 +958,10 @@ enabled = false
 `config.toml` uses physical key names (`Alt`, `Ctrl` or `Control`, `Shift`,
 `Super`) on both Linux and macOS. Run `eon config check` after editing.
 `[session] number_keys` applies on open, reopen or `eon window reload ID`;
-`[keys] release`, `[popups.*]` and `[sidebar]` changes apply in a fresh window.
+`[keys] release`, `[sidebar]` and `[popups.*]` changes apply in a fresh window. An
+edited `conversation` of `[popups.agent]` applies to the next Agent popup that starts.
+`eon edit` honors `[popups.editor] enabled = false` immediately. If Editor was
+disabled at startup, open a fresh window after enabling it.
 
 #### Workarounds for fixed Eon shortcuts
 
@@ -1305,7 +1308,7 @@ Tabs own launch directories; changing a shell's directory does not rename or
 retarget its tab. Using a folder from quick search or Files changes the
 directory used by future terminals in the tab without moving existing
 terminals. Git and Agent are tab-scoped
-terminals whose terminal state survives hiding and reopening. When the tab's
+terminals. By default, hiding them keeps them running. When the tab's
 directory changes, a running Agent moves out of its popup into a pane of the
 tab, with its conversation and old directory intact, and the next Alt+Shift+L
 starts an agent in the new directory. Git restarts in the new directory
@@ -1408,8 +1411,8 @@ Sessions (Alt+Shift+S, or Commands > Switch session) lists this window's
 sessions most recently shown first, each by name or ID with its tab count and
 ` · needs input` when one of its agents needs input, the shown one last and
 marked, so Alt+Shift+S then Enter returns to the previous session. In the
-picker Alt+Shift+S works as Enter, so pressing it twice, like a double
-Alt+Tab, switches back and forth between two sessions. Alt+Shift+1 through
+Sessions popup, Alt+Shift+S also confirms, so pressing it twice switches
+back. In Commands, press Enter. Alt+Shift+1 through
 Alt+Shift+9 show a session by its position in the window's list, the one the
 Eon Bar label counts (`notes 2/3`), and Alt+Shift+0 the tenth. Type to filter by
 name. Enter shows the highlighted session, and Enter on a name that
@@ -1536,8 +1539,8 @@ cell selection. Hold a drag in or above the pane's top row to keep extending
 the selection into older history. While scrolled back, hold a drag at or below
 the bottom row to extend it toward live output. Hold Shift while clicking or
 dragging to select text even while a program captures the mouse. Release copies
-to both Wayland clipboard destinations, and Ctrl+Shift+C copies the frozen
-selection even after output changes.
+the selection, on Linux to both Wayland clipboard destinations. Ctrl+Shift+C on
+Linux and Command+C on macOS copy the frozen selection even after output changes.
 
 ## CLI commands
 
@@ -1554,7 +1557,7 @@ line points agents to `eon --skill`.
 | `eon` | Present the current window or start its first tab on quick search |
 | `eon [--dir DIR] [--no-anima]` | Start the window with its first tab's terminal in DIR, with no quick search and no startup animation, or start it on quick search without the animation. When a launch with `--dir` recovers live terminals, Eon keeps them unchanged and opens a new tab in DIR (if that tab cannot be created, the recovered terminals stay alive and the launch reports the failure on stderr). `--dir` fails (exit 1) when the window already runs; use `eon tab create --dir DIR` or `eon window new --dir DIR` then |
 | `eon anima [STYLE] [CHILD OPTIONS...]` | Run pinned Anima in the caller's terminal without starting a session; `--help` lists styles and options |
-| `eon run [--dir DIR] [--no-anima] [-- COMMAND...]` | Start a fresh window on quick search, optionally for an exact first command; `--dir` and `--no-anima` as for `eon`. When live terminals are recovered, COMMAND is not run, Eon prints a warning on stderr and in the diagnostic log with how to run it in the recovered window, and that window's exit status carries no result for the skipped command |
+| `eon run [--dir DIR] [--no-anima] [-- COMMAND...]` | Start the current window if it is not running. Use `eon window new` for an independent window. Put an exact first command after `--`. `--dir` and `--no-anima` work as for `eon`. When live terminals are recovered, Eon skips COMMAND and explains how to run it in the recovered window on stderr and in the diagnostic log. The window's exit status gives no result for the skipped command |
 | `eon window new [--dir DIR] [--no-anima]` | Open an independent Eon window and print its window ID; `--dir` and `--no-anima` as for `eon` |
 | `eon window ls [--json]` | List every running window, the default window first: its ID (shortest unique prefix in text), name, Eon version, start time, live terminals (`-` when `state` is not `live`) and whether this `eon` controls it directly. Each window this `eon` cannot stop gets a line saying why. JSON adds `id`, `default`, `current`, `generation`, `state`, `busy`, `attach`, `stop` and `executable`, with `terminals` and `terminal_inventory` `null` when `state` is not `live` |
 | `eon window attach [ID]` | Present a window after detach (no ID: `w-default`), through its active controlling Eon build when needed |
@@ -1827,8 +1830,10 @@ identified as the caller's, they stop nothing and exit 3 (`unknown-caller`). A
 window that cannot be inspected is reported as `stop-failed` and the others
 still stop. With `--json`, they skip confirmation and print
 `{"schema_version": 1, "windows": [...]}` holding a
-`{"window": ID, "results": [...]}` object per window, where `window` is its full
-ID and `results` its Stop results. A damaged generation directory is reported
+`{"window": ID, "results": [...]}` object per window. `window` is the full ID
+except for the preferred or uninspectable default (`w-default`) and damaged
+directories (the directory name). `results` holds the Stop results.
+A damaged generation directory is reported
 with `stop-unavailable` and never stopped. Run these commands outside the
 selected terminals when you need their final status; stopping their own terminal
 can end the CLI.
@@ -2131,7 +2136,8 @@ KEY is optional `shift+`, `ctrl+` (or `control+`), `alt+` and `super+`
 modifiers, in any case and each at most once, then one key: `escape` (`esc`),
 `enter`, `tab`, `backspace`, `space`, `up`, `down`, `left`, `right`, `home`,
 `end`, `pageup` (`page_up`), `pagedown` (`page_down`), `insert`, `delete`
-(`del`), `f1` to `f12`, or one printable ASCII character on a US keyboard. A
+(`del`), `f1` to `f12`, or one non-space printable US ASCII character.
+Use `space` for a space. A
 bare uppercase letter or shifted character presses Shift too, so `R` is
 `shift+r` and `?` is `shift+/`; after a modifier, letters ignore case
 (`Ctrl+C` is `ctrl+c`) and shifted characters are refused, so write
@@ -2465,7 +2471,7 @@ gets Eon's environment, not the one of your shell, so a variable, alias or dev
 shell of that pane is missing. The default sandbox modes of both tools block the
 Eon socket, so you may have to start the successor yourself. For an agent in the
 Agent popup, the successor is a new agent in a pane behind the popup. The old one
-runs until you end it, also while the popup is hidden.
+keeps running when hidden unless you set `[popups.agent] keep_alive = false`.
 
 With an [agent configuration](CONFIGURATION.md#agent-commands) on Linux,
 `eon agent launch --pane --name NAME "/ABS/FILE"` is another, experimental way.
@@ -2489,7 +2495,7 @@ playback. There is no substitute alphabet.
 ## eonbase
 
 Install eonbase when one exact command needs a native terminal surface without
-Eon's sessions or managed environment:
+Eon's sessions or managed environment. Run this from an Eon source checkout.
 
 ```sh
 nix profile add .#eonbase
@@ -2768,8 +2774,8 @@ No attention, `working`, `background` and `unavailable` meet no condition, so
 a wait started before an agent's first report does not return at once. The
 wait follows the target's terminal, as `--target` does, so a parked popup that
 becomes a pane is still the same target. There is no default timeout;
-`--timeout SECONDS` (decimal, 0 tests the current state) bounds the wait.
-A zero timeout tests the initial snapshot only. Once the timeout passes, even
+`--timeout SECONDS` (decimal) bounds the wait. After 0.2.1, a zero timeout
+tests the initial snapshot only. Once the timeout passes, even
 queued events cannot satisfy the wait.
 
 It exits 0 and prints the target's last attention: its state, or `none`, or

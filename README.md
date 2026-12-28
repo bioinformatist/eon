@@ -38,7 +38,7 @@ bad parts.
 
 ### Linux, without Nix
 
-For x86_64 Linux on native Wayland. v0.2.0 is published with a signed installer.
+For x86_64 Linux on native Wayland. v0.2.1 is published with a signed installer.
 
 <details>
 <summary>Signed installer commands</summary>
@@ -51,7 +51,7 @@ needs glibc 2.39 or newer, a Vulkan driver, `curl`, and `ssh-keygen` from
 OpenSSH 8.9 or newer ([all prerequisites](docs/MANUAL-BUNDLE.md#execution-and-host-boundary)).
 
 ```sh
-v=0.2.0
+v=0.2.1
 base=https://github.com/eonterm/eon/releases/download/v$v
 mkdir -p ~/.config/eon && cd "$(mktemp -d)"
 echo 'eon-release namespaces="eon-bundle" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBOa/SOSVHjSVJiUD3cMiMH+BMeB/87JzMgi+Da8QChX' > ~/.config/eon/allowed_signers
@@ -158,7 +158,8 @@ including over SSH. See [Tutor](docs/USAGE.md#tutor).
 
 On macOS, the Nix package also includes `Eon.app`. In Finder, use **Go > Go
 to Folder** and enter `~/.nix-profile/Applications` or
-`~/.local/state/nix/profile/Applications`, then open `Eon.app`.
+`~/.local/state/nix/profile/Applications`, then open `Eon.app`. If your Nix
+profile is elsewhere, open its `Applications` folder instead.
 Drag the app to the Dock to keep it there. A plain `nix profile` install keeps
 the app in your profile. See [distribution](docs/DISTRIBUTION.md#nix-channel)
 for Home Manager and nix-darwin integration. No-terminal LaunchServices launch

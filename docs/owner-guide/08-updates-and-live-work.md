@@ -32,9 +32,9 @@ The process it replaces is this maintenance CLI, not the workspace supervisor
 [EON-C41 Result, “One target”](../CONTRACTS.md#eon-c41--installation-update-ownership-and-provenance)).
 
 Workspace commands do not hand off: a pane in an Eon window has that window's
-own `eon` first on PATH, so after a profile refresh `eon window reload` run from
-a pane runs the old binary; reloading presentation must call the profile's
-`eon`: `~/.nix-profile/bin/eon window reload default` (the plain Nix profile
+own `eon` first on PATH, so after a profile refresh `eon window reload ID` run
+from a pane runs the old binary. To reload the default window, run
+`~/.nix-profile/bin/eon window reload w-default` (the plain Nix profile
 path is `~/.nix-profile` on macOS too)
 ([sessions.rs:2796](../../runtime/crates/eon-runtime/src/sessions.rs),
 [managed_environment.rs:2527](../../runtime/crates/eon-runtime/src/managed_environment.rs),
