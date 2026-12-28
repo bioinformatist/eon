@@ -98,7 +98,7 @@ impl Subscribers {
     }
 
     /// Refuses a further subscriber past the limit.
-    pub(super) fn room(&self) -> Result<(), Failure> {
+    fn room(&self) -> Result<(), Failure> {
         if self.subscribers.len() >= MAX_SUBSCRIBERS {
             return Err(failure(
                 "subscriber-limit",

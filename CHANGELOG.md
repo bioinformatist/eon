@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- When a window has 32 event subscribers and one disconnects, a new subscriber
+  can take its place immediately (`eon-38uww`).
 - `eon agent launch --pane` now rejects malformed `--tab` IDs and pane IDs used as `--name` with `--bead` before checking availability or waiting (`eon-zqqp2`).
 - `eon pane send --if-agent` now refuses to send input if reading the agent's
   state takes three seconds or more, even when the reply is already waiting (`eon-u199f`).
@@ -23,6 +25,8 @@ names the old key and its replacement.
   characters and accepts complete Neovim replies already read at the deadline (`eon-xa293`).
 - Close prompts and column close warnings now escape characters in names that
   could split a line or change how the question reads (`eon-cqq5l`).
+- If a window reload fails, the restored window keeps the previous interface
+  font (`eon-r8lyt`).
 - On non-NixOS Linux hosts without NVIDIA, the Nix package now uses only its
   pinned Mesa drivers unless you set an explicit Nix Vulkan override (eon-vb6oj).
 

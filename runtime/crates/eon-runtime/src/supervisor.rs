@@ -775,11 +775,11 @@ fn venus_command(
         }
     }
     let ui_default = &inputs.defaults.terminal.ui_font_family;
-    command.env("EON_VENUS_UI_FONT_DEFAULT", ui_default);
+    command.env(UI_FONT_DEFAULT, ui_default);
     if terminal.ui_font_family != *ui_default {
-        command.env("EON_VENUS_UI_FONT_FAMILY", &terminal.ui_font_family);
+        command.env(UI_FONT_FAMILY, &terminal.ui_font_family);
     } else {
-        command.env_remove("EON_VENUS_UI_FONT_FAMILY");
+        command.env_remove(UI_FONT_FAMILY);
     }
     if mode == LaunchMode::Workspace {
         if let Some(color) = &terminal.focus_color {
@@ -967,10 +967,14 @@ impl NativeFocus {
     }
 }
 
+const UI_FONT_DEFAULT: &str = "EON_VENUS_UI_FONT_DEFAULT";
+const UI_FONT_FAMILY: &str = "EON_VENUS_UI_FONT_FAMILY";
+
 struct PresentationProcess {
     child: Child,
     executable: PathBuf,
     arguments: Vec<OsString>,
+    font_environment: Vec<(OsString, Option<OsString>)>,
     /// The name each terminal's Orbit admits to attach, read at spawn; none
     /// if it could not be read, which leaves every terminal unattached
     /// (EON-C11).
@@ -1018,6 +1022,11 @@ impl PresentationProcess {
         }
         let executable = PathBuf::from(command.get_program());
         let arguments = command.get_args().map(OsStr::to_owned).collect();
+        let font_environment = command
+            .get_envs()
+            .filter(|(key, _)| *key == UI_FONT_DEFAULT || *key == UI_FONT_FAMILY)
+            .map(|(key, value)| (key.to_owned(), value.map(OsStr::to_owned)))
+            .collect();
         let mut child = command
             .spawn()
             .map_err(|error| format!("cannot launch Eon Desktop: {error}"))?;
@@ -1039,6 +1048,7 @@ impl PresentationProcess {
             child,
             executable,
             arguments,
+            font_environment,
             name,
             control,
             log: Arc::clone(log),
@@ -4277,16 +4287,20 @@ fn reload_presentation(
         parsed.number_keys(&inputs.defaults),
     );
     let accepted = state.venus.as_ref().unwrap();
-    let previous = accepted.executable.clone();
-    let mut rollback = venus_process_command(inputs, &previous, config, LaunchMode::Workspace);
-    rollback.args(&accepted.arguments);
     // Both launch paths use flags resolved by this supervisor.
-    let own = inputs.venus.as_path();
-    let fallback = (previous != own).then(|| {
-        let mut command = venus_process_command(inputs, own, config, LaunchMode::Workspace);
+    let recover = |path: &Path| {
+        let mut command = venus_process_command(inputs, path, config, LaunchMode::Workspace);
         command.args(&accepted.arguments);
-        (own.to_path_buf(), command)
-    });
+        for (key, value) in &accepted.font_environment {
+            match value {
+                Some(value) => command.env(key, value),
+                None => command.env_remove(key),
+            };
+        }
+        (path.to_path_buf(), command)
+    };
+    let rollback = recover(&accepted.executable);
+    let fallback = (accepted.executable != inputs.venus).then(|| recover(&inputs.venus));
     if !focused(state) {
         return Err(failure(
             "reload-refused",
@@ -4296,7 +4310,7 @@ fn reload_presentation(
     // Intentional replacement must not dismiss pending pickers or show a detach notice.
     drop(state.venus.take());
     let mut errors = Vec::new();
-    for (path, command) in [(target.to_owned(), candidate), (previous, rollback)]
+    for (path, command) in [(target.to_owned(), candidate), rollback]
         .into_iter()
         .chain(fallback)
     {
@@ -4660,8 +4674,6 @@ fn subscribe(
     let Action::Subscribe { filter, after } = &request.action else {
         unreachable!("only a Subscribe subscribes");
     };
-    // Before the work below; the subscribers' own check follows their turn.
-    state.subscribers.room()?;
     let caller = caller_session(state, request)?;
     let projection = state.projection().ok_or_else(|| match state.workspaces {
         Some(_) => workspace::generation_ending(None),
@@ -8830,6 +8842,33 @@ mod tests {
         state.serve_subscribers(Instant::now());
         assert_eq!(state.subscribers.len(), 1);
         state.stopping = None;
+        let mut peers: Vec<_> = (1..32)
+            .map(|_| subscribe_window(&mut state, &inputs, &root, "watch", None).0)
+            .collect();
+        assert_eq!(state.subscribers.len(), 32);
+        assert_eq!(
+            refusal(subscribe(&mut state, None, Default::default())),
+            "subscriber-limit"
+        );
+        crate::subscriptions::tests::hang_up(peers.pop().unwrap());
+        let replacement = subscribe(&mut state, None, Default::default());
+        let Dispatched::Subscribe(subscriber) = replacement else {
+            panic!("replacement refused: {}", refusal(replacement));
+        };
+        let (stream, mut replacement) = UnixStream::pair().unwrap();
+        state
+            .subscribers
+            .attach(stream, *subscriber, Instant::now());
+        assert!(matches!(
+            subscription_messages(&mut replacement).as_slice(),
+            [
+                eon_workspace_protocol::v52::SubscriptionMessage::Subscribed(_),
+                ..
+            ]
+        ));
+        peers.push(peer);
+        peers.push(replacement);
+        assert_eq!(state.subscribers.len(), 32);
         // eonbase has no workspace to subscribe to.
         state.workspaces = None;
         assert_eq!(
@@ -8838,9 +8877,12 @@ mod tests {
         );
         // Stop, quit and the final close end the stream.
         state.subscribers.end("g1-00000000000000000000000000000001");
-        let mut rest = Vec::new();
-        peer.read_to_end(&mut rest).unwrap();
-        assert!(!rest.is_empty());
+        for mut watcher in peers {
+            assert!(matches!(
+                subscription_messages(&mut watcher).last(),
+                Some(eon_workspace_protocol::v52::SubscriptionMessage::End(_))
+            ));
+        }
         drop(state);
     }
 
@@ -9357,7 +9399,35 @@ mod tests {
     fn reload_same_build_rereads_config_and_rolls_back_to_accepted_arguments() {
         use eon_workspace_protocol::v52::InputLock;
 
-        for reject_connected in [false, true] {
+        if std::env::var_os("EON_TEST_RELOAD_FONTS").is_none() {
+            let name = "supervisor::tests::reload_same_build_rereads_config_and_rolls_back_to_accepted_arguments";
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", name, "--nocapture"])
+                .env("EON_TEST_RELOAD_FONTS", "1")
+                .env("EON_VENUS_UI_FONT_DEFAULT", "Inherited")
+                .env("EON_VENUS_UI_FONT_FAMILY", " Font")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && stdout.contains("1 passed"),
+                "{out:?}"
+            );
+            return;
+        }
+
+        let mut recovered = Vec::new();
+        let mut expected = Vec::new();
+        for (reject_connected, fallback, custom) in [
+            (false, false, false),
+            (true, false, true),
+            (true, false, false),
+            (true, true, true),
+            (true, true, false),
+        ] {
+            let override_font = "[terminal]\nui_font_family = 'DejaVu Sans'\n";
+            let accepted = if custom { override_font } else { "" };
+            let candidate = if custom { "" } else { override_font };
             let root = temporary_directory();
             let config = root.join("config.toml");
             fs::write(
@@ -9386,6 +9456,7 @@ mod tests {
                 &inputs.venus,
                 &format!(
                     "#!/bin/sh\nprintf '%s\\n' \"$@\" >\"$0.$$.args\"\n\
+                 printf '%s\\n' \"$EON_VENUS_UI_FONT_DEFAULT\" \"${{EON_VENUS_UI_FONT_FAMILY-unset}}\" >\"$0.$$.fonts\"\n\
                  if [ -e \"$0.reject-connected\" ]; then\n\
                    for arg; do [ \"$arg\" != connected ] || exit 9; done\n\
                  fi\n{}\nexec cat >/dev/null\n",
@@ -9421,7 +9492,7 @@ mod tests {
             }
             fs::write(
                 &config,
-                format!("[panels]\nheading = 'notch'\n[bar]\nwidgets = {initial_widgets:?}\n[keys]\nrelease = ['Alt+G']\n"),
+                format!("{accepted}[panels]\nheading = 'notch'\n[bar]\nwidgets = {initial_widgets:?}\n[keys]\nrelease = ['Alt+G']\n"),
             )
             .unwrap();
             let parsed = crate::managed_environment::ParsedConfig::read(&root).unwrap();
@@ -9456,6 +9527,12 @@ mod tests {
                 |pid| fs::read_to_string(root.join(format!("venus.{pid}.args"))).unwrap();
             let old_pid = fixture.state.venus.as_ref().unwrap().child.id();
             let accepted_arguments = arguments(old_pid);
+            let fonts = |pid| fs::read_to_string(root.join(format!("venus.{pid}.fonts"))).unwrap();
+            let family = if custom { "DejaVu Sans" } else { "unset" };
+            assert_eq!(fonts(old_pid), format!("Fixture UI Sans\n{family}\n"));
+            if fallback {
+                fixture.state.venus.as_mut().unwrap().executable = root.join("missing-venus");
+            }
             assert!(accepted_arguments.contains("--panel-heading\nnotch\n"));
             let layout = fixture.state.workspaces.as_ref().unwrap().snapshot();
             assert!(
@@ -9477,7 +9554,9 @@ mod tests {
             };
             fs::write(
                 &config,
-                format!("[panels]\nheading = 'connected'\n[bar]\nwidgets = {widgets:?}\n"),
+                format!(
+                    "{candidate}[panels]\nheading = 'connected'\n[bar]\nwidgets = {widgets:?}\n"
+                ),
             )
             .unwrap();
             let result = super::reload_presentation(
@@ -9502,6 +9581,8 @@ mod tests {
             assert!(workspace.input_locked);
             if reject_connected {
                 assert_eq!(arguments(new_pid), accepted_arguments);
+                recovered.push((fallback, fonts(new_pid)));
+                expected.push((fallback, fonts(old_pid)));
             } else {
                 assert!(arguments(new_pid).contains("--panel-heading\nconnected\n"));
             }
@@ -9563,6 +9644,7 @@ mod tests {
                 layout
             );
         }
+        assert_eq!(recovered, expected);
     }
 
     #[cfg(target_os = "linux")]
