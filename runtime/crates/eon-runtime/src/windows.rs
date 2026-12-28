@@ -17,7 +17,8 @@ use super::{
         window_runtime_directory,
     },
     workspace::{
-        failure_object, json_line, json_text, object, terminal_text, validate_initial_directory,
+        failure_object, json_line, json_text, object, same_directory, terminal_text,
+        validate_initial_directory,
     },
 };
 use eon_workspace_protocol::v52::Failure;
@@ -1342,17 +1343,24 @@ pub(super) fn stop_windows(inputs: &Inputs, bulk: Bulk, json: bool) -> Result<i3
             }),
         }
     }
-    // The caller's own window last.
-    windows.sort_by_key(|window| {
-        window.root == own_root
-            && window.records.as_ref().is_ok_and(|records| {
-                own_generation
-                    .as_ref()
-                    .map_or(window.id == DEFAULT_WINDOW, |own_generation| {
-                        records.iter().any(|record| record.id == *own_generation)
-                    })
-            })
-    });
+    // The caller's own generation last among its siblings, and its window last.
+    for (index, window) in windows.iter_mut().enumerate() {
+        let Ok(records) = &mut window.records else {
+            continue;
+        };
+        let contains_caller = own_generation
+            .as_ref()
+            .map_or(window.id == DEFAULT_WINDOW, |own| {
+                records.iter().any(|record| record.id == *own)
+            });
+        if contains_caller && same_directory(&window.root, &own_root) {
+            if let Some(own) = &own_generation {
+                records.sort_by_key(|record| record.id == *own);
+            }
+            windows[index..].rotate_left(1);
+            break;
+        }
+    }
     if json {
         write_stdout(WINDOWS_ROOT)?;
     }

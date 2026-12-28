@@ -20272,7 +20272,81 @@ fn bulk_stops_end_the_callers_window_last_when_an_older_build_owns_it() {
     assert!(stdout(&ambig).contains("more than one supervisor validates the caller"));
     run(&["window", "stop", "all", "--json"], None);
     dups.into_iter().for_each(|s| s.join().unwrap());
+    // The guard writes a stop file. Drop it before another test can reuse this root.
+    drop(default);
     fs::remove_dir_all(root).unwrap();
+
+    // A and B share an independent window. Only A validates the caller.
+    let mut observed = Vec::new();
+    let [previous, all, quit] = rounds;
+    for (args, current, alias) in [
+        (previous, false, false),
+        (all, true, false),
+        (quit, true, false),
+        (previous, true, false),
+        (all, true, true),
+    ] {
+        let excluded = current && args == previous;
+        let mut fixture = GenerationStopFixture::new(&[], &[GEN_STOP_B]);
+        let mut caller = previous_runtime(GEN_STOP_A);
+        if current {
+            caller.active_build = snapshot.active_build.clone();
+        }
+        let dir = fixture.window_dir();
+        fixture.servers.push(serving_supervisor(
+            &dir,
+            caller,
+            Some(("caller", &snapshot)),
+            &fixture.stops,
+        ));
+        // B stays before a later window only when A is excluded.
+        let other = if excluded || alias {
+            dir.with_file_name("abcd3000")
+        } else {
+            fixture.root.join("r")
+        };
+        let server = owning_supervisor(&other, GEN_STOP_DEF, None, &fixture.stops);
+        fixture.servers.push(server);
+        // Like /tmp and /private/tmp, only the parent of the private runtime differs.
+        let caller_dir = if alias {
+            symlink(".", fixture.root.join("s")).unwrap();
+            fixture.root.join("s/r/w/01234567")
+        } else {
+            dir
+        };
+        let output = fixture
+            .command()
+            .env("EON_WINDOW_RUNTIME_DIR", caller_dir)
+            .env("EON_TERMINAL", "caller")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        let windows = collection(&output, "windows");
+        let groups = windows.as_array().unwrap();
+        assert_eq!(groups.len(), 2, "{windows}");
+        let reported: Vec<_> = groups
+            .iter()
+            .flat_map(|w| w["results"].as_array().unwrap())
+            .map(|r| r["stopped"]["generation"].as_str().unwrap().to_owned())
+            .collect();
+        let sent = fixture.stops.lock().unwrap().clone();
+        assert_eq!(
+            groups[usize::from(!excluded)]["window"],
+            "w-01234567",
+            "{args:?} alias={alias} sent={sent:?} reported={reported:?}"
+        );
+        observed.push((args, excluded, sent, reported));
+    }
+    for (args, excluded, sent, reported) in &observed {
+        let expected = if *excluded {
+            vec![GEN_STOP_B, GEN_STOP_DEF]
+        } else {
+            vec![GEN_STOP_DEF, GEN_STOP_B, GEN_STOP_A]
+        };
+        assert_eq!(*sent, expected, "{args:?}: {observed:?}");
+        assert_eq!(*reported, expected, "{args:?}: {observed:?}");
+    }
 }
 
 /// A real workspace snapshot, for fakes that validate a caller.

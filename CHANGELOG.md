@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- When several generations share a window ID, `eon window stop all`,
+  `eon window stop previous` and `eon quit --all` now stop the caller's
+  generation last if selected (`eon-k823e`).
 - Closing the last column now asks you to retry Stop if a failed terminal start is still running (`eon-h3aya`).
 - If a window closes during launch, a saved Stop command with the closed
   window’s lifetime ID can no longer end the new window (`eon-jipi5`).
