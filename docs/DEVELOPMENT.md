@@ -71,6 +71,8 @@ It provides Rust/Cargo 1.100.0, formatting and lint tools, Git, `br` 0.7.2,
 dev and tests), native libraries and fonts for Orbit and Venus, Nushell (for
 runtime tests that paste printed commands into Eon's Nushell), Bun, and
 `eon-test`.
+Linux test binaries built before the shell added the Fontconfig search path
+need one relink to pick it up.
 The Beads binaries come from hash-verified release archives and retain their
 full upstream licenses under `share/licenses/<tool>/LICENSE`, including the
 OpenAI/Anthropic rider.

@@ -2341,6 +2341,9 @@
               # In nix develop, $out is $PWD/outputs/out, so stdenv's self-rpath puts a
               # writable checkout path first in RUNPATH and breaks cross-worktree caching.
               NIX_NO_SELF_RPATH = "1";
+            } // lib.optionalAttrs pkgs.stdenv.isLinux {
+              # Rune loads Fontconfig at runtime. Keep the search path local to newly linked binaries.
+              NIX_LDFLAGS = "-rpath ${lib.getLib pkgs.fontconfig}/lib";
             } // venusFontEnvironment // venusTestEnvironment // quickSearchTestEnvironment);
             # An outside embedder's shell: the installed server beside Orbit's native
             # build inputs (ORB-C19).
