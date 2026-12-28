@@ -5,6 +5,8 @@ see.
 
 ## Unreleased
 
+- If a folder sync fails while a busy quiet window is rebooked, the scheduler retries
+  on the next tick and wakes the agent once (eon-jeihv).
 - `rota retire NAME` now keeps all files when `NAME-work` or `NAME-target`
   has an unfinished session or contains a `.git` entry (eon-cialu).
 - Quiet windows no longer send a second end notice after invalid inbox bytes or wake the agent
@@ -33,7 +35,7 @@ see.
 
 - If booking stops after raising the quiet deadline but before saving the grant, a direct replacement
   no longer inherits that deadline, and if replacement stops just after releasing a waiting booking,
-  the booking returns to the queue (eon-mg4ya).
+  a queued window returns to the queue and a fixed-start window keeps its place (eon-mg4ya).
 
 - An unannounced quiet window that ended while the scheduler was down stays expired when it restarts (eon-9j83z).
 

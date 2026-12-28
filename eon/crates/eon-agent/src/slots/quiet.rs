@@ -1140,15 +1140,16 @@ impl Ctx<'_> {
             {
                 return Ok(jres(1, "busy", &key, end, &reason));
             }
-            // A joining scheduler may have died after saving the origin but before saving pending.
-            if scheduled.is_none() && rec.booked_start.is_some() {
+            let owns_pending = || -> Result<bool, String> {
                 let rows = read_rows(&self.root.join("quiet-slots.txt"))?;
                 let owns = |r: &SlotRow| {
                     r.state == "pending" && grant_key(r.start, r.minutes, &r.agent) == key
                 };
-                if !rows.iter().any(owns) {
-                    return Ok(jres(1, "busy", &key, end, "publishing"));
-                }
+                Ok(rows.iter().any(owns))
+            };
+            // A joining scheduler may have died after saving the origin but before saving pending.
+            if scheduled.is_none() && rec.booked_start.is_some() && !owns_pending()? {
+                return Ok(jres(1, "busy", &key, end, "booking-repair-pending"));
             }
             let (st_s, until, rd) = (utc(pctx.now), utc(end), pctx.root.display());
             let tag = format!("[quiet-grant:{key}]");
@@ -1158,7 +1159,10 @@ impl Ctx<'_> {
             let retry = scheduled.is_some() || rec.booked_start.is_some();
             let (mut inbox, already) = match pctx.grant_inbox(agent, &tag) {
                 Ok(pair) => pair,
-                Err(err) if retry && err != "unsafe-notice-file" => {
+                Err(err)
+                    if err != "unsafe-notice-file"
+                        && (retry || owns_pending().unwrap_or(false)) =>
+                {
                     if rec.notice.as_ref() != Some(&err) {
                         rec.notice = Some(err.clone());
                         save_json(&path, &rec)?;
@@ -1311,8 +1315,14 @@ impl Ctx<'_> {
             save_rows(book, rows)?;
         }
         let wake = rec.phase != "ended";
-        rec.rebook_start = None;
-        self.finish_grant(&gp, &mut rec, "ended")?;
+        let mut ended = rec.clone();
+        ended.rebook_start = None;
+        if let Err(err) = self.finish_grant(&gp, &mut ended, "ended") {
+            // Undo the visible end, but keep the time the fence was released.
+            (rec.hold_end, rec.ended_at) = (ended.hold_end, ended.ended_at);
+            let _ = save_json(&gp, &rec);
+            return Err(err);
+        }
         let msg = "Quiet window ended early (>50% Quarry overlap) and rebooked.";
         self.notify_ended(&rec.agent, &rec.id, msg);
         Ok(wake.then_some(rec.pane))
@@ -1344,7 +1354,17 @@ impl Ctx<'_> {
             }
             let mut rows = read_rows(&book)?;
             let active: Option<GrantRecord> = read_json(&st.join("active.json"))?;
-            wakes.extend(self.rebook_busy((&st, &book), active.as_ref(), &mut rows)?);
+            match self.rebook_busy((&st, &book), active.as_ref(), &mut rows) {
+                Ok(pane) => wakes.extend(pane),
+                Err(err) => {
+                    for r in rows.iter().filter(|r| r.state == "pending") {
+                        if self.find_grant(&st, r)?.is_none() {
+                            self.restore_orphan(&st, r)?;
+                        }
+                    }
+                    return Err(err);
+                }
+            }
             let mut dirty = false;
             if rows.iter().any(|r| r.state == "booked") {
                 for rec in grant_history(&st)? {
@@ -2928,6 +2948,20 @@ mod tests {
     }
 
     #[test]
+    fn unreadable_quarry_releases_orphan_fence() {
+        let (_td, root) = setup();
+        let (cfg, t) = (QuietConfig::default(), 1_796_460_000);
+        assert_eq!(cx(&root, &cfg, t - 7200).ok(10, "agent-b", t - 7200).0, 0);
+        let c = cx(&root, &cfg, t);
+        put(&root, &[row(t, 20, "agent-a")]);
+        stop_after_fence(&root, || c.tk());
+        assert_eq!(c.ru(), t + 1200);
+        fs::create_dir(root.join(AUDIT)).unwrap();
+        assert!(c.tick(|| Ok(None)).is_err());
+        assert_eq!(c.ru(), t - 6600);
+    }
+
+    #[test]
     fn direct_grant_after_interrupted_placement() {
         let (cfg, t) = (QuietConfig::default(), 1_796_460_000);
         let results = [10, 30].map(|minutes| {
@@ -3373,18 +3407,52 @@ mod tests {
 
     #[test]
     fn direct_inbox_refusal_preserves_booked_wait() {
+        check_inbox_refusal("booked");
+    }
+
+    #[test]
+    fn direct_inbox_refusal_preserves_only_matching_queue_wait() {
+        check_inbox_refusal("unrelated");
+        check_inbox_refusal("unreadable");
+        check_inbox_refusal("queued");
+    }
+
+    fn check_inbox_refusal(case: &str) {
         let (td, root) = setup();
         let (cfg, t) = (QuietConfig::default(), 1_796_460_000);
         let c = cx(&root, &cfg, t);
-        booked_pair(&root, t);
-        c.tick(|| Ok(Some("busy".into()))).unwrap();
+        if case == "booked" {
+            booked_pair(&root, t);
+        } else if case == "queued" {
+            put(&root, &[row(t, 30, "agent-a"), row(t, 30, "agent-b")]);
+        } else {
+            let mut other = row(t, 20, "agent-a");
+            other.state = "pending".into();
+            put(&root, &[other]);
+        }
+        let unrelated = matches!(case, "unrelated" | "unreadable");
+        if !unrelated {
+            c.tick(|| Ok(Some("busy".into()))).unwrap();
+        }
         let inbox = td.path().join("agent-a-work/INBOX.md");
         fs::remove_file(&inbox).unwrap();
         let (code, result) = c
-            .execute_grant(30, "agent-a", "p1", "tier2-gate", None, || Ok(None))
+            .execute_grant(30, "agent-a", "p1", "tier2-gate", None, || {
+                if case == "unreadable" {
+                    let book = root.join("quiet-slots.txt");
+                    fs::remove_file(&book).unwrap();
+                    fs::create_dir(book).unwrap();
+                }
+                Ok(None)
+            })
             .unwrap();
         assert_eq!(code, 4);
         assert_eq!(result["status"], "refused");
+        if unrelated {
+            assert_eq!(read_act(&root).phase, "refused");
+            assert_eq!(c.ru(), 0);
+            return;
+        }
         fs::write(inbox, "").unwrap();
         cx(&root, &cfg, t + 1).tk();
         assert_eq!(rows_of(&root)[0].state, "granted");
@@ -3622,15 +3690,22 @@ mod tests {
 
     #[test]
     fn ended_rebook_wakes_once() {
-        check_rebook_end(false);
+        check_rebook_end(false, 0, true);
     }
 
     #[test]
     fn visible_end_wakes_despite_directory_sync_failure() {
-        check_rebook_end(true);
+        check_rebook_end(true, 0, true);
     }
 
-    fn check_rebook_end(fail_sync: bool) {
+    #[test]
+    fn failed_rebook_sync_retries_and_wakes_once() {
+        check_rebook_end(false, 1, false);
+        check_rebook_end(false, 2, false);
+        check_rebook_end(false, 2, true);
+    }
+
+    fn check_rebook_end(fail_sync: bool, failures: u64, manual: bool) {
         let (td, root) = setup();
         let (mut cfg, t) = (QuietConfig::default(), 1_796_460_000);
         put(&root, &[row(t, 20, "agent-a")]);
@@ -3645,23 +3720,45 @@ mod tests {
         let act = read_act(&root);
         let result = c.rebook_busy((&st, &bad), Some(&act), &mut rows_of(&root));
         assert!(result.is_err());
+        let fail = st.join("grants/.fail-sync");
+        for i in 0..failures {
+            let c = cx(&root, &cfg, t + 701 + i * 10);
+            fs::write(&fail, "").unwrap();
+            assert!(c.tick(|| Ok(None)).unwrap_err().contains("directory sync"));
+            fs::remove_file(&fail).unwrap();
+            let g: GrantRecord = read_json(&fail.with_file_name(&act.id)).unwrap().unwrap();
+            assert_eq!(g.rebook_start, Some(t + 701));
+            assert!(!marker.exists());
+        }
+        let c = cx(&root, &cfg, t + 701 + failures * 10);
         if fail_sync {
-            let fail = st.join("grants/.fail-sync");
             fs::write(&fail, "").unwrap();
             let err = c.end_grant("agent-a", None).unwrap_err();
             assert!(err.contains("directory sync"));
             fs::remove_file(fail).unwrap();
             assert_eq!(fs::read(&marker).unwrap_or_default(), b"x\n");
-        } else {
+        } else if manual {
             assert!(c.end_grant("agent-a", None).unwrap());
         }
-        cx(&root, &cfg, t + 731).tk();
+        let retry = cx(&root, &cfg, t + 731);
+        retry.tk();
+        let duty = retry.duty_state().unwrap();
+        assert_eq!(duty["rolling_2h_quiet_s"], 701);
+        assert_eq!(duty["open_gap_until"], t + 2501);
+        let ended = read_act(&root);
+        assert_eq!(ended.hold_end, Some(t + 701));
+        assert_eq!(ended.ended_at, Some(t + 701));
+        assert_eq!(fs::read(&marker).unwrap(), b"x\n");
         cx(&root, &cfg, t + 761).tk();
         let rows = rows_of(&root);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1], row(t + 701, 20, "agent-a"));
         assert_eq!(inb(&td).matches("[quiet-ended:").count(), 1);
         assert_eq!(fs::read(marker).unwrap(), b"x\n");
+        cx(&root, &cfg, t + 2500).tk();
+        assert_eq!(rows_of(&root)[1].state, "queued");
+        cx(&root, &cfg, t + 2501).tk();
+        assert_eq!(rows_of(&root)[1].state, "granted");
     }
 
     #[test]

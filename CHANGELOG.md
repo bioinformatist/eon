@@ -114,13 +114,17 @@ names the old key and its replacement.
 
 - If booking stops after raising the quiet deadline but before saving the grant, a direct replacement
   no longer inherits that deadline, and if replacement stops just after releasing a waiting booking,
-  the booking returns to the queue (eon-mg4ya).
+  a queued window returns to the queue and a fixed-start window keeps its place (eon-mg4ya).
 
 - An unannounced quiet window that ended while the scheduler was down stays expired when it restarts (eon-9j83z).
 
+- `slot quiet grant` reports `booking-repair-pending` during booking repair and keeps a
+  matching queued wait after a temporary inbox read failure. If a folder sync fails during
+  rebooking, the scheduler retries and wakes the agent once. It also releases orphaned
+  holds even when the protected job log is unreadable (eon-jeihv).
+
 - A quiet window booked for a fixed start keeps its place after a temporary inbox read failure
-  or a failed update to the active grant before notification. A place made with
-  `slot quiet book` can still be lost when the inbox cannot be read (eon-2c440).
+  or a failed update to the active grant before notification (eon-2c440).
 
 - If a new tab’s first pane fails to start and its folder picker stays open,
   you can try again in the same tab (eon-72s3n).
@@ -285,8 +289,10 @@ names the old key and its replacement.
   starts with `-h` or `--help`. An unknown argument or a bad `--alarm`
   duration before a help flag now produces exit code 2, and so does `--` as
   the value of an option that needs one. (`eon-izn9v`, EON-C40)
-- A booked quiet window goes back into the queue at full length when a landing,
-  a protected job or another grant gets in the way, or when a crash interrupts it.
+- When a landing, a protected job or another grant interrupts a booking,
+  a queued window returns to the queue at full length and a fixed-start window keeps its place.
+  If the scheduler crashes after setting the hold but before recording the grant,
+  a fixed-start window returns to the ordinary queue.
   A recorded waiting grant expires 15 minutes after its hold starts or at
   the window's end, whichever comes first. Time in which the
   scheduler is down counts. It also ends if someone shortens the hold below
