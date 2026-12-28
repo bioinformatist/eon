@@ -9039,6 +9039,31 @@ mod tests {
         drop(state);
     }
 
+    #[test]
+    fn a_subscriber_that_keeps_sending_cannot_hold_up_an_inspect() {
+        use eon_workspace_protocol::v52::{HEADER_BYTES, declared_message_len, decode_response};
+        use std::io::Write;
+
+        let (root, inputs, mut state, mut peer) = subscribed_window();
+        assert_eq!(state.subscribers.len(), 1);
+        let socket = root.join("eon.sock");
+        let control = super::ControlListener::bind(&socket).unwrap();
+        let mut client =
+            crate::control::test_send(&socket, None, Action::Workspace(WorkspaceAction::Inspect));
+
+        // Keep the peer open so draining the burst cannot mistake EOF for rejection.
+        peer.write_all(&[0; 1024]).unwrap();
+        serve_turn(&control, &mut state, &inputs, &root);
+
+        let mut reply = vec![0; HEADER_BYTES];
+        client.read_exact(&mut reply).unwrap();
+        reply.resize(declared_message_len(&reply).unwrap(), 0);
+        client.read_exact(&mut reply[HEADER_BYTES..]).unwrap();
+        let reply = decode_response(&reply).unwrap();
+        assert!(matches!(reply, super::Response::Snapshot(_)), "{reply:?}");
+        assert_eq!(state.subscribers.len(), 0);
+    }
+
     /// EON-C39: disconnecting the last reader preserves bounded replay across
     /// workspace mutations so reconnecting with the saved cursor resumes.
     #[test]

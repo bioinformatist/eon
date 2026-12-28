@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Eon disconnects event followers that send data after subscribing so they cannot hold up the window (`eon-td61x`).
 - Install instructions now use v0.2.1, and the guides, help and tutor clarify
   window commands, popups and keys (`eon-iy7y6`).
 - Eon skips terminal logs when it rejects the log directory and keeps live logs during cleanup (`eon-15qpb`).

@@ -483,18 +483,13 @@ fn write_pending(
     Ok(())
 }
 
-/// Whether the subscriber closed its end; it sends nothing after
-/// subscribing, so anything it sends is discarded.
+/// A subscriber sends nothing after its request. Draining unexpected
+/// input could keep the supervisor busy indefinitely.
 fn peer_closed(stream: &mut UnixStream) -> bool {
-    let mut discard = [0; 256];
-    loop {
-        match stream.read(&mut discard) {
-            Ok(0) => return true,
-            Ok(_) => {}
-            Err(error) if error.kind() == ErrorKind::WouldBlock => return false,
-            Err(error) if error.kind() == ErrorKind::Interrupted => {}
-            Err(_) => return true,
-        }
+    match stream.read(&mut [0]) {
+        Ok(0) => true, // EOF
+        Ok(_) => true, // Unexpected input
+        Err(error) => !matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted),
     }
 }
 
