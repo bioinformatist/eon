@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- With no home folder or Eon configuration override, `eon update` now ignores a relative `XDG_CONFIG_HOME` (eon-wnrv1).
+- Eon now reports a missing or non-executable packaged Nushell before opening a new window that needs it (eon-5pp5a).
 - Eon now rejects a relative `HOME` when choosing its configuration directory, while a relative `EON_CONFIG_HOME` still resolves from the launch directory (`eon-14cty`).
 - If the selected window ends, `popup show`, `popup hide` and `column close --yes`
   now fail without sending the action to another window (`eon-e7758`).

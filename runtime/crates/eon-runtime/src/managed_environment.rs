@@ -132,25 +132,18 @@ pub struct UpdateSettings {
 /// The configured installation target, read without preparing directories or a window.
 /// The product update helper owns its package-manager policy.
 pub fn update_target(explicit: bool) -> Result<UpdateSettings, String> {
-    if ["EON_CONFIG_HOME", "XDG_CONFIG_HOME", "HOME"]
-        .iter()
-        .all(|name| nonempty_environment_path(name).is_none())
-    {
+    let Some(root) = super::supervisor::optional_configuration_directory()? else {
         return Ok(UpdateSettings::default());
-    }
-    let root = super::supervisor::configuration_directory()?;
+    };
     read_config(&root, None)?.updates.resolve(explicit)
 }
 
 /// Whether any installation target key is present, before another build validates settings.
 pub fn update_target_configured() -> Result<bool, String> {
-    if ["EON_CONFIG_HOME", "XDG_CONFIG_HOME", "HOME"]
-        .iter()
-        .all(|name| nonempty_environment_path(name).is_none())
-    {
+    let Some(root) = super::supervisor::optional_configuration_directory()? else {
         return Ok(false);
-    }
-    let path = super::supervisor::configuration_directory()?.join(CONFIG_FILE);
+    };
+    let path = root.join(CONFIG_FILE);
     update_target_present(&read_configuration(&path)?)
         .map_err(|error| format!("invalid Eon configuration {}: {error}", path.display()))
 }
@@ -1506,6 +1499,13 @@ pub(crate) fn tool(invocation: &OsStr) -> Option<Tool> {
     }
 }
 
+pub(super) fn is_packaged_nu(programs: &ManagedPrograms, name: &OsStr) -> bool {
+    programs.shell_bin.is_some()
+        && programs.nu.is_absolute()
+        && !name.as_bytes().contains(&b'/')
+        && tool(name) == Some(Tool::Nu)
+}
+
 pub(crate) fn shell_command(
     root: &Path,
     defaults: &Defaults,
@@ -2288,6 +2288,17 @@ pub(crate) fn prepare_popup_command(
     })
 }
 
+pub(super) fn executable(path: &Path) -> bool {
+    fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
+        && rustix::fs::accessat(
+            rustix::fs::CWD,
+            path,
+            rustix::fs::Access::EXEC_OK,
+            rustix::fs::AtFlags::EACCESS,
+        )
+        .is_ok()
+}
+
 fn popup_executable(
     program: &OsStr,
     programs: &ManagedPrograms,
@@ -2295,16 +2306,6 @@ fn popup_executable(
 ) -> Result<Option<PathBuf>, String> {
     let search_path = session_path(programs)?;
     let program = Path::new(program);
-    let executable = |path: &Path| {
-        fs::metadata(path).is_ok_and(|metadata| metadata.is_file())
-            && rustix::fs::accessat(
-                rustix::fs::CWD,
-                path,
-                rustix::fs::Access::EXEC_OK,
-                rustix::fs::AtFlags::EACCESS,
-            )
-            .is_ok()
-    };
     if program.is_absolute() || program.components().count() > 1 {
         let path = directory.join(program);
         return Ok(executable(&path).then_some(path));
@@ -2900,8 +2901,13 @@ impl ParsedConfig {
         resolve_editor(self.config.editor.clone(), defaults)
     }
 
-    pub(super) fn shell_command(&self, defaults: &Defaults) -> Result<Vec<String>, String> {
-        Ok(shell_config(self.config.shell.clone(), defaults)?.command)
+    pub(super) fn uses_packaged_nu(
+        &self,
+        defaults: &Defaults,
+        programs: &ManagedPrograms,
+    ) -> Result<bool, String> {
+        let shell = shell_config(self.config.shell.clone(), defaults)?;
+        Ok(is_packaged_nu(programs, shell.command[0].as_ref()))
     }
 
     pub(super) fn attention_settings(&self, defaults: &Defaults) -> (bool, AttentionNotifications) {
@@ -3976,6 +3982,45 @@ mod tests {
             assert!(error.contains(path.to_str().unwrap()), "{error}");
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), "");
+    }
+
+    #[test]
+    fn update_ignores_relative_xdg_without_home() {
+        const CHILD: &str = "EON_TEST_UPDATE_WITHOUT_HOME";
+        if std::env::var_os(CHILD).is_some() {
+            let target = super::update_target(false);
+            let configured = super::update_target_configured();
+            assert!(
+                target.as_ref().is_ok_and(|t| t.nix_profile.is_none()
+                    && t.nix_entry.is_none()
+                    && t.bundle_prefix.is_none()
+                    && t.allowed_signers.is_none())
+                    && configured == Ok(false),
+                "{target:?}, {configured:?}"
+            );
+            return;
+        }
+        let root = TempDir::private();
+        let config = root.join("relative/eon");
+        fs::create_dir_all(&config).unwrap();
+        fs::write(
+            config.join("config.toml"),
+            "[updates]\nbundle_prefix = '/ignored'",
+        )
+        .unwrap();
+        for xdg in [None, Some("relative")] {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", thread::current().name().unwrap(), "--nocapture"])
+                .current_dir(&root)
+                .env_clear()
+                .env(CHILD, "1");
+            if let Some(path) = xdg {
+                command.env("XDG_CONFIG_HOME", path);
+            }
+            let output = command.output().unwrap();
+            assert!(output.status.success(), "{xdg:?}: {output:?}");
+        }
     }
 
     #[test]

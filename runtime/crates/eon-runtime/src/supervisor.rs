@@ -614,6 +614,7 @@ pub(super) fn present_at(
 /// alike.
 pub(super) struct WindowSettings {
     config: PathBuf,
+    uses_packaged_nu: bool,
     display: DisplaySettings,
     warning_close_last_tab: bool,
     animate_working_badge: bool,
@@ -685,19 +686,20 @@ impl WindowSettings {
         let animate_working_badge = parsed.animate_working_badge(defaults);
         let number_keys = parsed.number_keys(defaults);
         let agents = parsed.agents(defaults)?;
-        let (sidebar, notices) = if mode == LaunchMode::Workspace {
+        let (sidebar, notices, uses_packaged_nu) = if mode == LaunchMode::Workspace {
             // Each edit rereads `[editor]`; a malformed one fails the start as
             // other settings do. An editor that resolves to nothing fails only
             // the edit.
             parsed.editor_setting(defaults)?;
-            parsed.shell_command(defaults)?;
+            let uses_packaged_nu = parsed.uses_packaged_nu(defaults, &inputs.managed)?;
             let (sidebar, notices) = parsed.attention_settings(defaults);
-            (Some(sidebar), notices)
+            (Some(sidebar), notices, uses_packaged_nu)
         } else {
-            (None, Default::default())
+            (None, Default::default(), false)
         };
         Ok(Self {
             config,
+            uses_packaged_nu,
             display,
             warning_close_last_tab,
             animate_working_badge,
@@ -1282,12 +1284,24 @@ pub fn configuration_directory() -> Result<PathBuf, String> {
     config_from(nonempty_environment_path)
 }
 
+pub(super) fn optional_configuration_directory() -> Result<Option<PathBuf>, String> {
+    optional_config_from(nonempty_environment_path)
+}
+
 fn config_from(lookup: impl Fn(&str) -> Option<PathBuf>) -> Result<PathBuf, String> {
-    let path = lookup("EON_CONFIG_HOME")
+    optional_config_from(lookup)?.ok_or_else(|| {
+        "EON_CONFIG_HOME is unset and XDG_CONFIG_HOME and HOME are unset or not absolute".into()
+    })
+}
+
+fn optional_config_from(
+    lookup: impl Fn(&str) -> Option<PathBuf>,
+) -> Result<Option<PathBuf>, String> {
+    lookup("EON_CONFIG_HOME")
         .or_else(|| xdg_path(lookup("XDG_CONFIG_HOME")).map(|path| path.join("eon")))
         .or_else(|| xdg_path(lookup("HOME")).map(|path| path.join(".config/eon")))
-        .ok_or("EON_CONFIG_HOME is unset and XDG_CONFIG_HOME and HOME are unset or not absolute")?;
-    std::path::absolute(path)
+        .map(std::path::absolute)
+        .transpose()
         .map_err(|error| format!("cannot resolve Eon configuration root: {error}"))
 }
 
@@ -1459,6 +1473,19 @@ fn supervise(
         log.orbit_directory().ok(),
         Instant::now() + SESSION_CLEANUP_TIMEOUT,
     )?;
+    let fresh_session = sessions.is_empty() && !recovered_pair;
+    if fresh_session
+        && mode == LaunchMode::Workspace
+        && child.first().map_or(settings.uses_packaged_nu, |name| {
+            managed_environment::is_packaged_nu(&inputs.managed, name)
+        })
+        && !managed_environment::executable(&inputs.managed.nu)
+    {
+        return Err(format!(
+            "Cannot run packaged Nushell at {}. Reinstall Eon or choose another shell.",
+            inputs.managed.nu.display()
+        ));
+    }
     let identity = match retained_identity {
         Some(identity) => identity,
         None if mode == LaunchMode::Workspace => record_launcher(inputs, runtime)?,
@@ -1616,7 +1643,7 @@ fn supervise(
     let admission = PRESENTATION_ADMISSION_TIMEOUT.saturating_sub(looking.elapsed());
     let admitted = {
         let snapshot = if mode == LaunchMode::Workspace {
-            let workspaces = if sessions.is_empty() && !recovered_pair {
+            let workspaces = if fresh_session {
                 WorkspaceSet::registered_pending(
                     registry.clone(),
                     registration.as_ref().unwrap().clone(),
@@ -7364,6 +7391,107 @@ mod tests {
             }
         }
         assert!(!runtime.join("snapshots").exists());
+    }
+
+    #[test]
+    fn fresh_launch_checks_packaged_nu_before_presentation() {
+        use std::os::unix::fs::symlink;
+        const ROOT: &str = "EON_TEST_NU_ROOT";
+        if let Some(root) = std::env::var_os(ROOT).map(PathBuf::from) {
+            let mut inputs = crate::fixtures::inputs();
+            inputs.defaults.shell.command = vec!["eon-nu".into()];
+            inputs.managed.shell_bin = Some(root.join("bin"));
+            inputs.managed.nu = root.join("nu");
+            inputs.venus = root.join("venus");
+            let case = std::env::var("EON_TEST_NU_CASE").unwrap();
+            let mut options = super::LaunchOptions::default();
+            let mut child = Vec::new();
+            if matches!(case.as_str(), "child" | "eon-nu" | "nu") {
+                options.directory = Some(root.clone());
+                let program = if case == "child" { "/bin/sh" } else { &case };
+                child.push(program.into());
+            } else if case == "retained" {
+                let id = current_generation(&inputs).unwrap();
+                let runtime = root.join("run/generations").join(id);
+                super::prepare_runtime(&runtime).unwrap();
+                super::record_launcher(&inputs, &runtime).unwrap();
+            }
+            let result = super::launch_current(
+                &inputs,
+                LaunchMode::Workspace,
+                &child,
+                false,
+                false,
+                "eon",
+                &options,
+            );
+            fs::write(root.join("result"), result.unwrap_err()).unwrap();
+            return;
+        }
+        let mut failures = Vec::new();
+        for case in [
+            "missing",
+            "nonexec",
+            "directory",
+            "dangling",
+            "linked",
+            "own",
+            "child",
+            "eon-nu",
+            "nu",
+            "retained",
+        ] {
+            let root = TempDir::private();
+            let nu = root.join("nu");
+            script(&root.join("venus"), "#!/bin/sh\n: > \"$HOME/presented\"\n");
+            match case {
+                "nonexec" => fs::write(&nu, "").unwrap(),
+                "directory" => fs::create_dir(&nu).unwrap(),
+                "dangling" | "linked" => {
+                    if case == "linked" {
+                        script(&root.join("target"), "#!/bin/sh\n: > \"$HOME/ran\"\n");
+                    }
+                    symlink("target", &nu).unwrap();
+                }
+                _ => {}
+            }
+            if matches!(case, "own" | "directory" | "nu") {
+                let name = if case == "directory" {
+                    "nu"
+                } else {
+                    "/opt/bin/nu"
+                };
+                fs::write(
+                    root.join("config.toml"),
+                    format!("[shell]\ncommand = ['{name}']"),
+                )
+                .unwrap();
+            }
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    std::thread::current().name().unwrap(),
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env(ROOT, &root)
+                .env("EON_TEST_NU_CASE", case)
+                .env("HOME", &root)
+                .env("EON_CONFIG_HOME", &root)
+                .env("EON_RUNTIME_DIR", root.join("run"))
+                .current_dir(&root)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let error = fs::read_to_string(root.join("result")).unwrap();
+            let presented = root.join("presented").exists();
+            let allowed = matches!(case, "linked" | "own" | "child");
+            if presented != allowed || (!allowed && !error.contains(nu.to_str().unwrap())) {
+                failures.push((case, presented, error));
+            }
+            assert!(!root.join("ran").exists());
+        }
+        assert!(failures.is_empty(), "{failures:?}");
     }
 
     // Environment-sensitive startup runs in its own process, never changing the test runner.
