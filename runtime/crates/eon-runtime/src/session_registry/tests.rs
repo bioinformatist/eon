@@ -1185,7 +1185,11 @@ fn c38_set_aside_leaves_valid_and_absent_registries() {
                 fs::write(registry.root.join(".tmp-left"), b"partial").unwrap();
             }
             "initial" => registry.prepare_directory().unwrap(),
-            "absent" => fs::create_dir_all(fixture.0.join("state/eon")).unwrap(),
+            "absent" => fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(fixture.0.join("state/eon"))
+                .unwrap(),
             "no-state" => {}
             _ => {
                 fs::create_dir(fixture.0.join("real")).unwrap();
@@ -1312,11 +1316,16 @@ fn c38_set_aside_refuses_unsafe_paths_without_changes() {
             assert!(!registry.list().unwrap_err().hint, "{kind}");
         }
         assert_eq!(snapshot(&fixture.0), before, "{kind}");
+        if kind == "state-0777" {
+            assert!(error.detail.contains(r#"chmod go-w "$dir""#), "{error}");
+            mode(&state, 0o755);
+            moved(registry.set_aside());
+        }
         if kind.starts_with("root-0") {
             mode(&registry.root, 0o700);
         }
     }
-    // Accepted: a group-writable state directory of the user's own group, and a linked one.
+    // A linked state directory works on both platforms. Only Linux trusts matching g+w.
     for kind in ["state-0775", "state-link"] {
         let fixture = Fixture::new();
         let registry = fixture.registry();
@@ -1327,6 +1336,16 @@ fn c38_set_aside_refuses_unsafe_paths_without_changes() {
             std::os::unix::fs::chown(&state, None, Some(rustix::process::getegid().as_raw()))
                 .unwrap();
             fs::set_permissions(&state, fs::Permissions::from_mode(0o775)).unwrap();
+            #[cfg(target_os = "macos")]
+            {
+                let before = snapshot(&fixture.0);
+                let error = registry.set_aside().unwrap_err();
+                assert_eq!(error.publication, Publication::Definitive);
+                assert!(!error.busy && !error.hint, "{error}");
+                assert!(error.detail.contains(r#"chmod go-w "$dir""#), "{error}");
+                assert_eq!(snapshot(&fixture.0), before);
+                fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+            }
         } else {
             fs::rename(&state, fixture.0.join("real")).unwrap();
             symlink(fixture.0.join("real"), &state).unwrap();
@@ -1345,17 +1364,17 @@ fn c38_state_directory_trust_refuses_other_owners_groups_and_writers() {
     let (other_uid, other_gid) = (uid.wrapping_add(1), gid.wrapping_add(1));
     for (owner, group, mode, trusted) in [
         (uid, gid, 0o700, true),
-        (uid, gid, 0o775, true),
+        (uid, gid, 0o775, cfg!(target_os = "linux")),
         (uid, other_gid, 0o755, true),
         (uid, other_gid, 0o775, false),
         (other_uid, gid, 0o700, false),
         (uid, gid, 0o757, false),
     ] {
-        assert_eq!(
-            trusted_state(owner, group, mode),
-            trusted,
-            "{owner} {group} {mode:o}"
-        );
+        let result = trusted_state(owner, group, mode);
+        assert_eq!(result.is_ok(), trusted, "{owner} {group} {mode:o}");
+        if owner == other_uid {
+            assert_eq!(result.unwrap_err(), "is not owned by you");
+        }
     }
 }
 

@@ -11117,7 +11117,9 @@ fn c38_set_aside_cli_reports_json_text_and_exit_statuses() {
     let segment = OsStr::from_bytes(&[0xff; 130]);
     let raw = root.join(segment).join(segment);
     let dir = raw.join("eon/sessions");
-    if let Err(err) = fs::create_dir_all(&dir) {
+    let mut private_dirs = fs::DirBuilder::new();
+    private_dirs.recursive(true).mode(0o700);
+    if let Err(err) = private_dirs.create(&dir) {
         assert_eq!(err.raw_os_error(), Some(libc::EILSEQ), "{err}");
     } else {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
@@ -11146,7 +11148,7 @@ fn c38_set_aside_cli_reports_json_text_and_exit_statuses() {
     let registry = state.join("eon/sessions");
     let record = registry.join("0123456789abcdef0123456789abcdef0000000000000001.json");
     let damage = || {
-        fs::create_dir_all(&registry).unwrap();
+        private_dirs.create(&registry).unwrap();
         fs::set_permissions(&registry, fs::Permissions::from_mode(0o700)).unwrap();
         fs::write(&record, b"{").unwrap();
         fs::set_permissions(&record, fs::Permissions::from_mode(0o600)).unwrap();
@@ -11245,7 +11247,7 @@ fn c38_set_aside_cli_reports_json_text_and_exit_statuses() {
     assert!(!out.contains('\u{1b}') && !out.contains('\u{7f}'), "{out}");
     let long = root.join(format!("long\\\n{}", "\x1b".repeat(180)));
     let registry = long.join("eon/sessions");
-    fs::create_dir_all(registry.parent().unwrap()).unwrap();
+    private_dirs.create(registry.parent().unwrap()).unwrap();
     fs::write(&registry, b"x").unwrap();
     let refused = err_line(run_in(&long, &["set-aside"]));
     let escaped = format!(r"/long\\\n{}/eon/sessions", r"\u{1b}".repeat(180));

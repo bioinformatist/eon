@@ -8272,6 +8272,10 @@ A missing or nonexecutable agy is `start`; an invalid reset timestamp is
   Amended on 2026-12-11 (direction approved by Lucca on 2026-12-06, Rex API comparison, exact text approved under the owner's delegation on 2026-12-11) by `eon-tlam2`: One typed ID addresses the same registration.
   Estimated shared Rust LOC: Child B, +362 production / +288 test.
   Typed projection proof remains open.
+  Amended on 2026-12-28 (approved by eon-desk) by `eon-sqxeh` because
+  macOS accounts can share the writable `staff` group.
+  Amended on 2026-12-28 (approved by eon-desk) by `eon-sqxeh` to align
+  the refusal list with the mode-bit check.
 - **Consumer:** Local Eon session clients and the host's ID-targeted session
   operations: the `eon session` commands and JSON (EON-C10), event
   subscribers (EON-C39) and Venus. Remote clients are planned under the
@@ -8346,8 +8350,12 @@ A missing or nonexecutable agy is `start`; an invalid reset timestamp is
     registration error and blocks neither recovery nor control binding.
   - **Set-aside.** `eon session registry set-aside` acts only on a
     registry that exists and fails validation. It requires a state
-    directory owned by the user that others cannot write, and that its
-    group can write only when it is the user's own primary group. It locks
+    directory owned by the user with the other-write mode bit clear and
+    the group-write mode bit clear unless the system is Linux and the
+    directory group matches the process's effective group ID (this check
+    uses mode bits only and does not inspect access control lists).
+    On Linux that group can be shared by several accounts, and Eon does
+    not check this. It locks
     the registry directory and, when present, its `registry.lock`, without
     waiting; checks after locking and again after validation, just before
     moving, that both are still the ones it locked; and renames the whole
@@ -8359,8 +8367,8 @@ A missing or nonexecutable agy is `start`; an invalid reset timestamp is
     missing state directory (including one below an existing symbolic
     link to a directory), is left unchanged. It moves nothing when the
     state directory is owned by another user, cannot be opened, is reached
-    through a dangling link or a link to a non-directory, or other users
-    can write it; when the
+    through a dangling link or a link to a non-directory, or fails the
+    mode-bit check above; when the
     registry path is a symbolic link, not a directory, owned by another
     user or cannot be opened; when `registry.lock` is a link, not a
     regular file, owned by another user or cannot be opened; when the

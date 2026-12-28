@@ -1301,22 +1301,27 @@ fn open_state_directory(path: &Path) -> Result<Option<File>, Failure> {
         Err(error) => return Err(refuse(path, &error)),
     };
     let metadata = directory.metadata().map_err(|error| refuse(path, &error))?;
-    let mode = metadata.mode();
-    if !trusted_state(metadata.uid(), metadata.gid(), mode) {
-        return Err(refuse(
-            path,
-            &format_args!("other users can write it (mode {:04o})", mode & 0o7777),
-        ));
-    }
+    trusted_state(metadata.uid(), metadata.gid(), metadata.mode())
+        .map_err(|why| refuse(path, &why))?;
     Ok(Some(directory))
 }
 
-/// EON-C38 q5: the user owns the state directory, others cannot write it,
-/// and its group can only when it is the user's own primary group.
-fn trusted_state(uid: u32, gid: u32, mode: u32) -> bool {
-    uid == effective_uid()
-        && mode & 0o002 == 0
-        && (mode & 0o020 == 0 || gid == rustix::process::getegid().as_raw())
+/// EON-C38 q5: a matching group can include other macOS accounts in staff.
+fn trusted_state(uid: u32, gid: u32, mode: u32) -> Result<(), String> {
+    if uid != effective_uid() {
+        return Err("is not owned by you".into());
+    }
+    if mode & 0o002 == 0
+        && (mode & 0o020 == 0
+            || (cfg!(target_os = "linux") && gid == rustix::process::getegid().as_raw()))
+    {
+        return Ok(());
+    }
+    let repair = r#"; if private, set dir to this directory and run chmod go-w "$dir""#;
+    Err(format!(
+        "its mode lets the group or others write to it (mode {:04o}){repair}",
+        mode & 0o7777
+    ))
 }
 
 /// The owned mode-0600 regular file `name` in `directory`; `None` when absent.

@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Action needed: On macOS, `eon session registry set-aside` now refuses group-writable
+  state directories, so if yours is private, set `dir` to the reported directory
+  and run `chmod go-w "$dir"` (`eon-sqxeh`).
 - Eon now rejects `config.toml` files larger than 1 MiB and keeps the last good settings on reload (eon-a12th).
 - Eon reports broken links and special files at `config.toml` without waiting for a pipe writer or silently loading defaults (eon-a12th).
 - For archive installs, `eon update --check` names the first directory that needs write access and skips releases missing the Linux archive (`eon-vfqel`).
