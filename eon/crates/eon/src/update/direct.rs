@@ -224,6 +224,28 @@ pub(super) fn inspect(
     {
         return Some(report);
     }
+    if !explicit
+        && !places.launcher.as_deref().is_some_and(|launcher| {
+            let bin = prefix.join("bin");
+            any_launcher_hop(launcher, |hop| {
+                hop.file_name() == Some(OsStr::new("eon"))
+                    && hop
+                        .parent()
+                        .is_some_and(|dir| fs::canonicalize(dir).is_ok_and(|path| path == bin))
+            })
+        })
+    {
+        report.owner = Some(format!(
+            "cannot confirm launch through {}",
+            prefix.join("bin/eon").display()
+        ));
+        unavailable(
+            &mut report,
+            "install-ambiguous",
+            "Run this prefix's bin/eon or name --prefix explicitly.",
+        );
+        return Some(report);
+    }
     report.install_kind = "eon-install";
     report.launcher = Some(prefix.join("bin/eon"));
     report.proved = true;

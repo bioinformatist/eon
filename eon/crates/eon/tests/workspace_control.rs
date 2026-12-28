@@ -29280,38 +29280,42 @@ fn update_direct_checks_and_installs_only_through_the_owned_payload_helper() {
     let (version, build) = (identity[1], identity[2]);
     let hash = "a".repeat(64);
     let prefix = root.join("managed prefix ' with spaces");
-    let payload = prefix.join("versions").join(&hash);
-    let package = payload.join("nix/store/product");
-    fs::create_dir_all(package.join("bin")).unwrap();
-    fs::create_dir(package.join("share")).unwrap();
-    fs::create_dir(prefix.join("bin")).unwrap();
-    for path in [
-        &prefix,
-        &prefix.join("versions"),
-        &prefix.join("bin"),
-        &payload,
-    ] {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    executable(&package.join("bin/eon"), fs::read(binary).unwrap());
-    fs::write(package.join("share/eon-source-receipt.json"), serde_json::json!({
-        "schema_version":1,"repository":"https://github.com/eonterm/eon","revision":"1".repeat(40),
-        "build":build,"platform":"x86_64-linux","attribute":null
-    }).to_string()).unwrap();
-    fs::write(prefix.join(".eon-install"), "eon-install-v1\n").unwrap();
     let archive_url = format!(
         "https://github.com/eonterm/eon/releases/download/v{version}/eon-{version}-x86_64-linux.tar.zst"
     );
-    fs::write(
-        payload.join(".eon-source"),
-        format!("eon-install-v1\n{hash}\n{archive_url}\n"),
-    )
-    .unwrap();
-    symlink("nix/store/product/bin/eon", payload.join("eon")).unwrap();
-    symlink(format!("versions/{hash}"), prefix.join("current")).unwrap();
-    symlink("../current/eon", prefix.join("bin/eon")).unwrap();
-    let installer = package.join("bin/eon-install");
-    executable(&installer, "#!/bin/sh\nexit 99\n");
+    let install = |prefix: &Path| {
+        let payload = prefix.join("versions").join(&hash);
+        let package = payload.join("nix/store/product");
+        fs::create_dir_all(package.join("bin")).unwrap();
+        fs::create_dir(package.join("share")).unwrap();
+        fs::create_dir(prefix.join("bin")).unwrap();
+        for path in [
+            prefix,
+            &prefix.join("versions"),
+            &prefix.join("bin"),
+            &payload,
+        ] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        executable(&package.join("bin/eon"), fs::read(binary).unwrap());
+        fs::write(package.join("share/eon-source-receipt.json"), serde_json::json!({
+            "schema_version":1,"repository":"https://github.com/eonterm/eon","revision":"1".repeat(40),
+            "build":build,"platform":"x86_64-linux","attribute":null
+        }).to_string()).unwrap();
+        fs::write(prefix.join(".eon-install"), "eon-install-v1\n").unwrap();
+        fs::write(
+            payload.join(".eon-source"),
+            format!("eon-install-v1\n{hash}\n{archive_url}\n"),
+        )
+        .unwrap();
+        symlink("nix/store/product/bin/eon", payload.join("eon")).unwrap();
+        symlink(format!("versions/{hash}"), prefix.join("current")).unwrap();
+        symlink("../current/eon", prefix.join("bin/eon")).unwrap();
+        let installer = package.join("bin/eon-install");
+        executable(&installer, "#!/bin/sh\nexit 99\n");
+        (payload, package, installer)
+    };
+    let (payload, package, installer) = install(&prefix);
     let metadata = root.join("releases.json");
     let asset = "eon-999.0.0-x86_64-linux.tar.zst";
     let assets: Vec<_> = [asset,"SHA256SUMS","SHA256SUMS.sig"].iter().map(|name| serde_json::json!({
@@ -29391,18 +29395,21 @@ fn update_direct_checks_and_installs_only_through_the_owned_payload_helper() {
             binary.display(),
         ),
     );
-    fs::rename(package.join("bin/eon"), package.join("bin/.eon-wrapped")).unwrap();
-    let quote = |path: &Path| format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"));
-    executable(
-        &package.join("bin/eon"),
-        format!(
-            "#!{}\nexport EON_CURL={} EON_INSTALLER={}\nexec -a \"$0\" {} \"$@\"\n",
-            bash.display(),
-            quote(&curl),
-            quote(&installer),
-            quote(&package.join("bin/.eon-wrapped")),
-        ),
-    );
+    let wrap = |package: &Path, installer: &Path| {
+        fs::rename(package.join("bin/eon"), package.join("bin/.eon-wrapped")).unwrap();
+        let quote = |path: &Path| format!("'{}'", path.to_str().unwrap().replace('\'', "'\\''"));
+        executable(
+            &package.join("bin/eon"),
+            format!(
+                "#!{}\nexport EON_CURL={} EON_INSTALLER={}\nexec -a \"$0\" {} \"$@\"\n",
+                bash.display(),
+                quote(&curl),
+                quote(installer),
+                quote(&package.join("bin/.eon-wrapped")),
+            ),
+        );
+    };
+    wrap(&package, &installer);
     let path = std::env::join_paths(
         [internal.clone(), prefix.join("bin")]
             .into_iter()
@@ -29424,6 +29431,130 @@ fn update_direct_checks_and_installs_only_through_the_owned_payload_helper() {
     assert_eq!(
         report["capability"]["reason"], "trust-unconfigured",
         "{output:?}"
+    );
+    let other = root.join("other");
+    let (_, other_package, other_installer) = install(&other);
+    wrap(&other_package, &other_installer);
+    let session = package.join("libexec/eon/bin");
+    fs::create_dir_all(&session).unwrap();
+    symlink("../../../bin/eon", session.join("eon")).unwrap();
+    let alias = root.join("alias");
+    fs::create_dir(&alias).unwrap();
+    symlink(
+        Path::new("..")
+            .join(prefix.file_name().unwrap())
+            .join("bin/eon"),
+        alias.join("eon"),
+    )
+    .unwrap();
+    let bypass = root.join("bypass");
+    fs::create_dir(&bypass).unwrap();
+    symlink(package.join("bin/eon"), bypass.join("eon")).unwrap();
+    let tools = root.join("tools");
+    fs::create_dir(&tools).unwrap();
+    symlink(path_executable("cat"), tools.join("cat")).unwrap();
+    // Reproduce the archive wrapper's preserved argv[0], including a shell's bare name.
+    let check = |program: &Path, directories: &[PathBuf]| {
+        let path = std::env::join_paths(directories.iter().chain([&tools])).unwrap();
+        let mut command = if program == Path::new("eon") {
+            let mut wrapped = eon_command(&package.join("bin/.eon-wrapped"));
+            wrapped.arg0(program);
+            wrapped
+        } else {
+            eon_command(program)
+        };
+        let output = bounded_output(
+            command
+                .args(["update", "--check", "--json"])
+                .env("PATH", path)
+                .env("EON_CONFIG_HOME", root.join("absent-config"))
+                .env("EON_SESSION_BIN", &session)
+                .env("EON_CURL", &curl)
+                .env("EON_UPDATE_FIXTURE", &metadata)
+                .env("EON_INSTALLER", &installer),
+        );
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let bare = Path::new("eon");
+    let bin = prefix.join("bin");
+    for report in [
+        check(&alias.join("eon"), &[]),
+        check(bare, &[alias]),
+        check(bare, &[session.clone(), bin.clone()]),
+    ] {
+        assert_eq!(report["install_kind"], "eon-install", "{report}");
+        assert_eq!(report["target"]["prefix"], serde_json::json!(prefix));
+    }
+    let redirected = check(bare, &[session.clone(), other.join("bin")]);
+    let blocked = root.join("blocked");
+    fs::create_dir(&blocked).unwrap();
+    fs::write(blocked.join("eon"), "").unwrap();
+    if rustix::process::geteuid().as_raw() != 0 {
+        fs::set_permissions(blocked.join("eon"), fs::Permissions::from_mode(0o610)).unwrap();
+    }
+    let accessible = check(bare, &[blocked, bin.clone()]);
+    let refused = [
+        check(&package.join("bin/eon"), std::slice::from_ref(&bin)),
+        check(&bypass.join("eon"), std::slice::from_ref(&bin)),
+        check(bare, &[package.join("bin"), bin.clone()]),
+        check(bare, std::slice::from_ref(&session)),
+        check(bare, &[other.join("bin")]),
+    ];
+    for report in &refused {
+        assert_eq!(
+            report["install_kind"], "unknown",
+            "{report} external target: {}, session without external launcher: {}",
+            redirected["target"], refused[3]["install_kind"]
+        );
+        assert_eq!(report["capability"]["reason"], "install-ambiguous");
+        assert_eq!(report["capability"]["install"], false);
+        assert!(
+            report["capability"]["next_step"]
+                .as_str()
+                .unwrap()
+                .contains("--prefix")
+        );
+    }
+    assert_eq!(redirected["install_kind"], "eon-install");
+    assert_eq!(redirected["target"]["prefix"], serde_json::json!(other));
+
+    let receipt = package.join("share/eon-source-receipt.json");
+    let original = fs::read(&receipt).unwrap();
+    let mut wrong: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    wrong["build"] = format!(
+        "g1-{}",
+        if build.ends_with('0') { "1" } else { "0" }.repeat(32)
+    )
+    .into();
+    fs::write(&receipt, wrong.to_string()).unwrap();
+    let diagnostic = |args: &[&str]| {
+        bounded_output(
+            eon_command(&session.join("eon"))
+                .args(args)
+                .env_clear()
+                .env("HOME", &root)
+                .env("EON_SESSION_BIN", &session)
+                .env("PATH", std::env::join_paths([&session, &bin]).unwrap()),
+        )
+    };
+    let doctor = doctor_result(&diagnostic(&["doctor", "--json"]), "install");
+    let report = diagnostic(&["report"]);
+    let mismatch = check(&package.join("bin/eon"), &[]);
+    fs::write(&receipt, original).unwrap();
+    assert_eq!(
+        (
+            doctor["status"].as_str(),
+            stdout(&report).contains("FAIL install"),
+            mismatch["capability"]["reason"].as_str(),
+            accessible["install_kind"].as_str()
+        ),
+        (
+            Some("FAIL"),
+            true,
+            Some("provenance-invalid"),
+            Some("eon-install")
+        )
     );
     fs::remove_file(package.join("bin/eon")).unwrap();
     fs::rename(package.join("bin/.eon-wrapped"), package.join("bin/eon")).unwrap();
@@ -29485,7 +29616,8 @@ esac
 "#,
     );
     let install = |selector: bool, yes: bool, mode: &str, configured: bool| {
-        let mut command = eon_command(&package.join("bin/eon"));
+        let program = if selector { &package } else { &prefix };
+        let mut command = eon_command(&program.join("bin/eon"));
         command.args(["update", "--install", "--json"]);
         if selector {
             command.arg("--prefix").arg(&prefix);

@@ -12,11 +12,7 @@ use std::{
     io::{IsTerminal, Read, Write},
     os::{
         fd::AsFd,
-        unix::{
-            ffi::OsStrExt,
-            fs::{OpenOptionsExt, PermissionsExt},
-            process::CommandExt,
-        },
+        unix::{ffi::OsStrExt, fs::OpenOptionsExt, process::CommandExt},
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
@@ -301,11 +297,12 @@ fn external_launcher(path: &OsStr) -> Option<PathBuf> {
     env::split_paths(path)
         .filter(|directory| directory.is_absolute())
         .map(|directory| directory.join("eon"))
-        .find(|launcher| {
-            fs::metadata(launcher)
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-                && !internal_launcher(launcher)
-        })
+        .find(|launcher| is_executable(launcher) && !internal_launcher(launcher))
+}
+
+fn is_executable(path: &Path) -> bool {
+    use rustix::fs::{Access, AtFlags, CWD, accessat};
+    path.is_file() && accessat(CWD, path, Access::EXEC_OK, AtFlags::EACCESS).is_ok()
 }
 
 fn internal_launcher(launcher: &Path) -> bool {
@@ -395,7 +392,7 @@ pub(crate) fn local_installations(
         let original = places.launcher.replace(launcher.to_path_buf());
         let candidate = observe(None, None, &places);
         places.launcher = original;
-        if candidate.kind != "unknown" {
+        if candidate.kind != "unknown" || candidate.reason == Some("provenance-invalid") {
             installation = candidate;
         }
     }
@@ -632,8 +629,10 @@ impl Places {
             "/run/current-system/sw".into(),
             "your NixOS or nix-darwin configuration (system packages)",
         ));
-        // A shell runs a command it found on PATH as that directory's path,
-        // and the wrapper keeps it as the program name.
+        let invoked = env::current_exe()
+            .and_then(fs::canonicalize)
+            .ok()
+            .and_then(|path| path.parent().map(Path::to_path_buf));
         let program = Path::new(program);
         let launcher = if program.is_absolute() {
             Some(program.to_path_buf())
@@ -641,14 +640,21 @@ impl Places {
             env::current_dir()
                 .ok()
                 .map(|directory| directory.join(program))
+        } else if program == Path::new("eon") {
+            // The archive wrapper preserves a bare argv[0]. Only the first PATH hit counts.
+            env::var_os("PATH").and_then(|path| {
+                let directory = invoked.as_deref()?;
+                let first = env::split_paths(&path)
+                    .map(|dir| dir.join(program))
+                    .find(|path| is_executable(path))?;
+                let launcher = std::path::absolute(first).ok()?;
+                resolves_to(&launcher, directory).then_some(launcher)
+            })
         } else {
             None
         };
         Self {
-            invoked: env::current_exe()
-                .and_then(fs::canonicalize)
-                .ok()
-                .and_then(|path| path.parent().map(Path::to_path_buf)),
+            invoked,
             launcher,
             installer: absolute("EON_INSTALLER"),
             signers: None,
@@ -1102,13 +1108,17 @@ fn through(launcher: &Path, profile: &Path) -> bool {
 fn through_generation(launcher: &Path, generation: &Path) -> bool {
     // A launcher can be a symlink to the profile's, as `~/.local/bin/eon`
     // to `~/.nix-profile/bin/eon`, so each hop of its chain counts.
+    any_launcher_hop(launcher, |hop| {
+        hop.ancestors()
+            .skip(1)
+            .any(|directory| fs::canonicalize(directory).is_ok_and(|path| path == generation))
+    })
+}
+
+fn any_launcher_hop(launcher: &Path, matches: impl Fn(&Path) -> bool) -> bool {
     let mut hop = launcher.to_path_buf();
     for _ in 0..32 {
-        let runs_through = hop
-            .ancestors()
-            .skip(1)
-            .any(|directory| fs::canonicalize(directory).is_ok_and(|path| path == generation));
-        if runs_through {
+        if matches(&hop) {
             return true;
         }
         let (Ok(target), Some(directory)) = (fs::read_link(&hop), hop.parent()) else {
@@ -2652,7 +2662,7 @@ mod tests {
     use std::{
         cell::RefCell,
         collections::HashMap,
-        os::unix::fs::symlink,
+        os::unix::fs::{PermissionsExt, symlink},
         sync::atomic::{AtomicUsize, Ordering},
         thread,
     };
@@ -3900,6 +3910,13 @@ mod tests {
         let non_executable = tree.0.join("non-executable");
         fs::create_dir(&non_executable).unwrap();
         fs::write(non_executable.join("eon"), "").unwrap();
+        if rustix::process::geteuid().as_raw() != 0 {
+            fs::set_permissions(
+                non_executable.join("eon"),
+                fs::Permissions::from_mode(0o610),
+            )
+            .unwrap();
+        }
         let directories = [
             PathBuf::new(),
             PathBuf::from("relative"),

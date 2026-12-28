@@ -10,6 +10,11 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- For archive installs, `eon update` now requires the installation's launcher
+  for automatic discovery, so if a window has no external `eon` on PATH or
+  you run a payload directly, name the installation with `--prefix /ABS/PREFIX`
+  (eon-igwnm).
+
 - When the sidebar empties, Hide returns keyboard focus to the active terminal (`eon-i9hob`).
 - Eon now preserves the reason when an editor sends a long error with accented
   characters and accepts complete Neovim replies already read at the deadline (`eon-xa293`).
