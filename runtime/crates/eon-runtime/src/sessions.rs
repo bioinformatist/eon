@@ -2509,19 +2509,15 @@ pub(super) fn start_orbit(
         tab,
         Some(log),
     ).map_err(|error| format!("{error}; command was not started; safe to retry after correcting the launch configuration"))?;
-    let (orbit_stderr, orbit_log) = log
-        .orbit_directory()
-        .map_err(str::to_string)
-        .and_then(|directory| {
-            diagnostics::open_orbit_log(directory, component_generation, session_id, &run_id)
-        })
-        .map(|(file, path)| (Stdio::from(file), Some(path)))
-        .unwrap_or_else(|error| {
-            log.note(&format!(
-                "terminal {session_id}: {error}; continuing without an Orbit log"
-            ));
-            (Stdio::null(), None)
-        });
+    let (orbit_stderr, orbit_log) =
+        diagnostics::open_orbit_log(log, component_generation, session_id, &run_id)
+            .map(|(file, path)| (Stdio::from(file), Some(path)))
+            .unwrap_or_else(|error| {
+                log.note(&format!(
+                    "terminal {session_id}: {error}; continuing without an Orbit log"
+                ));
+                (Stdio::null(), None)
+            });
     orbit_command.stderr(orbit_stderr);
     let claim = ReadyClaim::create(&record_path).map_err(|error| {
         let tail = if launch_record_remains(socket) {

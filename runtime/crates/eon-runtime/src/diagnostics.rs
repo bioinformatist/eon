@@ -5,6 +5,9 @@ use super::{
     generation::valid_generation, managed_environment::nonempty_environment_path,
     report::GpuAdapter, supervisor::effective_uid,
 };
+use rustix::fs::{self as rfs, AtFlags, Dir, Mode, OFlags, openat, statat, unlinkat};
+#[cfg(target_os = "linux")]
+use std::os::fd::AsRawFd;
 use std::{
     collections::HashSet,
     fs::{self, File},
@@ -29,11 +32,16 @@ const RECORD_RESERVE: u64 = 64 << 10;
 
 pub(super) struct DiagnosticLog {
     sink: Mutex<Option<Sink>>,
-    /// Where this supervisor's Orbit hosts keep their stderr: the `orbit`
-    /// directory inside the log's own, which the log prune never enters.
-    orbit_directory: Result<PathBuf, String>,
+    /// Both writers start from the same checked directory, even after a rename.
+    directory: Result<Logs, String>,
     /// The messages `note_once` has already noted.
     noted: Mutex<HashSet<String>>,
+}
+
+struct Logs {
+    dir: File,
+    path: PathBuf,
+    orbit: PathBuf,
 }
 
 struct Sink {
@@ -79,12 +87,11 @@ impl DiagnosticLog {
     }
 
     fn open_sink(directory: Result<PathBuf, String>, generation: &str) -> Arc<Self> {
-        let orbit_directory = directory
-            .as_ref()
-            .map(|directory| directory.join("orbit"))
-            .map_err(Clone::clone);
+        let directory = directory.and_then(|path| prepare_directory(&path));
         let sink = directory
-            .and_then(|directory| create(&directory, generation))
+            .as_ref()
+            .map_err(Clone::clone)
+            .and_then(|logs| create(logs, generation))
             .inspect_err(|error| {
                 let _ = writeln!(
                     io::stderr(),
@@ -94,13 +101,16 @@ impl DiagnosticLog {
             .ok();
         Arc::new(Self {
             sink: Mutex::new(sink),
-            orbit_directory,
+            directory,
             noted: Mutex::default(),
         })
     }
 
     pub(super) fn orbit_directory(&self) -> Result<&Path, &str> {
-        self.orbit_directory.as_deref().map_err(String::as_str)
+        self.directory
+            .as_ref()
+            .map(|logs| logs.orbit.as_path())
+            .map_err(String::as_str)
     }
 
     /// Appends one timestamped line.
@@ -216,13 +226,38 @@ pub(super) fn state_directory() -> Option<PathBuf> {
         .map(|state| state.join("eon"))
 }
 
-fn prepare_directory(directory: &Path) -> Result<(), String> {
+fn prepare_directory(directory: &Path) -> Result<Logs, String> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(directory)
         .map_err(|error| format!("cannot create {}: {error}", directory.display()))?;
-    let metadata = fs::symlink_metadata(directory)
+    Ok(Logs {
+        dir: open_directory(rfs::CWD, directory, directory)?,
+        path: directory.to_owned(),
+        orbit: directory.join("orbit"),
+    })
+}
+
+fn open_directory(
+    parent: impl std::os::fd::AsFd,
+    name: &Path,
+    directory: &Path,
+) -> Result<File, String> {
+    let flags = OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    // An owned directory may need 0700 restored before it can be read.
+    #[cfg(target_os = "linux")]
+    let inspect = OFlags::PATH;
+    #[cfg(target_os = "macos")]
+    let inspect = OFlags::from_bits_retain(libc::O_SEARCH as _);
+    let open = |flags| openat(&parent, name, flags, Mode::empty()).map(File::from);
+    let (dir, repair) = match open(flags) {
+        Err(rustix::io::Errno::ACCESS) => open(flags | inspect).map(|dir| (dir, true)),
+        result => result.map(|dir| (dir, false)),
+    }
+    .map_err(|error| format!("cannot open {}: {error}", directory.display()))?;
+    let metadata = dir
+        .metadata()
         .map_err(|error| format!("cannot inspect {}: {error}", directory.display()))?;
     if !metadata.file_type().is_dir() || metadata.uid() != effective_uid() {
         return Err(format!(
@@ -230,8 +265,19 @@ fn prepare_directory(directory: &Path) -> Result<(), String> {
             directory.display()
         ));
     }
-    fs::set_permissions(directory, fs::Permissions::from_mode(0o700))
-        .map_err(|error| format!("cannot protect {}: {error}", directory.display()))
+    let mode = fs::Permissions::from_mode(0o700);
+    let protect = |error: io::Error| format!("cannot protect {}: {error}", directory.display());
+    if repair {
+        #[cfg(target_os = "linux")]
+        fs::set_permissions(format!("/proc/self/fd/{}", dir.as_raw_fd()), mode).map_err(protect)?;
+        #[cfg(target_os = "macos")]
+        dir.set_permissions(mode).map_err(protect)?;
+        return openat(&dir, ".", flags, Mode::empty())
+            .map(File::from)
+            .map_err(|e| protect(e.into()));
+    }
+    dir.set_permissions(mode).map_err(protect)?;
+    Ok(dir)
 }
 
 /// The stderr log of one Orbit run in `directory`.
@@ -266,22 +312,55 @@ pub(super) fn orbit_log_suffix(path: Option<&Path>) -> String {
 }
 
 pub(super) fn open_orbit_log(
-    directory: &Path,
+    log: &DiagnosticLog,
     component_generation: &str,
     session_id: &str,
     run_id: &str,
 ) -> Result<(File, PathBuf), String> {
-    prepare_directory(directory)?;
-    let path = orbit_log_path(directory, component_generation, session_id, run_id);
-    let file = crate::private_file::create(&path)?;
-    // Orbit inherits this open file description, so its lock outlives the spawn.
-    file.try_lock()
-        .map_err(|error| format!("cannot lock {}: {error}", path.display()))?;
-    prune_orbit(directory, RETAINED_ORBIT_LOGS);
-    Ok((file, path))
+    let logs = log.directory.as_ref().map_err(Clone::clone)?;
+    if let Err(error) = rfs::mkdirat(&logs.dir, "orbit", Mode::RWXU)
+        && error != rustix::io::Errno::EXIST
+    {
+        return Err(format!("cannot create {}: {error}", logs.orbit.display()));
+    }
+    let dir = open_directory(&logs.dir, Path::new("orbit"), &logs.orbit)?;
+    let name = orbit_log_path(Path::new(""), component_generation, session_id, run_id);
+    let path = logs.orbit.join(&name);
+    let file = locked_log(&dir, &name)
+        .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+    prune_orbit(&dir, RETAINED_ORBIT_LOGS);
+    if let (Ok(held), Ok(named)) = (file.metadata(), path.symlink_metadata())
+        && (held.dev(), held.ino()) == (named.dev(), named.ino())
+    {
+        return Ok((file, path));
+    }
+    #[cfg(target_os = "linux")]
+    let reported = fs::read_link(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    #[cfg(target_os = "macos")]
+    let reported = rfs::getpath(&dir).map(|path| {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(path.into_bytes()))
+    });
+    Ok((file, reported.map_or(path, |dir| dir.join(name))))
 }
 
-fn create(directory: &Path, generation: &str) -> Result<Sink, String> {
+// Publish without replacing another log. Orbit inherits the locked file description.
+fn locked_log(dir: &File, name: &Path) -> io::Result<File> {
+    if name.file_name() != Some(name.as_os_str()) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let temp = format!(".{}.tmp", crate::supervisor::request_id());
+    let file = crate::private_file::create_at(dir, Path::new(&temp))?;
+    #[cfg(test)]
+    tests::before_lock(&file);
+    let result = crate::private_file::protect(&file)
+        .and_then(|()| file.try_lock().map_err(io::Error::from))
+        .and_then(|()| rfs::linkat(dir, &temp, dir, name, AtFlags::empty()).map_err(Into::into));
+    let _ = unlinkat(dir, &temp, AtFlags::empty());
+    result.map(|()| file)
+}
+
+fn create(directory: &Logs, generation: &str) -> Result<Sink, String> {
     let start = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -289,18 +368,17 @@ fn create(directory: &Path, generation: &str) -> Result<Sink, String> {
     create_at(directory, generation, start)
 }
 
-fn create_at(directory: &Path, generation: &str, start: u64) -> Result<Sink, String> {
+fn create_at(directory: &Logs, generation: &str, start: u64) -> Result<Sink, String> {
     const REOPENS: u32 = 16;
-    prepare_directory(directory)?;
     let pid = process::id();
-    let start_sequence = fs::read_dir(directory)
+    let start_sequence = Dir::read_from(&directory.dir)
         .ok()
         .into_iter()
         .flatten()
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name();
-            let (written, seconds, entry_pid, sequence) = log_fields(name.to_str()?)?;
+            let (written, seconds, entry_pid, sequence) = log_fields(name.to_str().ok()?)?;
             (written == generation && seconds == start && entry_pid == pid)
                 .then(|| sequence.saturating_add(1))
         })
@@ -314,27 +392,27 @@ fn create_at(directory: &Path, generation: &str, start: u64) -> Result<Sink, Str
             } else {
                 format!("{generation}-{start}-{pid}.{sequence}.log")
             };
-            let path = directory.join(name);
-            match crate::private_file::create_io(&path) {
+            match locked_log(&directory.dir, Path::new(&name)) {
                 Ok(file) => Some(Ok(file)),
                 Err(error)
                     if attempt + 1 < REOPENS && error.kind() == io::ErrorKind::AlreadyExists =>
                 {
                     None
                 }
-                Err(error) => Some(Err(format!("cannot create {}: {error}", path.display()))),
+                Err(error) => Some(Err(format!(
+                    "cannot create {}: {error}",
+                    directory.path.join(name).display()
+                ))),
             }
         })
         .expect("at least one attempt")?;
-    // The lock marks the log live, so no supervisor's pruning removes it.
-    let _ = file.try_lock();
     let launch = generation == UNASSIGNED_LAUNCH;
     let keep = if launch {
         RETAINED_LAUNCH_LOGS
     } else {
         RETAINED_LOGS
     };
-    prune(directory, keep, launch);
+    prune(&directory.dir, keep, launch);
     Ok(Sink {
         file,
         written: 0,
@@ -344,37 +422,45 @@ fn create_at(directory: &Path, generation: &str, start: u64) -> Result<Sink, Str
 
 /// Deletes all but the newest `keep` ordered logs, skipping logs a live process holds.
 fn prune_by<K: Ord>(
-    directory: &Path,
+    directory: &File,
     keep: usize,
-    mut order: impl FnMut(&fs::DirEntry) -> Option<K>,
+    mut order: impl FnMut(&str, &rfs::Stat) -> Option<K>,
 ) {
-    let Ok(entries) = fs::read_dir(directory) else {
+    let Ok(entries) = Dir::read_from(directory) else {
         return;
     };
     let mut logs = entries
         .flatten()
-        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_file()))
-        .filter_map(|entry| Some((order(&entry)?, entry.path())))
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str().ok()?;
+            let stat = statat(directory, name, AtFlags::SYMLINK_NOFOLLOW).ok()?;
+            if !rfs::FileType::from_raw_mode(stat.st_mode).is_file() {
+                return None;
+            }
+            Some((order(name, &stat)?, name.to_owned()))
+        })
         .collect::<Vec<_>>();
     logs.sort_unstable_by(|(left, _), (right, _)| right.cmp(left));
-    for (_, path) in logs.into_iter().skip(keep) {
-        let finished = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(&path)
-            .is_ok_and(|file| file.try_lock().is_ok());
-        if finished {
-            let _ = fs::remove_file(path);
+    let flags = OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    for (_, name) in logs.into_iter().skip(keep) {
+        if let Ok(file) = openat(directory, &name, flags, Mode::empty()).map(File::from)
+            && file.try_lock().is_ok()
+            && let Ok(held) = rfs::fstat(&file)
+            && let Ok(now) = statat(directory, &name, AtFlags::SYMLINK_NOFOLLOW)
+            && (held.st_dev, held.st_ino) == (now.st_dev, now.st_ino)
+        {
+            #[cfg(test)]
+            tests::before_unlink();
+            let _ = unlinkat(directory, &name, AtFlags::empty());
         }
     }
 }
 
 /// Deletes all but the newest `keep` supervisor logs, or with `launch` startup-failure
 /// records, skipping logs a live supervisor holds.
-fn prune(directory: &Path, keep: usize, launch: bool) {
-    prune_by(directory, keep, |entry| {
-        let name = entry.file_name();
-        let (label, seconds, pid, sequence) = log_fields(name.to_str()?)?;
+fn prune(directory: &File, keep: usize, launch: bool) {
+    prune_by(directory, keep, |name, _| {
+        let (label, seconds, pid, sequence) = log_fields(name)?;
         ((label == UNASSIGNED_LAUNCH) == launch).then_some((seconds, pid, sequence))
     });
 }
@@ -492,13 +578,10 @@ fn read_log(path: &Path) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn prune_orbit(directory: &Path, keep: usize) {
-    prune_by(directory, keep, |entry| {
-        let name = entry.file_name();
-        if !name.to_str()?.ends_with(".log") {
-            return None;
-        }
-        entry.metadata().ok()?.modified().ok()
+fn prune_orbit(directory: &File, keep: usize) {
+    prune_by(directory, keep, |name, stat| {
+        name.ends_with(".log")
+            .then_some((stat.st_mtime, stat.st_mtime_nsec))
     });
 }
 
@@ -578,7 +661,8 @@ pub(super) fn bench_tracing() -> bool {
 mod tests {
     use super::{
         DiagnosticLog, GpuAdapter, LOG_BYTES, RETAINED_LAUNCH_LOGS, RETAINED_LOGS,
-        UNASSIGNED_LAUNCH, create, create_at, generation_logs, newest_log, prune, tail,
+        UNASSIGNED_LAUNCH, create, create_at, generation_logs, newest_log, prepare_directory,
+        prune, tail,
     };
     use std::{
         fs::{self, File},
@@ -600,13 +684,150 @@ mod tests {
         fs::metadata(path).unwrap().permissions().mode() & 0o777
     }
 
+    fn terminal_log(log: &DiagnosticLog) -> Result<File, String> {
+        super::open_orbit_log(log, GENERATION, "session", "run").map(|(file, _)| file)
+    }
+
+    #[test]
+    fn terminal_reports_the_log_in_the_renamed_directory() {
+        let root = crate::test_support::TempDir::new();
+        fs::create_dir(root.join("state")).unwrap();
+        symlink(root.join("state"), root.join("alias")).unwrap();
+        let logs = root.join("alias/logs");
+        let log = DiagnosticLog::open_in(Ok(logs.clone()), GENERATION, "eon");
+        let (_first, initial) =
+            super::open_orbit_log(&log, GENERATION, "session", "first").unwrap();
+        assert!(initial.starts_with(&logs));
+        fs::rename(&logs, root.join("moved")).unwrap();
+        fs::create_dir(&logs).unwrap();
+        let (_live, path) = super::open_orbit_log(&log, GENERATION, "session", "run").unwrap();
+        let actual = super::orbit_log_path(&root.join("moved/orbit"), GENERATION, "session", "run");
+        assert_eq!(path.canonicalize().unwrap(), actual.canonicalize().unwrap());
+        assert!(!super::orbit_log_suffix(Some(&path)).is_empty());
+    }
+
+    #[test]
+    fn failed_log_permissions_leave_no_temporary_entry() {
+        let root = crate::test_support::TempDir::new();
+        let log = DiagnosticLog::open_in(Ok(root.join("logs")), GENERATION, "eon");
+        crate::private_file::FAIL_PROTECT.set(true);
+        assert!(terminal_log(&log).is_err());
+        let orbit = log.orbit_directory().unwrap();
+        assert_eq!(fs::read_dir(orbit).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn refused_logs_leave_terminal_directory_untouched() {
+        let root = crate::test_support::TempDir::new();
+        let logs = root.join("logs");
+        let target = root.join("target");
+        let orbit = target.join("orbit");
+        fs::create_dir_all(&orbit).unwrap();
+        for dir in [&target, &orbit] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o750)).unwrap();
+        }
+        symlink(&target, &logs).unwrap();
+        let log = DiagnosticLog::open_in(Ok(logs), GENERATION, "eon");
+        let terminal = terminal_log(&log);
+        assert!(log.sink.lock().unwrap().is_none());
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&orbit).unwrap().count(), 0);
+        assert_eq!((mode(&target), mode(&orbit)), (0o750, 0o750));
+        assert!(terminal.is_err());
+    }
+
+    #[test]
+    fn terminal_uses_the_opened_log_directory() {
+        let root = crate::test_support::TempDir::new();
+        let logs = root.join("logs");
+        let original = root.join("original");
+        fs::create_dir(&logs).unwrap();
+        fs::set_permissions(&logs, fs::Permissions::from_mode(0o300)).unwrap();
+        let log = DiagnosticLog::open_in(Ok(logs.clone()), GENERATION, "eon");
+        assert_eq!(mode(&logs), 0o700);
+        fs::rename(&logs, &original).unwrap();
+        fs::create_dir(&logs).unwrap();
+        let _live = terminal_log(&log).unwrap();
+        assert_eq!(fs::read_dir(&logs).unwrap().count(), 0);
+        let path = super::orbit_log_path(&original.join("orbit"), GENERATION, "session", "run");
+        assert_eq!(mode(&path), 0o600);
+        assert!(terminal_log(&log).is_err());
+        assert_eq!(fs::read_dir(original.join("orbit")).unwrap().count(), 1);
+        assert!(matches!(
+            File::open(path).unwrap().try_lock(),
+            Err(fs::TryLockError::WouldBlock)
+        ));
+    }
+
+    type Hook = Box<dyn FnOnce(&File)>;
+    thread_local! {
+        static BEFORE_LOCK: std::cell::Cell<Option<Hook>> = const { std::cell::Cell::new(None) };
+        static BEFORE_UNLINK: std::cell::Cell<Option<File>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn before_lock(file: &File) {
+        if let Some(hook) = BEFORE_LOCK.take() {
+            hook(file);
+        }
+    }
+
+    pub(super) fn before_unlink() {
+        if let Some(probe) = BEFORE_UNLINK.take() {
+            assert!(matches!(
+                probe.try_lock(),
+                Err(fs::TryLockError::WouldBlock)
+            ));
+        }
+    }
+
+    #[test]
+    fn prune_during_creation_keeps_the_live_terminal_log() {
+        let root = crate::test_support::TempDir::new();
+        let log = DiagnosticLog::open_in(Ok(root.join("logs")), GENERATION, "eon");
+        let orbit = log.orbit_directory().unwrap();
+        fs::create_dir(orbit).unwrap();
+        let newer = orbit.join("newer.log");
+        File::create(&newer).unwrap();
+        let dir = File::open(orbit).unwrap();
+        let reader = File::open(orbit).unwrap();
+        BEFORE_LOCK.set(Some(Box::new(move |file| {
+            file.set_modified(std::time::UNIX_EPOCH).unwrap();
+            super::prune_orbit(&dir, 1);
+        })));
+        let live = terminal_log(&log).unwrap();
+        assert!(BEFORE_LOCK.take().is_none());
+        let path = super::orbit_log_path(orbit, GENERATION, "session", "run");
+        assert!(path.is_file());
+        super::prune_orbit(&reader, 1);
+        assert!(path.is_file());
+        live.unlock().unwrap();
+        super::prune_orbit(&reader, 1);
+        assert!(!path.exists());
+        assert!(newer.is_file());
+    }
+
+    #[test]
+    fn prune_holds_the_lock_through_unlink() {
+        let root = crate::test_support::TempDir::new();
+        let path = root.join("finished.log");
+        BEFORE_UNLINK.set(Some(File::create(&path).unwrap()));
+        super::prune_orbit(&File::open(&root).unwrap(), 0);
+        assert!(BEFORE_UNLINK.take().is_none());
+        assert!(!path.exists());
+    }
+
     #[test]
     fn pruning_keeps_the_newest_and_live_logs_only() {
         let root = crate::test_support::TempDir::new();
         let logs = root.join("logs");
         // Unlock, not only drop: a child forked meanwhile by a parallel test shares this open file
         // description until it execs, and the lock would last as long (eon-prune-test-flake-sj0c).
-        create(&logs, GENERATION).unwrap().file.unlock().unwrap();
+        let directory = prepare_directory(&logs).unwrap();
+        create(&directory, GENERATION)
+            .unwrap()
+            .file
+            .unlock()
+            .unwrap();
         let own = format!("-{}.log", std::process::id());
         // Fixtures carry another PID, so none can pass for the log create() made.
         let pid = std::process::id() + 1;
@@ -636,7 +857,7 @@ mod tests {
             names
         };
 
-        prune(&logs, 2, false);
+        prune(&directory.dir, 2, false);
 
         let mut expected = [name(0), name(1), name(4)]
             .into_iter()
@@ -651,7 +872,7 @@ mod tests {
         assert_eq!(mode(&logs), 0o700);
         assert_eq!(mode(&logs.join(&created[0])), 0o600);
 
-        prune(&logs, 0, false);
+        prune(&directory.dir, 0, false);
 
         assert!(!left().iter().any(|name| name.ends_with(&own)));
         assert!(logs.join(name(1)).exists());
@@ -670,10 +891,11 @@ mod tests {
         let launch = |seconds| logs.join(format!("launch-{seconds}-{pid}.log"));
         (1..=RETAINED_LOGS).for_each(|seconds| drop(File::create(supervisor(seconds)).unwrap()));
         (100..100 + RETAINED_LAUNCH_LOGS).for_each(|at| drop(File::create(launch(at)).unwrap()));
-        let _launch = create_at(&logs, UNASSIGNED_LAUNCH, 105).unwrap();
+        let directory = prepare_directory(&logs).unwrap();
+        let _launch = create_at(&directory, UNASSIGNED_LAUNCH, 105).unwrap();
         assert!((1..=RETAINED_LOGS).all(|seconds| supervisor(seconds).exists()));
         assert!(!launch(100).exists() && launch(101).exists());
-        let _supervisor = create_at(&logs, GENERATION, 21).unwrap();
+        let _supervisor = create_at(&directory, GENERATION, 21).unwrap();
         assert!(!supervisor(1).exists() && supervisor(2).exists());
         assert!((101..=104).all(|seconds| launch(seconds).exists()));
     }
@@ -808,8 +1030,9 @@ mod tests {
     fn same_pid_reopen_in_same_second_preserves_order_and_retention() {
         let root = crate::test_support::TempDir::new();
         let logs = root.join("logs");
+        let directory = prepare_directory(&logs).unwrap();
         for _ in 0..2 {
-            create_at(&logs, GENERATION, 100)
+            create_at(&directory, GENERATION, 100)
                 .unwrap()
                 .file
                 .unlock()
@@ -823,10 +1046,10 @@ mod tests {
         assert!(!logs.join(format!("{GENERATION}-101-{pid}.log")).is_file());
 
         // Pruning the bare log while retaining .1.log must allocate .2.log above it.
-        prune(&logs, 1, false);
+        prune(&directory.dir, 1, false);
         assert!(!logs.join(&first).exists());
         assert!(logs.join(&second).is_file());
-        create_at(&logs, GENERATION, 100)
+        create_at(&directory, GENERATION, 100)
             .unwrap()
             .file
             .unlock()
@@ -877,16 +1100,17 @@ mod tests {
         for name in [&own_pre, &own_reopen, &later_same_sec, &next_sec_low_pid] {
             File::create(prune_dir.join(name)).unwrap();
         }
-        prune(&prune_dir, 3, false);
+        let reader = File::open(&prune_dir).unwrap();
+        prune(&reader, 3, false);
         assert!(!prune_dir.join(&own_pre).exists());
         assert!(prune_dir.join(&own_reopen).is_file());
         assert!(prune_dir.join(&later_same_sec).is_file());
         assert!(prune_dir.join(&next_sec_low_pid).is_file());
-        prune(&prune_dir, 2, false);
+        prune(&reader, 2, false);
         assert!(!prune_dir.join(&own_reopen).exists());
         assert!(prune_dir.join(&later_same_sec).is_file());
         assert!(prune_dir.join(&next_sec_low_pid).is_file());
-        prune(&prune_dir, 1, false);
+        prune(&reader, 1, false);
         assert!(!prune_dir.join(&later_same_sec).exists());
         assert!(prune_dir.join(&next_sec_low_pid).is_file());
     }

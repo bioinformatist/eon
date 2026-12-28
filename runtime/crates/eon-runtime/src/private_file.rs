@@ -30,15 +30,34 @@ pub(crate) fn owned(metadata: &fs::Metadata, kind: Kind) -> bool {
 /// Creates `path` as a new owned mode-0600 file, open to read and append,
 /// preserving the `io::Error` kind for callers that branch on it.
 pub(crate) fn create_io(path: &Path) -> io::Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
-    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    let file = create_at(rustix::fs::CWD, path)?;
+    protect(&file)?;
     Ok(file)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static FAIL_PROTECT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub(super) fn create_at(dir: impl std::os::fd::AsFd, path: &Path) -> io::Result<File> {
+    use rustix::fs::{Mode, OFlags, openat};
+    let flags = OFlags::RDWR
+        | OFlags::APPEND
+        | OFlags::CREATE
+        | OFlags::EXCL
+        | OFlags::NOFOLLOW
+        | OFlags::CLOEXEC;
+    let mode = Mode::RUSR | Mode::WUSR;
+    Ok(File::from(openat(dir, path, flags, mode)?))
+}
+
+pub(super) fn protect(file: &File) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_PROTECT.take() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    file.set_permissions(fs::Permissions::from_mode(0o600))
 }
 
 /// Creates `path` as a new owned mode-0600 file, open to read and append,
