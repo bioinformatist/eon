@@ -3075,7 +3075,7 @@ fn close_question(
 ///   emoji presentation selectors stay readable.
 /// - Leaves other assigned visible Unicode 18.0.0 text (precomposed and decomposed names, CJK,
 ///   Hangul, emoji) unchanged.
-fn prompt_text(text: &str) -> String {
+pub(super) fn prompt_text(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut has_base = false;
     for ch in text.chars() {

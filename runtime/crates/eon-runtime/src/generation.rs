@@ -1,4 +1,4 @@
-use super::cli::Inputs;
+use super::cli::{Inputs, prompt_text};
 use super::control::{
     CONTROL_TIMEOUT, EndpointFailure, EndpointFailureKind, Error, Format, connect_control, failure,
     probe_generation_runtime, probe_generation_runtime_from, probe_generation_runtime_until,
@@ -1561,12 +1561,30 @@ pub(super) enum Ask<'a> {
 
 impl Ask<'_> {
     /// What this command's messages call generation `target`.
-    fn subject(&self, target: &str) -> String {
-        match self {
-            Self::Stop => format!("generation {target}"),
-            Self::StopWindow(window) | Self::Quit { window, .. } => format!("window {window}"),
+    fn subject(&self, target: &str, format: Format) -> String {
+        let (kind, name) = match self {
+            Self::Stop => ("generation", target),
+            Self::StopWindow(window) | Self::Quit { window, .. } => ("window", *window),
+        };
+        if format == Format::Human {
+            format!("{kind} {}", prompt_text(name))
+        } else {
+            format!("{kind} {name}")
         }
     }
+}
+
+fn stop_question(subject: &str, sessions: &[String]) -> (String, String) {
+    let names: Vec<_> = sessions.iter().map(|name| prompt_text(name)).collect();
+    (
+        format!(
+            "Stop {subject} and {} live terminal{} [{}]? [y/N] ",
+            sessions.len(),
+            if sessions.len() == 1 { "" } else { "s" },
+            names.join(", ")
+        ),
+        format!("cancelled; no Stop sent for {subject}\n"),
+    )
 }
 
 /// Quit's question and its decline, or none while nothing is busy. A
@@ -1583,17 +1601,17 @@ fn quit_question(
         Some(busy) => (
             busy.terminals
                 .iter()
-                .map(|terminal| terminal.name.clone())
+                .map(|terminal| prompt_text(&terminal.name))
                 .collect::<Vec<_>>(),
             usize::from(busy.omitted),
         ),
-        None => (sessions.to_vec(), 0),
+        None => (sessions.iter().map(|name| prompt_text(name)).collect(), 0),
     };
     let window = if this_window {
         "this window".to_owned()
     } else {
-        // EONW carries names without control characters.
-        format!("window {}", record.name.as_deref().unwrap_or(window))
+        let name = record.name.as_deref().unwrap_or(window);
+        format!("window {}", prompt_text(name))
     };
     let plural = |count: usize| if count == 1 { "" } else { "s" };
     let running = names.len() + omitted;
@@ -1620,7 +1638,7 @@ pub(super) fn stop_generation(
 ) -> Result<i32, String> {
     let json = json.into();
     let current = current_generation(inputs)?;
-    let subject = ask.subject(target);
+    let subject = ask.subject(target, json);
     let runtime = namespace.lifetime(target)?;
     let control = runtime.join("eon.sock");
     let observed_supervisor = socket_identity(&control);
@@ -1663,15 +1681,7 @@ pub(super) fn stop_generation(
     let question = match (ask, record.terminal_ids()) {
         _ if json != Format::Human => None,
         (_, None) => Some(unknown_terminals_question(&record, ask)),
-        (Ask::Stop | Ask::StopWindow(_), Some(sessions)) => Some((
-            format!(
-                "Stop {subject} and {} live terminal{} [{}]? [y/N] ",
-                sessions.len(),
-                if sessions.len() == 1 { "" } else { "s" },
-                sessions.join(", ")
-            ),
-            format!("cancelled; no Stop sent for {subject}\n"),
-        )),
+        (Ask::Stop | Ask::StopWindow(_), Some(sessions)) => Some(stop_question(&subject, sessions)),
         (
             Ask::Quit {
                 caller,
@@ -1759,7 +1769,7 @@ fn unknown_terminals_question(record: &GenerationRecord, ask: &Ask) -> (String, 
     } else {
         "It runs another Eon build, so its terminals are unknown. [y/N] "
     };
-    let subject = ask.subject(&record.id);
+    let subject = ask.subject(&record.id, Format::Human);
     match ask {
         Ask::Stop | Ask::StopWindow(_) => (
             format!("Stop {subject}? {unknown}"),
@@ -1855,7 +1865,11 @@ pub(super) fn stop_generations(
             Err(error) => report_failure(
                 &failure(
                     "stop-failed",
-                    format!("{}: {}", ask.subject(&record.id), stdout_intact(error)?),
+                    format!(
+                        "{}: {}",
+                        ask.subject(&record.id, json),
+                        stdout_intact(error)?
+                    ),
                 ),
                 json,
             )?,
@@ -2403,6 +2417,24 @@ pub(crate) mod tests {
             .0,
             "Quit window eon? It stops 2 terminals; 5 still running: Agent and 4 more. [y/N] "
         );
+        for (name, shown) in [("Café 🦀", "Café 🦀"), ("a\x1b[2J\nb", r"a\u{1b}[2J\nb")] {
+            let live = [format!("id {name}")];
+            let busy = busy(&[&format!("term {name}")], 0);
+            for (info, source, label) in [(Some(&busy), "term", "win"), (None, "id", "fallback")] {
+                record.name = info.map(|_| format!("win {name}"));
+                let fallback = format!("fallback {name}");
+                let window = format!("window {label} {shown}");
+                assert_eq!(
+                    super::quit_question(&record, &live, info, false, &fallback),
+                    Some((
+                        format!(
+                            "Quit {window}? It stops 1 terminal; 1 still running: {source} {shown}. [y/N] "
+                        ),
+                        format!("cancelled; {window} keeps running\n"),
+                    ))
+                );
+            }
+        }
     }
 
     // EON-C23 and EON-C11: whatever a row held, only a live one reports
@@ -2487,6 +2519,38 @@ pub(crate) mod tests {
         let error = record.unclassified_stop(namespace, "peer");
         let command = format!("`eon window stop w-abcd1234 --generation {id}`");
         assert!(error.detail.contains(&command), "{error:?}");
+    }
+
+    #[test]
+    fn stop_escapes_live_terminals_and_keeps_json_subjects_raw() {
+        use super::{Ask, Format, stop_question};
+        let ask = Ask::StopWindow("win\n");
+        for format in [Format::Json, Format::Item] {
+            assert_eq!(ask.subject("g1", format), "window win\n");
+        }
+        let subject = ask.subject("g1", Format::Human);
+        let (question, decline) = stop_question(&subject, &["a\x1b\n".into(), "Café 🦀".into()]);
+        let expected = r"Stop window win\n and 2 live terminals [a\u{1b}\n, Café 🦀]? [y/N] ";
+        assert_eq!(question, expected);
+        assert_eq!(decline, "cancelled; no Stop sent for window win\\n\n");
+    }
+
+    #[test]
+    fn unknown_terminals_questions_and_declines_escape_window_names() {
+        use super::{Ask, unknown_terminals_question};
+        let record = super::dead_generation("g1", "previous", "/runtime".into(), "ended");
+        let window = "win\x1b\n";
+        let quit = Ask::Quit {
+            caller: None,
+            this_window: false,
+            window,
+        };
+        for ask in [Ask::StopWindow(window), quit] {
+            let (question, decline) = unknown_terminals_question(&record, &ask);
+            for text in [question, decline] {
+                assert!(text.contains(r"window win\u{1b}\n"), "{text:?}");
+            }
+        }
     }
 
     #[test]
