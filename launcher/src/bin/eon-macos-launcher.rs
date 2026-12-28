@@ -316,9 +316,9 @@ fn launch(log: Option<&File>) -> io::Result<()> {
         }
     };
     let path = env::join_paths(
-        [package.join("libexec/eon/bin"), package.join("bin")]
-            .into_iter()
-            .chain(env::split_paths(&path)),
+        std::iter::once(package.join("libexec/eon/bin"))
+            .chain(env::split_paths(&path))
+            .chain([package.join("bin")]),
     )
     .map_err(io::Error::other)?;
     let mut child = Command::new(&command);

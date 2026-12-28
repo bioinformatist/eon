@@ -261,10 +261,13 @@ is not promised by a plain profile install.
 
 The app launcher looks up the account's login shell in macOS's account
 database and asks it for PATH in login/interactive mode. Only PATH is imported;
-shell startup output and other environment changes are discarded. Eon's
-packaged commands are prepended afterward. A five-second safety limit prevents
-a broken startup file from blocking launch. Lookup failure, unsupported
-shells, startup failure and timeouts retain the launching environment's PATH.
+shell startup output and other environment changes are discarded. The launcher
+puts Eon's session command directory first, then the inherited PATH, then the
+package's own `bin` directory. In builds with Helix, `hx` runs the session's
+Helix, while `eon-hx` on your login PATH takes precedence over the package's
+`eon-hx`. A five-second safety limit prevents a broken startup file from
+blocking launch. Lookup failure, unsupported shells, startup failure and
+timeouts retain the launching environment's PATH.
 The supported login shells are Bash, zsh and Nushell.
 `$XDG_STATE_HOME/eon/logs/app-launch.log` (default
 `~/.local/state/eon/logs/app-launch.log`) records PATH fallback, dispatch

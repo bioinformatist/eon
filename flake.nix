@@ -1518,7 +1518,7 @@
             macosApp = pkgs.stdenv.isDarwin;
           };
           macosApp = import ./nix/macos-app.nix {
-            inherit pkgs nushellPackage bashPackage venusPackage venusEnvironment wrapperArgs eonLaunchWrapper;
+            inherit pkgs nushellPackage bashPackage venusPackage venusEnvironment wrapperArgs eonLaunchWrapper eonPackage;
             inherit (eonCargo.package) version;
           };
           composeEon = { atuinPackage, eonRust }: pname: tools:

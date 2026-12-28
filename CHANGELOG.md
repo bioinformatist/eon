@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- In Eon.app shells, `eon update` and `eon doctor` now find the Eon installation on your PATH before the app’s own launcher (`eon-nxffx`).
 - `eon agent retire NAME` now keeps all files when `NAME-work` or `NAME-target`
   has an unfinished session or contains a `.git` entry (eon-cialu).
 - `eon config check` now reports invalid `terminal.focus_color` and

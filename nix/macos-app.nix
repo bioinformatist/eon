@@ -1,5 +1,5 @@
 # Eon's install phase links the bundle's CLI entry to the selected composition.
-{ pkgs, version, nushellPackage, bashPackage, venusPackage, venusEnvironment, wrapperArgs, eonLaunchWrapper }:
+{ pkgs, version, nushellPackage, bashPackage, venusPackage, venusEnvironment, wrapperArgs, eonLaunchWrapper, eonPackage }:
 let
   inherit (pkgs) lib;
   launcher = pkgs.rustPlatform.buildRustPackage {
@@ -31,9 +31,12 @@ let
     NSHighResolutionCapable = true;
   });
   probe = pkgs.writeShellScript "eon-app-probe" ''
-    if [[ -v EON_APP_TEST_PATH && $PATH != "$EON_APP_TEST_PATH":* ]]; then
-      echo 'dispatcher did not preserve the packaged and inherited PATH prefixes' >&2
-      exit 1
+    if [[ -v EON_APP_TEST_PATH ]]; then
+      printf '%s' "$PATH" > "$TMPDIR/dispatched"
+      if [[ $PATH != "$EON_APP_TEST_PATH" ]]; then
+        printf '%s\n' "$PATH" > "$TMPDIR/wrong-path"
+        echo "unexpected dispatcher PATH: $PATH" >&2
+      fi
     fi
     if [[ -v EON_LAUNCH_APP_VENUS ]]; then
       exec "$EON_LAUNCH_APP_VENUS" "$@"
@@ -105,12 +108,19 @@ pkgs.runCommand "eon-macos-app-${version}" { nativeBuildInputs = [ pkgs.makeWrap
   done
 '' + lib.optionalString pkgs.stdenv.isLinux ''
   export XDG_STATE_HOME="$TMPDIR/app-state"
-  export PATH="$TMPDIR/inherited-tools:$PATH"
-  export EON_APP_TEST_PATH="$package/libexec/eon/bin:$package/bin:$TMPDIR/inherited-tools"
+  export HOME="$TMPDIR/home"
+  profile="$HOME/.nix-profile"
+  session="$package/libexec/eon/bin"
+  mkdir -p "$profile-1-link/bin" "$TMPDIR/inherited-tools" "$package/share"
+  ln -s "$profile-1-link" "$profile"
+  ln -s "$package/bin/eon" "$profile/bin/eon"
+  export PATH="$profile/bin:$TMPDIR/inherited-tools:$PATH"
+  export EON_APP_TEST_PATH="$session:$PATH:$package/bin"
   for contents in "$installed" "$copy"; do
     test "$("$contents/MacOS/Eon")" = "$contents/MacOS"$'\n0'
     test "$("$contents/MacOS/Eon" 'one two' "" --)" = "$contents/MacOS"$'\n3\none two\n\n--'
   done
+  unset EON_APP_TEST_PATH
   mkfifo "$TMPDIR/release" "$TMPDIR/done"
   exec 3<> "$TMPDIR/release"
   exec 4<> "$TMPDIR/done"
@@ -120,4 +130,53 @@ pkgs.runCommand "eon-macos-app-${version}" { nativeBuildInputs = [ pkgs.makeWrap
   test "$finished" = done
   exec 3>&- 4>&-
   grep -qxF 'presenter failed after dispatch' "$XDG_STATE_HOME/eon/logs/app-launch.log"
+
+  # Exercise the dispatched PATH with the packaged commands in place of the probe.
+  ln -sfn ${eonPackage}/bin "$package/bin"
+  ln -s ${eonPackage}/libexec "$package/libexec"
+  PATH="$(cat "$TMPDIR/dispatched")"
+  test "$(command -v eon)" = "$session/eon" && test "$session/eon" -ef "$package/bin/eon" || exit 1
+  test "$(command -v hx)" = "$session/hx" && test "$session/hx" -ef "$package/bin/eon-hx" || exit 1
+  printf '%s\n' '#!${pkgs.runtimeShell}' '[[ "$*" = "profile list --json --profile $HOME/.nix-profile" ]] && cat "$5/manifest.json"' > inherited-tools/nix
+  chmod +x inherited-tools/nix
+  read -r _ _ build < <(eon versions)
+  rev=1111111111111111111111111111111111111111
+  url="github:eonterm/eon/$rev" attr=packages.x86_64-linux.default
+  jq=${pkgs.jq}/bin/jq
+  "$jq" -n --arg rev "$rev" --arg build "$build" --arg attr "$attr" \
+    '{schema_version:1, repository:"https://github.com/eonterm/eon", revision:$rev, build:$build,
+      platform:"x86_64-linux", attribute:$attr}' > "$package/share/eon-source-receipt.json"
+  failed=0
+  for entry in eon home-manager-path absent; do
+    "$jq" -n --arg name "$entry" --arg pkg "$package" --arg url "$url" --arg attr "$attr" \
+      '{version:3, elements:{($name):({active:true, priority:5, storePaths:[$pkg]} +
+        if $name == "eon" then {originalUrl:$url, url:$url, attrPath:$attr, outputs:null} else {} end)}}' > "$profile/manifest.json"
+    if [[ $entry = absent ]]; then
+      rm "$profile"
+      test "$(command -v eon-hx)" = "$package/bin/eon-hx"
+    fi
+    eon update --check --json > update.json
+    eon doctor --json > doctor.json || test "$?" = 1
+    echo "app maintenance: $entry"
+    "$jq" -c '[.install_kind,.target,.launcher,.capability.reason]' update.json
+    "$jq" -c '.checks[] | select(.id == "install" or .id == "update")' doctor.json
+    case "$entry" in
+      eon)
+        "$jq" -e --arg p "$profile" '.install_kind == "nix-profile" and .target == {profile:$p,entry:"eon"}
+          and .launcher == ($p + "/bin/eon")' update.json || failed=1
+        route="Nix profile" ;;
+      home-manager-path)
+        "$jq" -e '.install_kind == "externally-managed" and .capability.reason == "externally-managed"' update.json || failed=1
+        eon update --check | grep -F 'Home Manager' || failed=1
+        route="Declarative installation" ;;
+      absent)
+        "$jq" -e '.install_kind == "unmanaged" and .capability.reason == "install-unmanaged"
+          and .target == null and .launcher == null' update.json || failed=1
+        route="Unmanaged installation" ;;
+    esac
+    "$jq" -e --arg route "$route" 'any(.checks[]; .id == "install" and (.message | startswith($route)))
+      and any(.checks[]; .id == "update" and .status == "PASS")' doctor.json || failed=1
+  done
+  test "$failed" = 0
+  test ! -e "$TMPDIR/wrong-path"
 '')
