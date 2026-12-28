@@ -848,13 +848,22 @@ fn read_tabs(
 /// `pane send --if-agent` (EON-C36): a new subscription's first snapshot must show an agent in
 /// `id`. The read ends within the age that makes a state stale, so no send hangs on it.
 pub(super) fn has_agent(socket: &Path, caller: Option<String>, id: &str) -> Result<(), Failure> {
-    let (stdout, deadline) = (Output::default(), Some(Instant::now() + STALE_AFTER));
+    let deadline = Instant::now() + STALE_AFTER;
+    has_agent_until(endpoint::connect_control(socket), caller, id, deadline)
+}
+
+fn has_agent_until(
+    stream: Result<std::os::unix::net::UnixStream, EndpointFailure>,
+    caller: Option<String>,
+    id: &str,
+    until: Instant,
+) -> Result<(), Failure> {
+    let (stdout, deadline) = (Output::default(), Some(until));
     let read = || {
         let (after, mut filter) = (None, Filter::default());
         filter.targets.push(id.into());
         let (id, action) = (request_id(), Action::Subscribe { filter, after });
         let request = wire::encode_request(&wire::Request { id, caller, action });
-        let stream = endpoint::connect_control(socket);
         let mut stream = stream.map_err(|error| invalid(&error.detail))?;
         stream.write_all(&request.map_err(std::io::Error::other)?)?;
         let head = match read_message(&mut stream, &stdout, deadline)? {
@@ -865,6 +874,11 @@ pub(super) fn has_agent(socket: &Path, caller: Option<String>, id: &str) -> Resu
         match read_tabs(head.snapshot.as_ref(), || {
             read_message(&mut stream, &stdout, deadline)
         })? {
+            // A zero-timeout poll can still read an entire queued snapshot.
+            TabRead::Complete(_) if Instant::now() >= until => Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "subscription handshake timed out",
+            )),
             TabRead::Complete(tabs) => Ok(Ok((head, tabs))),
             TabRead::End(_) => Err(invalid("the window ended")),
         }
@@ -2270,6 +2284,40 @@ pub(super) mod tests {
                 (Some(expected.0), (expected.1.into(), case < 2)),
                 "{case}"
             );
+        }
+    }
+    #[test]
+    fn expired_agent_check_refuses_a_queued_snapshot() {
+        use AttentionState::Working;
+        let (mut snapshot, mut tabs) = state();
+        snapshot.busy.as_mut().unwrap()[0].target = target(wire::TargetId::Pane("p1".into()));
+        tabs.tabs[0].columns[0].panes[0].attention = attention(Some(Working));
+        tabs.tabs[0].attention_rollup = Some(Working);
+        let M::Subscribed(mut head) = subscribed(Some(snapshot)) else {
+            unreachable!()
+        };
+        head.caller = None;
+        let messages = [M::Subscribed(head), M::Tabs(tabs)];
+        for (expired, expected) in [
+            (false, (None, 1)),
+            (true, (Some("supervisor-unavailable"), 0)),
+        ] {
+            let (reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+            for message in &messages {
+                writer
+                    .write_all(&wire::encode_subscription_message(message).unwrap())
+                    .unwrap();
+            }
+            let deadline = if expired {
+                Instant::now() - Duration::from_millis(1)
+            } else {
+                Instant::now() + STALE_AFTER
+            };
+            let mut inputs = Vec::new();
+            let result =
+                has_agent_until(Ok(reader), None, "p1", deadline).inspect(|()| inputs.push("text"));
+            let code = result.as_ref().err().map(|failure| failure.code.as_str());
+            assert_eq!((code, inputs.len()), expected, "{result:?}");
         }
     }
     #[test]

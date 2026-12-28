@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon pane send --if-agent` now refuses to send input if reading the agent's
+  state takes three seconds or more, even when the reply is already waiting (`eon-u199f`).
 - For archive installs, `eon update` now requires the installation's launcher
   for automatic discovery, so if a window has no external `eon` on PATH or
   you run a payload directly, name the installation with `--prefix /ABS/PREFIX`
