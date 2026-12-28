@@ -982,24 +982,31 @@ fn command(config: &SlotConfig, options: &RunOptions<'_>, slot: u16, token: &str
     command
 }
 
-// An armed grant must wait for space or a stop. Cleanup warnings cannot wait.
 fn slot_stderr(
     line: String,
-    mut signals: Option<&mut crate::platform::SlotSignals>,
+    signals: Option<&mut crate::platform::SlotSignals>,
 ) -> Option<ExitStatus> {
+    write_slot_stderr(line, signals).and_then(Result::err)
+}
+
+// An armed grant waits for space or a stop. Cleanup can retry an undelivered line (None).
+fn write_slot_stderr(
+    line: String,
+    mut signals: Option<&mut crate::platform::SlotSignals>,
+) -> Option<Result<(), ExitStatus>> {
     use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use rustix::fs::{FileType, OFlags, fcntl_getfl, fstat};
     use rustix::net::{SendFlags, send};
     let err = io::stderr();
     let stat = fstat(&err).ok()?;
     let kind = FileType::from_raw_mode(stat.st_mode);
-    let blocking = !fcntl_getfl(&err).ok()?.contains(OFlags::NONBLOCK);
-    if !blocking {
+    if fcntl_getfl(&err).ok()?.contains(OFlags::NONBLOCK) {
         signals = None;
     }
-    // A dup shares O_NONBLOCK. Reopening a PTY master would allocate another PTY.
-    let pipe = blocking && kind == FileType::Fifo;
+    // Another writer can clear O_NONBLOCK on the shared description before write.
+    let pipe = kind == FileType::Fifo;
     let tty = signals.is_some() && err.is_terminal();
+    // Reopening a PTY master would allocate another PTY.
     if tty && stat.st_rdev == libc::makedev(5, 2) {
         return None;
     }
@@ -1025,7 +1032,7 @@ fn slot_stderr(
         } else if let Some(fd) = &writer {
             rustix::io::write(fd, bytes)
         } else if pipe {
-            // A poll cannot reserve space against another writer on this blocking pipe.
+            // A poll cannot reserve space against another writer on this pipe.
             if signals.is_none()
                 || poll(
                     &mut [PollFd::new(&err, PollFlags::OUT)],
@@ -1045,13 +1052,13 @@ fn slot_stderr(
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
                 let armed = signals.as_deref_mut()?;
                 if let Some(sig) = armed.next(Some(50_000_000)) {
-                    return Some(armed.stop(sig));
+                    return Some(Err(armed.stop(sig)));
                 }
             }
             Err(_) => break,
         }
     }
-    None
+    bytes.is_empty().then_some(Ok(()))
 }
 
 fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Failure> {

@@ -29,6 +29,9 @@ names the old key and its replacement.
 - `eon agent launch --pane` reports the last known agent state when the readiness
   deadline cuts the final session check short (eon-99d8k).
 
+- A full stderr pipe can no longer stall slot cleanup when rota warns that a
+  process survived KILL. If rota cannot reopen the pipe, it skips the warning
+  (`eon-jahk6`).
 - The install guides now check the signature and the exact archive before
   extraction and build the replacement before removing a tagged version (eon-tikvj).
 

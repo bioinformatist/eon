@@ -317,8 +317,13 @@ os.execv(sys.argv[1], sys.argv[1:])"#
         Self::watch(root, host)
     }
 
-    fn watch(root: Root, host: Child) -> Self {
-        let pins = vec![pidfd_open(Pid::from_child(&host), PidfdFlags::empty()).unwrap()];
+    fn watch(root: Root, mut host: Child) -> Self {
+        let pin = pidfd_open(Pid::from_child(&host), PidfdFlags::empty()).unwrap_or_else(|e| {
+            let _ = host.kill();
+            let _ = host.wait();
+            panic!("cannot watch wrapper: {e}");
+        });
+        let pins = vec![pin];
         Self { root, host, pins }
     }
 
@@ -766,47 +771,135 @@ fn full_pipe_audit_fault() {
 
 #[test]
 fn full_stderr_cannot_hold_slot_after_a_survivor_exits() {
-    // Make the wrapper's kill(2) return EPERM. The child exits on its own timer.
+    survivor_warning(WarningPipe::Fill);
+}
+
+#[test]
+fn clearing_nonblock_cannot_stall_survivor_warning() {
+    survivor_warning(WarningPipe::RestoreBlockingAndFill);
+}
+
+#[test]
+fn survivor_warning_arrives_intact() {
+    survivor_warning(WarningPipe::Writable);
+}
+
+enum WarningPipe {
+    Writable,
+    Fill,
+    RestoreBlockingAndFill,
+}
+
+fn survivor_warning(pipe: WarningPipe) {
+    struct Peer(Child);
+    impl Drop for Peer {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    // Deny kill and let a peer pause write at syscall entry, after any readiness probe.
     let setup = format!(
-        r#"import ctypes as c, struct
+        r#"import ctypes as c, struct, socket
 prctl = c.CDLL(None).prctl
-rules = [(0x20,0,0,0), (0x15,0,1,{}), (6,0,0,0x50001), (6,0,0,0x7fff0000)]
+rules = [(0x20,0,0,0), (0x15,0,1,{}), (6,0,0,0x50001),
+         (0x15,0,1,{}), (6,0,0,0x7fc00000), (6,0,0,0x7fff0000)]
 code = c.create_string_buffer(b''.join(struct.pack('HBBI', *r) for r in rules))
 assert prctl(38, 1, 0, 0, 0) == 0
-assert prctl(22, 2, struct.pack('HP', len(rules), c.addressof(code))) == 0"#,
-        libc::SYS_kill
+fd = c.CDLL(None).syscall({}, 1, 8, struct.pack('HP', len(rules), c.addressof(code)))
+assert fd >= 0
+s = socket.socket(socket.AF_UNIX)
+s.bind('notify')
+s.listen()
+open('ready','w').close()
+socket.send_fds(s.accept()[0], [b'x'], [fd])
+os.close(fd)"#,
+        libc::SYS_kill,
+        libc::SYS_write,
+        libc::SYS_seccomp
     );
-    let script = r#"import os, signal
-os.set_blocking(2, False)
-try:
-    while os.write(2, b'x'): pass
-except BlockingIOError:
-    os.set_blocking(2, True)
+    let script = r#"import os
 print(os.getpid(), file=open('pid','w'))
-os.read(0,1)
-signal.alarm(70)
-signal.pause()"#;
-    let mut job = Job::start(&setup, &["python3", "-c", script], Stdio::piped());
+os.read(0,1)"#;
+    let (read, write) = io::pipe().unwrap();
+    let flags = fcntl_getfl(&write).unwrap();
+    let restore = matches!(pipe, WarningPipe::RestoreBlockingAndFill);
+    if restore {
+        rustix::io::ioctl_fionbio(&write, true).unwrap();
+    }
+    let initial = fcntl_getfl(&write).unwrap();
+    let stderr = write.try_clone().unwrap().into();
+    let mut job = Job::start(&setup, &["python3", "-c", script], stderr);
+    job.until(|j| {
+        assert!(
+            j.host.try_wait().unwrap().is_none(),
+            "listener setup failed"
+        );
+        j.file("ready").exists()
+    });
+    let peer = r#"import fcntl, os, select, socket, struct, sys
+from pathlib import Path
+s = socket.socket(socket.AF_UNIX)
+s.connect('notify')
+fd, = socket.recv_fds(s,1,1)[1]
+p = select.poll()
+p.register(fd, select.POLLIN)
+observed = False
+while p.poll()[0][1] & select.POLLIN:
+    buf = bytearray(80)
+    fcntl.ioctl(fd, 0xc0502100, buf) # SECCOMP_IOCTL_NOTIF_RECV
+    token, pid, out, size = struct.unpack_from('QI20xQ8xQ', buf)
+    pause = (not observed and str(pid) == sys.argv[1] and Path('pid').exists() and
+             os.path.samefile(f'/proc/{pid}/fd/{out}', f'/proc/{pid}/fd/2'))
+    if pause:
+        observed = True
+        Path('paused').write_text(str(size))
+        sys.stdin.read()
+    fcntl.ioctl(fd, 0xc0182101, struct.pack('QqiI', token, 0, 0, 1)) # CONTINUE
+    if pause:
+        Path('resumed').touch()"#;
+    let mut peer = Peer(
+        command(job.root.path(), "python3")
+            .args(["-c", peer, &job.host.id().to_string()])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     job.track("pid");
     let child = fs::read_to_string(job.file("pid")).unwrap();
-    let status = format!("/proc/{}/status", child.trim());
-    let syscall = format!("/proc/{}/syscall", job.host.id());
+    let line = format!(
+        "slot: still alive after KILL: [{}] (0 omitted)\n",
+        child.trim()
+    );
     job.send(Signal::TERM);
+    job.until(|j| j.file("paused").exists());
+    job.held();
+    assert_eq!(fcntl_getfl(&write).unwrap(), initial);
+    if restore {
+        rustix::io::ioctl_fionbio(&write, false).unwrap();
+    }
+    if !matches!(pipe, WarningPipe::Writable) {
+        fill(&write);
+    }
+    drop(peer.0.stdin.take());
+    job.until(|j| j.file("resumed").exists());
+    assert_eq!(
+        fs::read_to_string(job.file("paused")).unwrap(),
+        line.len().to_string()
+    );
+    job.held();
     drop(job.host.stdin.take());
-    job.until(|j| {
-        if j.host.try_wait().unwrap().is_some() {
-            return true;
-        }
-        let call = fs::read_to_string(&syscall).unwrap_or_default();
-        if call.starts_with(&format!("{} 0x2 ", libc::SYS_write))
-            && fs::read_to_string(&status).is_ok_and(|s| s.contains("State:\tZ"))
-        {
-            j.held();
-            panic!("child exited, wrapper blocked in write(2) with slot held");
-        }
-        false
-    });
+    job.completes();
     job.finish(143);
+    assert!(reaped(&job.pins[1]));
+    assert!(peer.0.wait().unwrap().success());
+    assert_eq!(fcntl_getfl(&write).unwrap(), flags);
+    drop(write);
+    if matches!(pipe, WarningPipe::Writable) {
+        let stderr = io::read_to_string(read).unwrap();
+        assert_eq!(stderr.split_once('\n').unwrap().1, line);
+    }
 }
 
 #[test]

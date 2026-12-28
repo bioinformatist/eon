@@ -13,7 +13,7 @@ fn warn(pids: &HashSet<i32>) -> bool {
     let mut fds = [PollFd::new(&err, PollFlags::OUT)];
     poll(&mut fds, Some(&Timespec::default())) == Ok(1)
         && fds[0].revents() == PollFlags::OUT
-        && rustix::io::write(err, line.as_bytes()) == Ok(line.len())
+        && matches!(write_slot_stderr(line, None), Some(Ok(())))
 }
 
 pub(super) fn arm() -> Option<SlotSignals> {

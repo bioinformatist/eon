@@ -10,6 +10,9 @@ see.
 
 - Booked quiet windows keep their place after a temporary inbox read failure or a failed
   update to the active grant before notification (eon-2c440).
+- A full stderr pipe can no longer stall slot cleanup when rota warns
+  that a process survived KILL. If rota cannot reopen the pipe, it skips the
+  warning (eon-jahk6).
 
 - Action needed: for quiet windows, set `state_file` to `<dir>/boat-state/last-pick`,
   where `<dir>` is `slots.quiet.fleet_state_dir` or, if unset, `slots.legacy_dir`.
