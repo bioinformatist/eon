@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Closing the last column now asks you to retry Stop if a failed terminal start is still running (`eon-h3aya`).
+- If a window closes during launch, a saved Stop command with the closed
+  window’s lifetime ID can no longer end the new window (`eon-jipi5`).
 - Before opening a desktop program, Eon now restores the environment variables changed by the Venus launcher (eon-20221).
 - In Eon.app shells, `eon update` and `eon doctor` now find the Eon installation on your PATH before the app’s own launcher (`eon-nxffx`).
 - `eon agent retire NAME` now keeps all files when `NAME-work` or `NAME-target`

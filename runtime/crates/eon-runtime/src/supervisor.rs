@@ -269,12 +269,13 @@ pub(super) fn launch_current(
                 root.display()
             ));
         }
+        let not_owned = |id: &str| format!("lifetime {id} is not controlled by build {build}");
         let require_owned = |id: &str| -> Result<(), String> {
             if !super::generation::valid_generation(id) {
                 return Err(format!("invalid Eon lifetime {id:?}"));
             }
             if super::generation::active_build(&namespace.lifetime(id)?)?.as_ref() != Some(&build) {
-                return Err(format!("lifetime {id} is not controlled by build {build}"));
+                return Err(not_owned(id));
             }
             Ok(())
         };
@@ -283,6 +284,7 @@ pub(super) fn launch_current(
         }
         prepare_runtime(&root)?;
         let mut missing_deadline = None;
+        let mut retry_expired = target.is_none();
         let (generation, runtime, lifecycle_lock, namespace_lock) = loop {
             selected_generation = None;
             reason = Some("namespace acquisition failed");
@@ -290,6 +292,7 @@ pub(super) fn launch_current(
                 .then(|| super::generation::NamespaceLock::acquire(namespace))
                 .transpose()?;
             reason = Some("lifetime selection failed");
+            let mut existing = mode == LaunchMode::Workspace;
             let generation = match (target, &namespace_lock) {
                 (Some(id), _) => {
                     require_owned(id)?;
@@ -309,6 +312,7 @@ pub(super) fn launch_current(
                         )?);
                         DisplaySettings::from_parsed(mode, parsed, inputs, options)?;
                         reason = Some("lifetime allocation failed");
+                        existing = false;
                         lock.allocate(inputs)?
                     }
                 },
@@ -380,6 +384,23 @@ pub(super) fn launch_current(
             reason = Some("supervisor inspection failed");
             match probe_supervisor(inputs, &socket, &generation) {
                 Err(error) if error.kind == EndpointFailureKind::Dead => {
+                    // Teardown holds the lifecycle lock but does not take the namespace lock.
+                    if existing {
+                        let identity =
+                            if super::generation::private_directory_exists(&runtime, "lifetime")? {
+                                Identity::read(&runtime)?
+                            } else {
+                                None
+                            };
+                        let Some(identity) = identity else {
+                            if !retry_expired {
+                                return Err(not_owned(&generation));
+                            }
+                            retry_expired = false;
+                            continue;
+                        };
+                        identity.require_build(&build)?;
+                    }
                     break (generation, runtime, lifecycle_lock, namespace_lock);
                 }
                 Ok(_) => {
@@ -389,6 +410,11 @@ pub(super) fn launch_current(
                 Err(error) => return Err(error.detail),
             }
         };
+        #[cfg(test)]
+        if tests::CHECK_REPLACEMENT.take() {
+            tests::check_replacement(&runtime, &generation);
+            return Ok(ControlFlow::Break(0));
+        }
         reason = Some("launch descriptor isolation failed");
         let display = isolate_launch_descriptors()
             .map_err(|error| format!("cannot isolate launch descriptors: {error}"))?;
@@ -3381,9 +3407,17 @@ fn scoped_close_response(
         Instant::now() + SESSION_CLEANUP_TIMEOUT,
     );
     match remaining {
-        Ok(runs) if runs.is_empty() => Ok(Response::Ended(Ended {
-            generation: generation.into(),
-        })),
+        Ok(runs) if runs.is_empty() => {
+            state
+                .failed_starts
+                .finish(Instant::now(), &state.log)
+                .map_err(|detail| {
+                    scoped_close_failure(code, state.window.as_deref(), generation, &detail)
+                })?;
+            Ok(Response::Ended(Ended {
+                generation: generation.into(),
+            }))
+        }
         result => {
             let detail = match result {
                 Ok(runs) => runs
@@ -4410,6 +4444,13 @@ pub(super) fn lock_supervisor_lifecycle(path: &Path) -> Result<LifecycleLock, St
 }
 
 pub(super) fn try_lock_supervisor_lifecycle(path: &Path) -> Result<Option<LifecycleLock>, String> {
+    #[cfg(test)]
+    if let Some((expected, runtime, owner)) = tests::ENDING_OWNER.take() {
+        assert_eq!(path, expected);
+        cleanup_metadata(&runtime)?;
+        drop(owner);
+        tests::CHECK_REPLACEMENT.set(true);
+    }
     open_lifecycle(path, Instant::now())
 }
 
@@ -5898,6 +5939,8 @@ mod tests {
     mod update_endpoint;
 
     thread_local! {
+        pub(super) static ENDING_OWNER: std::cell::Cell<Option<EndingOwner>> = const { std::cell::Cell::new(None) };
+        pub(super) static CHECK_REPLACEMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         /// Pending pairs this thread settled through `MarkPair { pending: false }`.
         pub(super) static SETTLED_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         /// The idle cap of this thread's control loop, instead of `IDLE`.
@@ -5911,6 +5954,7 @@ mod tests {
         static PRESENT_EXIT_WAIT: std::cell::Cell<Option<ExitWait>> = const { std::cell::Cell::new(None) };
     }
 
+    type EndingOwner = (PathBuf, PathBuf, super::LifecycleLock);
     type IdleEntry = (mpsc::Sender<()>, mpsc::Receiver<()>);
 
     pub(super) fn idle_entered() {
@@ -6860,6 +6904,37 @@ mod tests {
         ));
         assert!(state.stopping.is_some() && state.sessions.is_empty());
         drop(state);
+
+        let root = temporary_directory();
+        let (mut state, _) = finishing_window(&root);
+        state.window = Some("w-abcd1234".into());
+        let failed = TempDir::private();
+        let (starts, input, pid, _) = sessions::tests::retained_start(&failed, false);
+        state.failed_starts = starts;
+        let scope = column_scope(&mut state, &root, "p1");
+        let reply = super::closed(column_request(
+            &mut state,
+            &root,
+            "p1",
+            Some(&consent_of(&scope)),
+        ));
+        drop(input);
+        let pid = Pid::from_raw(pid.try_into().unwrap()).unwrap();
+        rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::empty()).unwrap();
+        let (super::ControlResponse::Workspace(super::Response::Failure(error)), false) = reply
+        else {
+            panic!("final close with a retained child returned {reply:?}");
+        };
+        assert_eq!(error.code, "column-close-failed");
+        assert!(error.detail.contains(&crate::windows::stop_command(
+            state.window.as_deref(),
+            "g1-test"
+        )));
+        assert_eq!(state.stopping, Some(StopReason::StopRequired));
+        assert!(matches!(
+            super::stop_window("g1-test", &mut state, &root, "g1-test"),
+            Dispatched::Stop(eon_workspace_protocol::stop::Reply::Stopped { .. }, true)
+        ));
     }
 
     #[cfg(target_os = "linux")]
@@ -7543,6 +7618,29 @@ mod tests {
         }
     }
 
+    pub(super) fn check_replacement(runtime: &Path, generation: &str) {
+        let mut state = admission_state(runtime, None, vec![]);
+        let reply = super::stop_window(ADMISSION_GENERATION, &mut state, runtime, generation);
+        assert_ne!(generation, ADMISSION_GENERATION);
+        assert_eq!(refusal(&reply), Some("generation-mismatch"));
+    }
+
+    #[test]
+    fn a_launch_reselects_when_its_selected_lifetime_ends() {
+        let root = TempDir::private();
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "supervisor::tests::busy_launch_process"])
+            .env("EON_TEST_BUSY_LAUNCH_ROOT", &root)
+            .env("EON_TEST_BUSY_LAUNCH_CASE", "vanished")
+            .env("EON_RUNTIME_DIR", &root)
+            .env("EON_CONFIG_HOME", &root)
+            .env_remove(crate::windows::WINDOW_RUNTIME)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(root.join("checked").exists());
+    }
+
     #[test]
     fn busy_launch_process() {
         let Some(root) = std::env::var_os("EON_TEST_BUSY_LAUNCH_ROOT").map(PathBuf::from) else {
@@ -7550,6 +7648,29 @@ mod tests {
         };
         let case = std::env::var("EON_TEST_BUSY_LAUNCH_CASE").unwrap();
         let inputs = crate::fixtures::inputs();
+        if case == "vanished" {
+            let id = ADMISSION_GENERATION;
+            let runtime = crate::generation::generation_directory(&root, id);
+            let path = super::supervisor_lock_path(&root, id);
+            let owner = super::lock_supervisor_lifecycle(&path).unwrap();
+            prepare_runtime(&runtime).unwrap();
+            super::Identity::initial(id, &current_generation(&inputs).unwrap(), None)
+                .publish(&runtime)
+                .unwrap();
+            ENDING_OWNER.set(Some((path, runtime, owner)));
+            super::launch_current(
+                &inputs,
+                LaunchMode::Workspace,
+                &[],
+                false,
+                false,
+                "eon",
+                &Default::default(),
+            )
+            .unwrap();
+            fs::write(root.join("checked"), b"").unwrap();
+            return;
+        }
         let result = super::launch_current(
             &inputs,
             LaunchMode::Terminal,
