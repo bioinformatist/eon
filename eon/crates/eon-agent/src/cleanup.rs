@@ -32,6 +32,9 @@ const SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
 const HELP: &str = "Usage: {program} retire NAME [--project P] [--bead ID] [--target-only] [--dry-run] [--json]\n\
 Guard: resolved cwd, executable, CARGO_TARGET_DIR, open-fd and mapped-file paths, plus cwd directory identity.\n\
+Before each removal, retire checks for unfinished NAME-work and NAME-target sessions.\n\
+It also checks the inspected directories it still tracks for replacement and .git entries.\n\
+If a sibling check stops retire, the report lists what was already removed and what was kept.\n\
 Unreadable details of owned processes keep files and exit 1, naming the PID.\n\
 The caller vouches that NAME and --bead identify the same finished task.\n\
 Bind-mount aliases of agent directories are unsupported and may not be detected.";
@@ -272,6 +275,20 @@ impl Report {
             reason,
         });
         index
+    }
+    fn keep_live(&mut self, (reason, sibling): (String, bool)) {
+        if !sibling {
+            return self.keep_all(&reason);
+        }
+        let removed = self.paths.iter().filter(|p| p.outcome == "removed").count();
+        if removed == 0 {
+            self.keep_all(&format!("{reason}, nothing was deleted from this path"));
+        } else {
+            let unit = if removed == 1 { "path" } else { "paths" };
+            self.keep_all(&format!(
+                "{reason}. Already removed {removed} {unit} (see rows marked 'removed')"
+            ));
+        }
     }
     fn keep_all(&mut self, reason: &str) {
         for path in &mut self.paths {
@@ -599,7 +616,7 @@ fn live(
     cache_ids: &BTreeSet<(u64, u64)>,
     root: &Dir,
     pins: &[Option<Rc<Dir>>; 2],
-) -> io::Result<Option<String>> {
+) -> io::Result<Option<(String, bool)>> {
     event("before_live")?;
     let roots = [
         project.agents_root.join(&options.name),
@@ -744,9 +761,7 @@ fn live(
             }
             _ => "is not the inspected directory",
         };
-        return Ok(Some(format!(
-            "{sibling} {reason}, nothing was deleted from this path"
-        )));
+        return Ok(Some((format!("{sibling} {reason}"), true)));
     }
     for session in sessions {
         if session.name == options.name && session.finished.is_none() {
@@ -767,7 +782,7 @@ fn live(
             }
         }
     }
-    Ok(found)
+    Ok(found.map(|reason| (reason, false)))
 }
 
 // Only a validated target may remove regular files beneath the work directory.
@@ -860,7 +875,7 @@ fn execute(
         .map(|c| (c.node.stat.dev, c.node.stat.ino))
         .collect();
     if let Some(reason) = live(config, project, options, proc, &cache_ids, &root, &pins)? {
-        report.keep_all(&reason);
+        report.keep_live(reason);
         return Ok(3);
     }
     if !options.target_only && !passed {
@@ -903,7 +918,7 @@ fn execute(
         };
         rescan(candidate).inspect_err(&mut failed)?;
         if let Some(reason) = live(config, project, options, proc, &cache_ids, &root, &pins)? {
-            report.keep_all(&reason);
+            report.keep_live(reason);
             return Ok(3);
         }
         remove_candidate(candidate).inspect_err(failed)?;

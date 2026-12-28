@@ -599,6 +599,64 @@ fn retire_keeps_colliding_sessions_and_worktrees() {
 }
 
 #[test]
+fn retire_reports_target_removed_before_sibling_refusal() {
+    let f = Fixture::new();
+    let target = f.target("a-work/target");
+    let work = f.root().join("a-work");
+    let prompt = f.root().join("a-prompt.md");
+    disk::write(&prompt, b"task").unwrap();
+    let root = f.root();
+    hook(move |at| {
+        if at == "before_live"
+            && !root.join("a-work/target").try_exists()?
+            && root.join("a-prompt.md").is_file()
+        {
+            disk::create_dir(root.join("a-work/.git"))?;
+        }
+        Ok(())
+    });
+    let (result, report) = f.run();
+    clear_hook();
+
+    assert_eq!(result.unwrap(), 3);
+    assert!(work.join(".git").is_dir());
+    assert!(!target.try_exists().unwrap());
+    assert_eq!(disk::read(&prompt).unwrap(), b"task");
+    let entry = |path: &Path| report.paths.iter().find(|p| p.path == path).unwrap();
+    assert_eq!(entry(&target).outcome, "removed");
+    assert_eq!(entry(&prompt).outcome, "kept");
+    assert_eq!(entry(&work).outcome, "kept");
+    let reason = entry(&work).reason.as_deref().unwrap();
+    assert!(reason.contains("a-work contains .git"), "{reason}");
+    assert!(!reason.contains("nothing was deleted"), "{reason}");
+    assert!(
+        reason.contains("1 path") && reason.contains("marked 'removed'"),
+        "{reason}"
+    );
+}
+
+#[test]
+fn sibling_refusal_report_stays_small_with_many_removed_paths() {
+    let (result, mut report) = Fixture::new().run();
+    assert_eq!(result.unwrap(), 0);
+    for i in 0..3000 {
+        let path = PathBuf::from(format!("a-work/link-{i}"));
+        let index = report.add(path, "store_link", 0, None);
+        if i < 1500 {
+            report.paths[index].outcome = "removed".into();
+        }
+    }
+    report.keep_live(("a-work contains .git".into(), true));
+    for path in &report.paths[1500..] {
+        let reason = path.reason.as_deref().unwrap();
+        assert!(reason.len() < 128, "reason grew to {} bytes", reason.len());
+        assert!(reason.contains("1500 paths") && reason.contains("marked 'removed'"));
+    }
+    let json = serde_json::to_vec(&report).unwrap();
+    assert!(json.len() < 256 * report.paths.len());
+}
+
+#[test]
 fn registry_live_outside_folders_and_errors_keep_all() {
     let f = Fixture::new();
     let target = f.target("a-target");

@@ -7,8 +7,10 @@ see.
 
 - If a folder sync fails while a busy quiet window is rebooked, the scheduler retries
   on the next tick and wakes the agent once (eon-jeihv).
-- `rota retire NAME` now keeps all files when `NAME-work` or `NAME-target`
-  has an unfinished session or contains a `.git` entry (eon-cialu).
+- `rota retire NAME` stops if `NAME-work` or `NAME-target` has an unfinished
+  session or the guard finds a `.git` entry in an inspected directory (eon-cialu).
+  If the guard stops cleanup partway through, the remaining files stay and the report
+  shows what was already removed (eon-qpoke).
 - Quiet windows no longer send a second end notice after invalid inbox bytes or wake the agent
   twice when a manual end interrupts rebooking (eon-cxzbc).
 

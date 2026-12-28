@@ -44,8 +44,10 @@ names the old key and its replacement.
   window’s lifetime ID can no longer end the new window (`eon-jipi5`).
 - Before opening a desktop program, Eon now restores the environment variables changed by the Venus launcher (eon-20221).
 - In Eon.app shells, `eon update` and `eon doctor` now find the Eon installation on your PATH before the app’s own launcher (`eon-nxffx`).
-- `eon agent retire NAME` now keeps all files when `NAME-work` or `NAME-target`
-  has an unfinished session or contains a `.git` entry (eon-cialu).
+- `eon agent retire NAME` stops if `NAME-work` or `NAME-target` has an unfinished
+  session or the guard finds a `.git` entry in an inspected directory (eon-cialu).
+  If the guard stops cleanup partway through, the remaining files stay and the report
+  shows what was already removed (eon-qpoke).
 - `eon config check` now reports invalid `terminal.focus_color` and
   `terminal.cursor_trail_color` values before they prevent a window from opening (eon-rhwcn).
 - When the selected window has no supervisor, reads now report
