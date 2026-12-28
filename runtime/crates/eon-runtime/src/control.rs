@@ -281,6 +281,13 @@ pub(super) fn connect_failure(socket: &Path, error: &std::io::Error) -> Endpoint
     EndpointFailure::new(kind, detail)
 }
 
+pub(super) fn supervisor_code(kind: EndpointFailureKind, outside: bool) -> &'static str {
+    match kind {
+        EndpointFailureKind::Dead if outside => "missing-supervisor",
+        _ => "supervisor-unavailable",
+    }
+}
+
 /// What to do next. None after a denied connect: no other `eon` may connect either.
 pub(super) fn advice(kind: EndpointFailureKind, outside: bool) -> &'static str {
     match kind {

@@ -2549,7 +2549,9 @@ arguments. A consumer that closes stdout early leaves the checks' exit status in
 - **Nix cannot fetch an input:** check access to GitHub and retry. Eon
   fetches only external inputs; Orbit, Venus and Eon Runtime build
   from this repository.
-- **A session command reports a missing supervisor:** run `eon`, then retry.
+- **A session command reports `missing-supervisor`** — If you specified
+  `--window`, run `eon window ls` to check the ID, or if you used the default
+  window, run `eon`, then retry.
 - <a name="shared-window-id"></a>**The window closed but commands remain:**
   For a full Eon window, run `eon window attach ID` with the ID in the Linux
   detach notice. On macOS there is no notice. If the ID is missing or cut

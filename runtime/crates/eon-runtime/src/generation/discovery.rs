@@ -4,7 +4,10 @@
 
 use super::*;
 use crate::{
-    control::{ControlResponse, EndpointFailureKind::*, missing_endpoint, send_action_from_until},
+    control::{
+        ControlResponse, EndpointFailureKind::*, advice, missing_endpoint, send_action_from_until,
+        supervisor_code,
+    },
     diagnostics,
     sessions::terminal_session,
     supervisor::window_runtime_directory,
@@ -362,7 +365,10 @@ pub(crate) fn resolve_or_route_window_generation(
         base: &base,
         root: &root,
     };
-    let exact = routed_generation(namespace, exact.as_deref())?.or(exact);
+    let route_target = routed_generation(namespace, exact.as_deref())?;
+    let was_routed = route_target.is_some();
+    let outside = policy == ResolutionPolicy::Workspace && caller.is_none() && !was_routed;
+    let exact = route_target.or(exact);
     let window = namespace.window_id();
     let window_only =
         exact.is_none() && (target.window.is_some() || (caller.is_none() && window.is_some()));
@@ -396,7 +402,7 @@ pub(crate) fn resolve_or_route_window_generation(
     };
     let failed = |id: &str, error: EndpointFailure| {
         classify(error.kind, error.dispatched);
-        let tail = crate::control::advice(error.kind, false);
+        let tail = advice(error.kind, false);
         unavail(format!("Eon window {}: {}{tail}", label(id), error.detail))
     };
     let unavailable = |id: &str, detail: String| failed(id, corrupt(detail));
@@ -428,12 +434,12 @@ pub(crate) fn resolve_or_route_window_generation(
         let tail = match routed {
             Some(why) => format!("; {why}"),
             None if reload => String::new(),
-            None => crate::control::advice(error.kind, false).into(),
+            None => advice(error.kind, outside && error.kind == Dead).into(),
         };
         let k = if reload && error.kind == Dead {
             "stale-target"
         } else {
-            "supervisor-unavailable"
+            supervisor_code(error.kind, outside)
         };
         failure(k, format!("Eon window {who}: {}{tail}", error.detail))
     };
@@ -441,13 +447,17 @@ pub(crate) fn resolve_or_route_window_generation(
     let deadline = target.deadline.map_or(limit, |d| d.min(limit));
     let generation = if let Some(id) = exact.as_ref() {
         if !reload && !workspace_runtime_exists(namespace, id).map_err(|d| unavailable(id, d))? {
-            return Err(if env::var_os(ROUTE_MARKER).is_some() {
+            return Err(if was_routed {
                 unavailable(
                     id,
                     format!("{ROUTE_MARKER} target generation {id} ended; no action sent"),
                 )
             } else if *id == current {
-                missing_default(inputs, &base, inventory)
+                let mut error = missing_default(inputs, &base, inventory);
+                if policy == ResolutionPolicy::Workspace && error.code == "missing-supervisor" {
+                    error.code = supervisor_code(Dead, outside).into();
+                }
+                error
             } else {
                 failure(
                     "unknown-window",
@@ -492,9 +502,12 @@ pub(crate) fn resolve_or_route_window_generation(
                     id.to_owned()
                 }
                 None if scan.live.is_empty() => {
+                    let tail = if outside { advice(Dead, true) } else { "" };
                     return Err(failure(
-                        code("stale-target", "supervisor-unavailable"),
-                        "the selected Eon window has ended; no supervisor runs in it",
+                        code("stale-target", supervisor_code(Dead, outside)),
+                        format!(
+                            "the selected Eon window has ended; no supervisor runs in it{tail}"
+                        ),
                     ));
                 }
                 None => {

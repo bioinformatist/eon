@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- When the selected window has no supervisor, reads now report
+  `supervisor-unavailable` inside Eon and `missing-supervisor` outside Eon,
+  both with exit status 4 (`eon-r6ixo`).
 - The installer rejects empty or dot path segments in release URLs and identifies the tag and archive filename when their versions differ (`eon-uicx2`).
 - Managed Bash now puts the packaged `eon` and `hx` first after system startup
   files run, while still honoring PATH changes in `~/.bashrc` (`eon-drxt8`).

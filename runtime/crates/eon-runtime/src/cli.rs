@@ -2885,10 +2885,7 @@ fn stdin_holds_data() -> bool {
 /// A supervisor that stopped answering, in window `window` (its full ID).
 fn unreachable_supervisor(error: EndpointFailure, window: &str) -> Failure {
     let outside = env::var_os(TERMINAL_VARIABLE).is_none();
-    let code = match error.kind {
-        EndpointFailureKind::Dead if outside => "missing-supervisor",
-        _ => "supervisor-unavailable",
-    };
+    let code = super::control::supervisor_code(error.kind, outside);
     let tail = super::control::advice(error.kind, outside);
     failure(code, format!("Eon window {window}: {}{tail}", error.detail))
 }

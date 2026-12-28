@@ -21249,6 +21249,16 @@ fn default_alias_missing_beside_an_independent_window_never_suggests_launch() {
         let detail = failure["error"]["detail"].as_str().unwrap();
         assert!(detail.contains("abcd1000"), "{detail}");
         assert!(!detail.contains("run `eon`"), "{detail}");
+
+        let inside = quit_command(root)
+            .env("EON_WINDOW_RUNTIME_DIR", &independent)
+            .env("EON_TERMINAL", "terminal-1.run-1")
+            .args(["pane", "read", "p1", "--window", "w-default", "--json"])
+            .output()
+            .unwrap();
+        json_error(&inside, "supervisor-unavailable", 4);
+        assert!(stdout(&inside).contains("abcd1000"));
+        assert!(!stdout(&inside).contains("run `eon`"));
     });
 }
 
@@ -26543,6 +26553,37 @@ fn pane_read_prints_the_text_or_json_and_exits_by_failure() {
     fs::write(&supervisor.stop, "").unwrap();
     wait_for_successful_exit(&mut supervisor.child);
     fs::remove_dir_all(off).unwrap();
+}
+
+#[test]
+fn pane_read_outside_reports_missing_supervisors_in_retained_directories() {
+    let root = temporary_directory();
+    let runtime = root.join("r");
+    let generation = "g1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    mkdir_700(&runtime);
+    mkdir_700(&runtime.join("w"));
+    mkdir_700(&runtime.join("w/abcd1000"));
+    mkdir_700(&runtime.join("generations"));
+    mkdir_700(&runtime.join("generations").join(generation));
+    let exact = format!("w-{generation}");
+    let replies = ["w-abcd1000", &exact].map(|window| {
+        let output = quit_command(&root)
+            .args(["pane", "read", "p1", "--window", window, "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(4), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    });
+    fs::remove_dir_all(root).unwrap();
+    for reply in &replies {
+        assert_eq!(reply["error"]["code"], "missing-supervisor", "{replies:?}");
+        let detail = reply["error"]["detail"].as_str().unwrap();
+        assert!(
+            detail.ends_with("; run `eon window ls` to inspect running windows"),
+            "{detail}"
+        );
+        assert!(!detail.contains("terminal's own"), "{detail}");
+    }
 }
 
 #[test]
