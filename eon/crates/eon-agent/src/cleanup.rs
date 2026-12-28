@@ -275,8 +275,11 @@ impl Report {
     }
     fn keep_all(&mut self, reason: &str) {
         for path in &mut self.paths {
-            if path.outcome == "kept" && path.reason.is_none() {
-                path.reason = Some(reason.into());
+            if path.outcome == "kept" {
+                path.reason = Some(match &path.reason {
+                    Some(old) => format!("{old}. {reason}"),
+                    None => reason.into(),
+                });
             }
         }
     }
@@ -322,14 +325,25 @@ impl Inventory<'_> {
         Ok(())
     }
 
-    fn target(&mut self, parent: &Rc<Dir>, path: &Path, name: &OsStr) -> io::Result<()> {
+    fn target(&mut self, parent: &Rc<Dir>, path: &Path, name: &OsStr) -> io::Result<Option<Dir>> {
         let stat = match parent.stat(name) {
             Ok(stat) => stat,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        let tagged = stat.is(libc::S_IFDIR) && tag(&parent.child(name)?)?.is_some();
-        let empty = stat.is(libc::S_IFDIR) && !tagged && parent.child(name)?.names()?.is_empty();
+        let (pin, tagged, empty) = if stat.is(libc::S_IFDIR) {
+            event("before_target_open")?;
+            let dir = parent.child(name)?;
+            event("after_target_open")?;
+            if !stat.identity(&dir.stat(OsStr::new("."))?) {
+                return Err(invalid("target changed during inspection"));
+            }
+            let tagged = tag(&dir)?.is_some();
+            let empty = !tagged && dir.names()?.is_empty();
+            (Some(dir), tagged, empty)
+        } else {
+            (None, false, false)
+        };
         let reason = (!(tagged || empty))
             .then(|| "target is not a plain directory with a regular Cargo CACHEDIR.TAG".into());
         let node = if tagged || empty {
@@ -346,7 +360,8 @@ impl Inventory<'_> {
                 children: Vec::new(),
             }
         };
-        self.add(parent, path.join(name), node, "target", reason)
+        self.add(parent, path.join(name), node, "target", reason)?;
+        Ok(pin)
     }
 
     fn work_links(&mut self, dir: &Rc<Dir>, path: &Path, top: bool) -> io::Result<u64> {
@@ -377,14 +392,15 @@ impl Inventory<'_> {
         Ok(bytes)
     }
 
-    fn collect(mut self) -> io::Result<Vec<Candidate>> {
+    fn collect(mut self, pins: &mut [Option<Rc<Dir>>; 2]) -> io::Result<Vec<Candidate>> {
         let root = self.root;
         let path = self.project.agents_root.clone();
-        self.target(
+        let target = self.target(
             root,
             &path,
             OsStr::new(&format!("{}-target", self.options.name)),
         )?;
+        pins[1] = target.map(Rc::new);
         let work = OsString::from(format!("{}-work", self.options.name));
         match root.stat(&work) {
             Ok(stat) if stat.is(libc::S_IFDIR) => {
@@ -403,6 +419,7 @@ impl Inventory<'_> {
                         Some("work evidence is preserved outside the direct tagged target".into()),
                     );
                 }
+                pins[0] = Some(dir);
             }
             Ok(_) => {
                 self.report.add(
@@ -580,7 +597,10 @@ fn live(
     options: &Options,
     proc: &Path,
     cache_ids: &BTreeSet<(u64, u64)>,
+    root: &Dir,
+    pins: &[Option<Rc<Dir>>; 2],
 ) -> io::Result<Option<String>> {
+    event("before_live")?;
     let roots = [
         project.agents_root.join(&options.name),
         project.agents_root.join(format!("{}-work", options.name)),
@@ -706,6 +726,28 @@ fn live(
     if !problems.is_empty() {
         return Err(invalid(problems.join("; ")));
     }
+    for (suffix, pin) in ["work", "target"].into_iter().zip(pins) {
+        let sibling = format!("{}-{suffix}", options.name);
+        let unfinished = sessions
+            .iter()
+            .any(|s| s.name == sibling && s.finished.is_none());
+        let reason = match (pin, root.stat(sibling.as_ref())) {
+            (_, Err(e)) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ if unfinished => "has an unfinished session",
+            (None, _) => continue,
+            (Some(dir), Ok(stat)) if stat.identity(&dir.stat(OsStr::new("."))?) => {
+                match dir.stat(OsStr::new(".git")) {
+                    Ok(_) => "contains .git",
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            _ => "is not the inspected directory",
+        };
+        return Ok(Some(format!(
+            "{sibling} {reason}, nothing was deleted from this path"
+        )));
+    }
     for session in sessions {
         if session.name == options.name && session.finished.is_none() {
             match std::fs::metadata(proc.join(session.pid.to_string())) {
@@ -759,21 +801,29 @@ fn remove_tree(parent: &Dir, node: &Node, target_root: bool) -> io::Result<()> {
     parent.unlink(&node.name, true)
 }
 
-fn remove_candidate(candidate: &Candidate) -> io::Result<()> {
+fn rescan(candidate: &Candidate) -> io::Result<()> {
     event("before_remove")?;
     let actual = scan(&candidate.parent, &candidate.node.name)?;
     if actual != candidate.node {
         return Err(invalid("candidate replaced or changed after inspection"));
     }
     drop(actual);
-    event("after_last_scan")?;
+    event("after_last_scan")
+}
+
+fn remove_candidate(candidate: &Candidate) -> io::Result<()> {
+    event("before_delete")?;
     candidate.parent.check_write()?;
     if candidate.target {
         // A tag that shows up now belongs to a build that just started: rmdir keeps both.
         if candidate.node.children.is_empty() {
             return candidate.parent.unlink(&candidate.node.name, true);
         }
-        if tag(&candidate.parent.child(&candidate.node.name)?)?.is_none() {
+        let dir = candidate.parent.child(&candidate.node.name)?;
+        if !candidate.node.stat.identity(&dir.stat(OsStr::new("."))?) {
+            return Err(invalid("entry changed before removal"));
+        }
+        if tag(&dir)?.is_none() {
             return Err(invalid("target tag changed"));
         }
     }
@@ -788,6 +838,7 @@ fn execute(
     report: &mut Report,
 ) -> io::Result<u8> {
     let root = Rc::new(Dir::absolute(&project.agents_root)?);
+    let mut pins = [None, None];
     let candidates = Inventory {
         root: &root,
         project,
@@ -797,7 +848,7 @@ fn execute(
         candidates: Vec::new(),
         seen: BTreeSet::new(),
     }
-    .collect()?;
+    .collect(&mut pins)?;
     if report.paths.is_empty() {
         return Ok(0);
     }
@@ -808,7 +859,7 @@ fn execute(
         .filter(|c| c.target && c.node.stat.is(libc::S_IFDIR))
         .map(|c| (c.node.stat.dev, c.node.stat.ino))
         .collect();
-    if let Some(reason) = live(config, project, options, proc, &cache_ids)? {
+    if let Some(reason) = live(config, project, options, proc, &cache_ids, &root, &pins)? {
         report.keep_all(&reason);
         return Ok(3);
     }
@@ -846,16 +897,19 @@ fn execute(
             entry.outcome = "would_remove".into();
             continue;
         }
-        if let Some(reason) = live(config, project, options, proc, &cache_ids)? {
+        let mut failed = |e: &io::Error| {
+            entry.outcome = "failed".into();
+            entry.reason = Some(e.to_string());
+        };
+        rescan(candidate).inspect_err(&mut failed)?;
+        if let Some(reason) = live(config, project, options, proc, &cache_ids, &root, &pins)? {
             report.keep_all(&reason);
             return Ok(3);
         }
-        if let Err(e) = remove_candidate(candidate) {
-            report.paths[candidate.report].outcome = "failed".into();
-            report.paths[candidate.report].reason = Some(e.to_string());
-            return Err(e);
+        remove_candidate(candidate).inspect_err(failed)?;
+        if candidate.target && Rc::ptr_eq(&candidate.parent, &root) {
+            pins[1] = None;
         }
-        let entry = &mut report.paths[candidate.report];
         entry.outcome = "removed".into();
         report.freed_bytes += entry.bytes;
     }

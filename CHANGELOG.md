@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon agent retire NAME` now keeps all files when `NAME-work` or `NAME-target`
+  has an unfinished session or contains a `.git` entry (eon-cialu).
 - `eon config check` now reports invalid `terminal.focus_color` and
   `terminal.cursor_trail_color` values before they prevent a window from opening (eon-rhwcn).
 - When the selected window has no supervisor, reads now report

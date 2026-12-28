@@ -712,8 +712,11 @@ components. Parent traversal in a link is refused.
 cleanup without a done bead. It retains the full live-session guard: any owned
 process using the worktree, work directory or targets (cwd, executable,
 `CARGO_TARGET_DIR`, open file descriptors or mapped files), or a matching
-unfinished registry record whose PID exists, keeps the session. An inspection
-failure, including unreadable process details, keeps files and exits 1. Before
+unfinished registry record whose PID exists, keeps the session. In both modes,
+`retire NAME` also keeps all files if `NAME-work` or `NAME-target` has an
+unfinished session, even without a live PID, or contains a direct `.git` entry,
+even without a session record. An inspection failure, including unreadable
+process details, keeps files and exits 1. Before
 that, `retire` looks at the process up to five times, 20 ms apart, because
 it may be ending or starting another program. A failed
 explicitly requested done check also exits 1.

@@ -83,6 +83,14 @@ impl Fixture {
         disk::create_dir(path.join("fd")).unwrap();
         disk::write(path.join("maps"), b"").unwrap();
     }
+    fn during_done(&mut self, action: &str) {
+        let project = self.config.projects.get_mut("alpha").unwrap();
+        project.done.as_mut().unwrap().command = vec![
+            "sh".into(),
+            "-ec".into(),
+            format!(r#"cd agents && {action} && echo '{{"status":"closed"}}'"#),
+        ];
+    }
     fn run(&self) -> (io::Result<u8>, Report) {
         let name = self.options.project.as_deref().unwrap_or("alpha");
         let project = &self.config.projects[name];
@@ -191,6 +199,7 @@ fn evidence_and_tagged_targets() {
 
 #[test]
 fn unsafe_targets_and_symlinked_tags_are_kept() {
+    let mut kept = Vec::new();
     for kind in [
         "missing",
         "wrong",
@@ -220,6 +229,7 @@ fn unsafe_targets_and_symlinked_tags_are_kept() {
             "target_link" => {
                 disk::remove_dir_all(&target).unwrap();
                 symlink(&outside, &target).unwrap();
+                f.target("a-work/target");
             }
             "target_file" => {
                 disk::remove_dir_all(&target).unwrap();
@@ -232,7 +242,17 @@ fn unsafe_targets_and_symlinked_tags_are_kept() {
         }
         assert_eq!(f.run().0.unwrap(), 3, "{kind}");
         assert_eq!(disk::read(outside.join("evidence")).unwrap(), b"keep");
+        let (link, tagged) = match kind {
+            "target_link" => ("a-target", "a-work/target"),
+            "work_link" => ("a-work", "a-target"),
+            _ => continue,
+        };
+        assert_eq!(disk::read_link(f.root().join(link)).unwrap(), outside);
+        if f.root().join(tagged).try_exists().unwrap() {
+            kept.push(tagged);
+        }
     }
+    assert!(kept.is_empty(), "kept tagged targets: {kept:?}");
     let f = Fixture::new();
     f.target("a-target");
     let alias = f.temp.path().join("alias");
@@ -447,6 +467,135 @@ fn thousands_of_store_links_need_few_open_files() {
         2000
     );
     assert!(disk::read_dir(links).unwrap().next().is_none());
+}
+
+#[test]
+fn target_pin_must_match_the_worktree_seen_before_open() {
+    let f = Fixture::new();
+    let worktree = f.target("a-target");
+    disk::write(worktree.join(".git"), "gitdir: elsewhere").unwrap();
+    let plain = f.target("plain");
+    let saved = f.root().join("saved");
+    let target = worktree.clone();
+    hook(move |at| {
+        // Show the plain directory at open and both guards, the worktree at both scans and deletion.
+        if matches!(
+            at,
+            "before_target_open"
+                | "after_target_open"
+                | "before_live"
+                | "before_remove"
+                | "before_delete"
+        ) {
+            disk::rename(&target, &saved)?;
+            disk::rename(&plain, &target)?;
+            disk::rename(&saved, &plain)?;
+        }
+        Ok(())
+    });
+    let (result, report) = f.run();
+    clear_hook();
+    assert!(worktree.join(".git").is_file(), "lost worktree: {result:?}");
+    assert!(worktree.join("debug/deps/output").is_file());
+    assert!(f.root().join("plain/debug/deps/output").is_file());
+    assert_eq!(report.freed_bytes, 0);
+    assert!(report.paths.is_empty());
+    assert!(result.is_err());
+}
+
+#[test]
+fn moved_worktree_survives_done_check() {
+    let mut f = Fixture::new();
+    f.target("a-work/target");
+    disk::write(f.root().join("a-work/.git"), "gitdir: elsewhere").unwrap();
+    symlink("/fictional/store/build", f.root().join("a-work/link")).unwrap();
+    f.during_done("mv a-work saved");
+    let (result, report) = f.run();
+    assert_eq!(result.unwrap(), 3);
+    assert_eq!(report.freed_bytes, 0);
+    assert!(f.root().join("saved/target/debug/deps/output").is_file());
+    assert!(f.root().join("saved/link").is_symlink());
+}
+
+#[test]
+fn unreadable_sibling_is_an_inspection_error() {
+    if rustix::process::geteuid().as_raw() == 0 {
+        return;
+    }
+    let mut f = Fixture::new();
+    let target = f.target("a-target");
+    disk::create_dir(f.root().join("a-work")).unwrap();
+    f.during_done("chmod 000 a-work");
+    let (result, report) = f.run();
+    disk::set_permissions(f.root().join("a-work"), disk::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(report.done, "passed");
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+    assert!(target.join("debug/deps/output").is_file());
+}
+
+#[test]
+fn retire_keeps_colliding_sessions_and_worktrees() {
+    let mut failures = Vec::new();
+    for (name, suffix, evidence) in [
+        ("a", "work", "unfinished"),
+        ("a", "target", "unfinished"),
+        ("a", "target", "evidence_only"),
+        ("a.b", "work", "gitfile"),
+        ("a.b", "target", "gitdir"),
+        ("a", "target", "finished"),
+    ] {
+        for target_only in [false, true] {
+            let mut f = Fixture::new();
+            f.options.name = name.into();
+            f.options.target_only = target_only;
+            let sibling = format!("{name}-{suffix}");
+            let root = f.root().join(&sibling);
+            let link = root.join("store");
+            let target = if evidence == "evidence_only" {
+                if target_only {
+                    continue;
+                }
+                f.target("a-work/evidence")
+            } else if suffix == "work" {
+                let target = f.target(&format!("{sibling}/target"));
+                symlink("/fictional/store/build", &link).unwrap();
+                target
+            } else {
+                f.target(&sibling)
+            };
+            match evidence {
+                "gitfile" => disk::write(root.join(".git"), "gitdir: elsewhere").unwrap(),
+                "gitdir" => disk::create_dir(root.join(".git")).unwrap(),
+                _ => {
+                    let records = f.temp.path().join("state/sessions");
+                    disk::create_dir_all(&records).unwrap();
+                    let record = serde_json::json!({"schema":1,"id":"a-1","name":sibling,
+                        "kind":"run","backend":"fake","role":"review","cwd":"/fictional",
+                        "brief":"/fictional/brief","pid":4242,"rota_pid":1,"started":1,
+                        "finished":(evidence == "finished").then_some(2)});
+                    disk::write(records.join("a-1.json"), record.to_string()).unwrap();
+                }
+            }
+            let (result, report) = f.run();
+            let code = result.unwrap();
+            let entry = &report.paths[0];
+            if evidence == "finished" {
+                assert!(code == 0 && !target.exists());
+            } else if code != 3
+                || report.freed_bytes != 0
+                || entry.outcome != "kept"
+                || !target.join("debug/deps/output").is_file()
+                || (suffix == "work" && !link.is_symlink())
+                || !entry
+                    .reason
+                    .as_ref()
+                    .is_some_and(|r| r.contains(&sibling) && r.contains("nothing was deleted"))
+            {
+                failures.push((sibling, evidence, target_only, code, entry.outcome.clone()));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
 }
 
 #[test]
@@ -959,9 +1108,9 @@ fn symlink_replaced_by_evidence_is_kept() {
 
 #[test]
 fn target_work_parent_and_tag_races_do_not_escape() {
-    for case in ["target", "parent", "tag", "child", "link_text"] {
+    for case in ["target", "parent", "late", "tag", "child", "link_text"] {
         let f = Fixture::new();
-        let target = if case == "parent" {
+        let target = if matches!(case, "parent" | "late") {
             f.target("a-work/target")
         } else {
             f.target("a-target")
@@ -980,15 +1129,20 @@ fn target_work_parent_and_tag_races_do_not_escape() {
             disk::create_dir(f.root().join("a-work")).unwrap();
             symlink("/fictional/store/build", f.root().join("a-work/link")).unwrap();
         }
+        let swap_at = if case == "late" {
+            "before_delete"
+        } else {
+            "before_remove"
+        };
         hook(move |at| {
-            if at == "before_remove" && !once {
+            if at == swap_at && !once {
                 once = true;
                 match case {
                     "target" => {
                         disk::rename(&path, root.join("saved"))?;
                         symlink(&dest, &path)?;
                     }
-                    "parent" => {
+                    "parent" | "late" => {
                         disk::rename(root.join("a-work"), root.join("saved"))?;
                         symlink(&dest, root.join("a-work"))?;
                     }
@@ -1009,12 +1163,22 @@ fn target_work_parent_and_tag_races_do_not_escape() {
             }
             Ok(())
         });
-        let result = f.run().0;
+        let (result, report) = f.run();
         clear_hook();
         if case == "parent" {
+            assert_eq!(result.unwrap(), 3);
+            assert!(f.root().join("saved/target/debug/deps/output").is_file());
+        } else if case == "late" {
             assert_eq!(result.unwrap(), 0);
+            assert_eq!(disk::read_link(f.root().join("a-work")).unwrap(), outside);
+            assert!(!f.root().join("saved/target").try_exists().unwrap());
         } else {
             assert!(result.is_err(), "{case}");
+            if case == "target" {
+                assert_eq!(report.paths[0].outcome, "failed");
+                assert!(f.root().join("saved/debug/deps/output").is_file());
+                assert_eq!(disk::read_link(&target).unwrap(), outside);
+            }
         }
         assert_eq!(
             disk::read(outside.join("evidence")).unwrap(),

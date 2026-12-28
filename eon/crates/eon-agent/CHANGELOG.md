@@ -5,6 +5,8 @@ see.
 
 ## Unreleased
 
+- `rota retire NAME` now keeps all files when `NAME-work` or `NAME-target`
+  has an unfinished session or contains a `.git` entry (eon-cialu).
 - Quiet windows no longer send a second end notice after invalid inbox bytes or wake the agent
   twice when a manual end interrupts rebooking (eon-cxzbc).
 
