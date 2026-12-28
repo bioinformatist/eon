@@ -19,10 +19,14 @@ names the old key and its replacement.
   `supervisor-unavailable` inside Eon and `missing-supervisor` outside Eon,
   both with exit status 4 (`eon-r6ixo`).
 - The installer rejects empty or dot path segments in release URLs and identifies the tag and archive filename when their versions differ (`eon-uicx2`).
+- Managed Nushell now honors `ATUIN_NOBIND` set or removed in `env.nu` or
+  `config.nu` when deciding whether to bind Ctrl+R (`eon-x9ryv`).
 - Managed Bash now puts the packaged `eon` and `hx` first after system startup
   files run, while still honoring PATH changes in `~/.bashrc` (`eon-drxt8`).
 - When a window has 32 event subscribers and one disconnects, a new subscriber
   can take its place immediately (`eon-38uww`).
+- Managed Bash no longer adds the current directory to command lookup when
+  its startup file receives an empty or unset `PATH` (`eon-33jza`).
 - `eon agent launch --pane` now rejects malformed `--tab` IDs and pane IDs used as `--name` with `--bead` before checking availability or waiting (`eon-zqqp2`).
 - `eon pane send --if-agent` now refuses to send input if reading the agent's
   state takes three seconds or more, even when the reply is already waiting (`eon-u199f`).

@@ -134,23 +134,27 @@ let
   # As for mise below, a string hook parses that script before the first prompt,
   # after every other hook. Nushell skips the hooks after one that does not
   # parse, so the hook before it removes both: they run once, whatever happens.
-  nuAtuinSnippet =
-    bind: initializer:
-    pkgs.writeText "eon-nu-${initializer}" ''
+  nuAtuin =
+    pkgs.writeText "eon-nu-atuin" ''
       let eon_atuin_inactive = {|| not (
         (scope commands | any {|command| $command.name == "_atuin_search_cmd" }) or
         ($env.config.keybindings? | default [] | any {|binding| ($binding.name? | default "") == "atuin" })
       ) }
       const _eon_adapter = path self ../../../../../bin/.eon-wrapped
       if (do $eon_atuin_inactive) {
+        let binding = if "ATUIN_NOBIND" in $env { "nobind" } else { "bind" }
         let init = try {
-          ^$_eon_adapter --eon-atuin-init nu ($_eon_atuin_dir | path join atuin) ${bind} | complete
+          ^$_eon_adapter --eon-atuin-init nu ($_eon_atuin_dir | path join atuin) $binding | complete
         } catch {|error|
           {exit_code: 1, stderr: $"eon: cannot initialize Atuin: ($error.msg)"}
         }
         if $init.exit_code == 3 {
           try {
-            source ($_eon_shell_init | path join ${initializer})
+            if $binding == "nobind" {
+              source ($_eon_shell_init | path join atuin-nu-nobind)
+            } else {
+              source ($_eon_shell_init | path join atuin-nu)
+            }
           } catch {|error|
             print --stderr $"eon: cannot initialize Atuin: ($error.msg)"
           }
@@ -169,8 +173,6 @@ let
         }
       }
     '';
-  nuAtuin = nuAtuinSnippet "bind" "atuin-nu";
-  nuAtuinNoBind = nuAtuinSnippet "nobind" "atuin-nu-nobind";
   nuCarapace = pkgs.writeText "eon-nu-carapace" ''
     if (($env.config.completions.external.completer? | default null) == null) {
       try {
@@ -210,7 +212,7 @@ let
     _eon_shell_init=''${BASH_SOURCE[0]%/*}/init
     # /etc/bashrc may replace the PATH that Runtime supplied before this file runs.
     _eon_bin=''${EON_SESSION_BIN:-''${BASH_SOURCE[0]%/*}/../bin}
-    _eon_rest=''${PATH-}: _eon_path=$_eon_bin
+    _eon_rest=''${PATH:+$PATH:} _eon_path=$_eon_bin
     while [[ -n $_eon_rest ]]; do
       _eon_entry=''${_eon_rest%%:*} _eon_rest=''${_eon_rest#*:}
       [ "$_eon_entry" = "$_eon_bin" ] || _eon_path+=:$_eon_entry
@@ -333,18 +335,12 @@ let
     printf 'add_newline = false\n' > "$out/starship.toml"
     install -m644 ${bashRc} "$out/eon.bashrc"
     cp -r ${shellInit} "$out/init"
-    for mask in $(seq 0 31); do
+    for mask in $(seq 0 15); do
       mkdir -p "$out/nu/$mask"
       install -m644 ${nuBase} "$out/nu/$mask/eon.nu"
       if ((mask & 1)); then cat ${nuStarship} >> "$out/nu/$mask/eon.nu"; fi
       if ((mask & 2)); then cat ${nuZoxide} >> "$out/nu/$mask/eon.nu"; fi
-      if ((mask & 4)); then
-        if ((mask & 16)); then
-          cat ${nuAtuinNoBind} >> "$out/nu/$mask/eon.nu"
-        else
-          cat ${nuAtuin} >> "$out/nu/$mask/eon.nu"
-        fi
-      fi
+      if ((mask & 4)); then cat ${nuAtuin} >> "$out/nu/$mask/eon.nu"; fi
       if ((mask & 8)); then cat ${nuCarapace} >> "$out/nu/$mask/eon.nu"; fi
       cat ${nuMise} >> "$out/nu/$mask/eon.nu"
     done

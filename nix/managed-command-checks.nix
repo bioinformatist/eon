@@ -331,7 +331,7 @@ pkgs.runCommand "eon-managed-command-path-check" { } ''
     test "$calls" = "$1" || fail "$2: the host Atuin ran: $calls"
     ${pkgs.coreutils}/bin/rm -f "$HOME/atuin-calls"
   }
-  # Runs Nushell code after eon.nu for MASK (4 is Atuin, 16 its no-bind form),
+  # Runs Nushell code after eon.nu for MASK (4 is Atuin),
   # with a native configuration that sets PATH as ~/.bashrc does above.
   managed_nu() {
     printf '%s\n' '$env.PATH = ($env.EON_CHECK_PATH | split row ":")' \
@@ -340,6 +340,22 @@ pkgs.runCommand "eon-managed-command-path-check" { } ''
   }
   export TAIL=$tail HOST=$host/atuin
   cd "$TMPDIR/cwd"
+
+  # Keep the conflicting ./atuin but skip the fixture .bashrc that resets PATH.
+  path_errors=
+  for initial in empty unset; do
+    HOME=$PWD EON_SESSION_BIN=$PATH ${pkgs.bashInteractive}/bin/bash --norc -i -c '
+      EON_SHELL_ATUIN=0 EON_SHELL_STARSHIP=0 EON_SHELL_ZOXIDE=0 EON_SHELL_CARAPACE=0 EON_SHELL_MISE=0
+      if [[ $1 == empty ]]; then PATH=; else unset PATH; fi
+      source ${eonPackage}/libexec/eon/shell/eon.bashrc
+      found=$(type -P atuin)
+      if [[ $PATH != "$EON_SESSION_BIN:$TAIL" || $found != "$TAIL/atuin" ]]; then
+        echo "$1 PATH became $PATH, found atuin at $found" >&2
+        exit 1
+      fi
+    ' bash "$initial" || path_errors+=" $initial"
+  done
+  test -z "$path_errors" || fail "managed Bash added cwd to PATH:$path_errors"
 
   # With default integrations and no Carapace bin, keep the pins from ~/.bashrc.
   printf '#!${pkgs.runtimeShell}\necho ordinary\n' > "$HOME/plain/pin-probe"
@@ -441,12 +457,56 @@ pkgs.runCommand "eon-managed-command-path-check" { } ''
   # ATUIN_NOBIND counts even when empty, and drops the key binding alone.
   ATUIN_NOBIND= managed_bash "$PATH:$host" '[[ $__atuin_bind_ctrl_r == false ]]' \
     || fail "managed Bash bound the host Atuin's keys with ATUIN_NOBIND set"
-  managed_nu 20 "$PATH:$host" '
+  ATUIN_NOBIND= managed_nu 4 "$PATH:$host" '
     if ($env.config.hooks.pre_prompt | last | get code) =~ "keycode: char_r" { exit 1 }' \
     || fail "Nushell bound the host Atuin's keys in its no-bind form"
   atuin_calls "1|init bash $init_flags
   |uuid
   1|init nu $init_flags" "no-bind shells"
+
+  # Use the directory Runtime selects before native configuration, then
+  # source its initializer after env.nu and the user's config.nu commands.
+  nu_bindings() (
+    unset ATUIN_NOBIND
+    : > "$TMPDIR/env.nu"
+    : > "$TMPDIR/config.nu"
+    mode=1
+    case $1 in
+      set-env) echo '$env.ATUIN_NOBIND = ""' > "$TMPDIR/env.nu" ;;
+      set-config) echo '$env.ATUIN_NOBIND = ""' > "$TMPDIR/config.nu" ;;
+      remove-env)
+        export ATUIN_NOBIND=1
+        echo 'hide-env ATUIN_NOBIND' > "$TMPDIR/env.nu"
+        mode=bind ;;
+    esac
+    dir=$(eon-nu -c 'print $env.NU_VENDOR_AUTOLOAD_DIR') || exit 1
+    printf '%s\n' '$env.PATH = ($env.EON_CHECK_PATH | split row ":")' \
+      "source $dir/eon.nu" >> "$TMPDIR/config.nu"
+    search=$PATH:$tail
+    if [[ $2 == host ]]; then search=$PATH:$host; fi
+    EON_CHECK_PATH=$search CLIENT=$2 MODE=$mode eon-nu \
+      --env-config "$TMPDIR/env.nu" --config "$TMPDIR/config.nu" -c '
+        use std/assert
+        let bind = $env.MODE == "bind"
+        assert equal ("ATUIN_NOBIND" not-in $env) $bind
+        if $env.CLIENT == "host" {
+          let code = $env.config.hooks.pre_prompt | last | get code
+          assert ($code =~ "EON_ATUIN_PROBE")
+          assert equal ($code =~ "keycode: char_r") $bind
+        } else {
+          assert ($env.config.hooks.pre_execution | is-not-empty)
+          assert equal ($env.config.keybindings | any {|key| $key.name == "atuin" }) $bind
+        }' || exit 1
+    if [[ $2 == host ]]; then atuin_calls "$mode|init nu $init_flags" "$1"; fi
+  )
+  binding_errors=
+  for change in set-env remove-env set-config; do
+    for client in host bundled; do
+      ${pkgs.coreutils}/bin/rm -f "$HOME/atuin-calls"
+      nu_bindings "$change" "$client" || binding_errors+=" $change/$client"
+    done
+  done
+  test -z "$binding_errors" || fail "Nushell ignored ATUIN_NOBIND:$binding_errors"
 
   # An existing integration and [shell] atuin = false leave the host Atuin alone.
   EON_CHECK_RC='__atuin_history() { :; }' managed_bash "$PATH:$host" 'test -z "''${_eon_atuin-}"' \

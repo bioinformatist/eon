@@ -2712,13 +2712,7 @@ pub(crate) fn command(
             if let Some(path) = &programs.nu_vendor_autoload {
                 command.env(
                     "NU_VENDOR_AUTOLOAD_DIR",
-                    path.join(
-                        integration_mask(
-                            shell.as_ref().unwrap(),
-                            env::var_os("ATUIN_NOBIND").is_some(),
-                        )
-                        .to_string(),
-                    ),
+                    path.join(integration_mask(shell.as_ref().unwrap()).to_string()),
                 );
             }
         }
@@ -2782,12 +2776,11 @@ pub(crate) fn command(
     Ok(command)
 }
 
-fn integration_mask(shell: &ShellConfig, atuin_nobind: bool) -> u8 {
+fn integration_mask(shell: &ShellConfig) -> u8 {
     u8::from(shell.starship)
         | (u8::from(shell.zoxide) << 1)
         | (u8::from(shell.atuin) << 2)
         | (u8::from(shell.carapace) << 3)
-        | (u8::from(shell.atuin && atuin_nobind) << 4)
 }
 
 fn read_shell_config(
@@ -4935,9 +4928,8 @@ nested = { value = true }
                 && !configured.carapace
                 && !configured.mise
         );
-        assert_eq!(integration_mask(&configured, true), 0);
-        assert_eq!(integration_mask(&default, false), 15);
-        assert_eq!(integration_mask(&default, true), 31);
+        assert_eq!(integration_mask(&configured), 0);
+        assert_eq!(integration_mask(&default), 15);
 
         for (source, expected) in [
             ("[shell]\ncommand = []\n", "shell.command must not be empty"),
