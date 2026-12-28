@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Eon now rejects a relative `HOME` when choosing its configuration directory, while a relative `EON_CONFIG_HOME` still resolves from the launch directory (`eon-14cty`).
 - If the selected window ends, `popup show`, `popup hide` and `column close --yes`
   now fail without sending the action to another window (`eon-e7758`).
 - `window ls` and `w-default` now agree on which window is selectable beside

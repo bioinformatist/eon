@@ -1279,12 +1279,14 @@ impl Drop for PresentationProcess {
 }
 
 pub fn configuration_directory() -> Result<PathBuf, String> {
-    let path = nonempty_environment_path("EON_CONFIG_HOME")
-        .or_else(|| {
-            xdg_path(nonempty_environment_path("XDG_CONFIG_HOME")).map(|path| path.join("eon"))
-        })
-        .or_else(|| nonempty_environment_path("HOME").map(|path| path.join(".config/eon")))
-        .ok_or_else(|| "HOME, XDG_CONFIG_HOME, and EON_CONFIG_HOME are unset".to_string())?;
+    config_from(nonempty_environment_path)
+}
+
+fn config_from(lookup: impl Fn(&str) -> Option<PathBuf>) -> Result<PathBuf, String> {
+    let path = lookup("EON_CONFIG_HOME")
+        .or_else(|| xdg_path(lookup("XDG_CONFIG_HOME")).map(|path| path.join("eon")))
+        .or_else(|| xdg_path(lookup("HOME")).map(|path| path.join(".config/eon")))
+        .ok_or("EON_CONFIG_HOME is unset and XDG_CONFIG_HOME and HOME are unset or not absolute")?;
     std::path::absolute(path)
         .map_err(|error| format!("cannot resolve Eon configuration root: {error}"))
 }
@@ -14839,6 +14841,31 @@ rows = 30
         fs::set_permissions(&config, fs::Permissions::from_mode(0o755)).unwrap();
         prepare_configuration(&config).unwrap();
         assert_eq!(fs::metadata(&config).unwrap().mode() & 0o777, 0o755);
+    }
+
+    #[test]
+    fn configuration_home_precedence() {
+        let explicit = std::env::current_dir().unwrap().join("cfg");
+        let fallback = Some(Path::new("/h/.config/eon"));
+        for (eon, xdg, home, expected) in [
+            ("", "", "/h", fallback),
+            ("", "", "", None),
+            ("", "rel", "/h", fallback),
+            ("", "/x", "rel", Some(Path::new("/x/eon"))),
+            ("cfg", "/x", "/h", Some(explicit.as_path())),
+            ("", "", "rel", None),
+        ] {
+            let result = super::config_from(|name| {
+                let value = match name {
+                    "EON_CONFIG_HOME" => eon,
+                    "XDG_CONFIG_HOME" => xdg,
+                    "HOME" => home,
+                    _ => panic!("unexpected lookup: {name}"),
+                };
+                (!value.is_empty()).then(|| PathBuf::from(value))
+            });
+            assert_eq!(result.as_deref().ok(), expected, "{eon:?} {xdg:?} {home:?}");
+        }
     }
 
     #[test]
