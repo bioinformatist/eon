@@ -4,7 +4,7 @@ use crate::Result;
 use crate::{
     BarItem, BarLoad, Color, DEFAULT_LOAD, FontSettings, PaddingColor, PanelHeading, ReleaseStage,
 };
-use eon_workspace_protocol::launch::{self, CHIPS, LEVELS};
+use eon_workspace_protocol::launch::{self, CHIPS, CURSOR_COLOR_PRESETS, LEVELS};
 use std::{
     collections::hash_map::{DefaultHasher, RandomState},
     env,
@@ -16,16 +16,6 @@ use std::{
     time::Duration,
 };
 
-const CURSOR_COLOR_PRESETS: [(&str, Color); 8] = [
-    ("magma", rgb(0xff3b30)),
-    ("solar", rgb(0xffd23f)),
-    ("lime", rgb(0xb7f34a)),
-    ("forest", rgb(0x35c978)),
-    ("ice", rgb(0x7ddcff)),
-    ("ocean", rgb(0x5271ff)),
-    ("nebula", rgb(0xa970ff)),
-    ("bubblegum", rgb(0xff5da2)),
-];
 const USAGE: &str = "usage: eon-venus [--application-id ID] [--no-decorations] [--pane-frames true|false] [--panel-heading notch|connected] [--focus-color preset:NAME|custom:#RRGGBB] [--border-width 1..3] [--focus-border-width 1..3] [--warning-close-last-tab true|false] [--animate-working-badge true|false] [--number-keys true|false] [--eon-version VERSION [--eon-release-stage alpha|beta|stable]] [--eon-icon ABSOLUTE_PATH] [--bar-item ITEM ... | --bar-empty] [--ram-notice-percent 1..100] [--ram-warning-percent 1..100] [--ram-critical-percent 1..100] [--cpu-notice-percent 1..100] [--cpu-warning-percent 1..100] [--cpu-critical-percent 1..100] [--cpu-average-seconds 2..600] [--cpu-temperature-warning-celsius 30..120] [--cpu-temperature-critical-celsius 30..120] [--disk-notice-percent 1..100] [--disk-warning-percent 1..100] [--disk-critical-percent 1..100] [--disk-path ABSOLUTE_PATH] [--background-opacity VALUE] [--background-blur] [--padding-color extend|extend-always|background] [--detect-local-hosts true|false] [--cursor-trail-color random|preset:NAME|custom:#RRGGBB] [--cursor-trail-duration-v1 0|0.25..4.0] [--font-family FAMILY] [--font-fallback FAMILY] [--font-size 6..96] [--line-height 1..3] [--columns N] [--rows N] [ORBIT_SOCKET | --workspace EON_WORKSPACE_SOCKET]";
 
 #[derive(Debug)]
@@ -248,7 +238,8 @@ pub(super) fn launch_arguments(
             focus_color = arguments
                 .next()
                 .and_then(|value| value.into_string().ok())
-                .and_then(|value| parse_cursor_color_choice(&value).flatten());
+                .and_then(|value| launch::focus_color(&value))
+                .map(rgb);
             if focus_color.is_none() {
                 return Err(USAGE.into());
             }
@@ -298,7 +289,7 @@ pub(super) fn launch_arguments(
             cursor_color_choice = arguments
                 .next()
                 .and_then(|value| value.into_string().ok())
-                .and_then(|value| parse_cursor_color_choice(&value));
+                .and_then(|value| launch::cursor_trail_color(&value));
             if cursor_color_choice.is_none() {
                 return Err(USAGE.into());
             }
@@ -385,6 +376,7 @@ pub(super) fn launch_arguments(
     let cursor_tail = Some((
         cursor_color_choice
             .flatten()
+            .map(rgb)
             .unwrap_or_else(|| endpoint_cursor_color(endpoint)),
         cursor_trail_duration.unwrap_or(1.0),
     ));
@@ -517,37 +509,12 @@ fn valid_application_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
 }
 
-fn parse_cursor_color(value: &str) -> Option<Color> {
-    let hex = value.strip_prefix('#')?;
-    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some(rgb(u32::from_str_radix(hex, 16).ok()?))
-}
-
 const fn rgb(value: u32) -> Color {
     Color {
         r: (value >> 16) as u8,
         g: (value >> 8) as u8,
         b: value as u8,
     }
-}
-
-/// `Some(None)` is `random`, which resolves like an omitted choice.
-fn parse_cursor_color_choice(value: &str) -> Option<Option<Color>> {
-    if value == "random" {
-        return Some(None);
-    }
-    value
-        .strip_prefix("preset:")
-        .and_then(|name| {
-            CURSOR_COLOR_PRESETS
-                .iter()
-                .find(|(preset, _)| *preset == name)
-                .map(|(_, color)| *color)
-        })
-        .or_else(|| value.strip_prefix("custom:").and_then(parse_cursor_color))
-        .map(Some)
 }
 
 /// Every launch against one live endpoint reuses its preset, so a reattached window keeps
@@ -572,7 +539,7 @@ fn endpoint_cursor_color(endpoint: &Path) -> Color {
 }
 
 fn cursor_preset_from_entropy(entropy: u64) -> Color {
-    CURSOR_COLOR_PRESETS[entropy as usize % CURSOR_COLOR_PRESETS.len()].1
+    rgb(CURSOR_COLOR_PRESETS[entropy as usize % CURSOR_COLOR_PRESETS.len()].1)
 }
 
 /// Orbit's default socket, in the directory `eon-orbit serve` uses.
@@ -1292,7 +1259,7 @@ mod tests {
         let parse = |args: &[&str]| launch_arguments(args.iter().map(OsString::from), None);
         for (value, expected) in CURSOR_COLOR_PRESETS
             .iter()
-            .map(|(name, color)| (format!("preset:{name}"), *color))
+            .map(|(name, color)| (format!("preset:{name}"), rgb(*color)))
             .chain([(String::from("custom:#12aBcF"), rgb(0x12abcf))])
         {
             assert_eq!(
@@ -1454,11 +1421,6 @@ mod tests {
         assert!(!default.background_blur);
         let (default_color, default_duration) = default.cursor_tail.unwrap();
         assert_eq!(default_duration, 1.0);
-        assert!(
-            CURSOR_COLOR_PRESETS
-                .iter()
-                .any(|(_, color)| *color == default_color)
-        );
 
         let presets = [
             ("magma", rgb(0xff3b30)),
@@ -1470,6 +1432,7 @@ mod tests {
             ("nebula", rgb(0xa970ff)),
             ("bubblegum", rgb(0xff5da2)),
         ];
+        assert!(presets.iter().any(|(_, color)| *color == default_color));
         for (index, (name, color)) in presets.into_iter().enumerate() {
             assert_eq!(cursor_preset_from_entropy(index as u64), color);
             assert_eq!(
@@ -1484,11 +1447,7 @@ mod tests {
             .cursor_tail
             .unwrap();
         assert_eq!(random.1, default_duration);
-        assert!(
-            CURSOR_COLOR_PRESETS
-                .iter()
-                .any(|(_, color)| *color == random.0)
-        );
+        assert!(presets.iter().any(|(_, color)| *color == random.0));
         assert_eq!(
             parse(&["--cursor-trail-color", "custom:#12aBcF"])
                 .unwrap()

@@ -60,7 +60,25 @@ struct EonConfig {
 impl EonConfig {
     fn validate(self, defaults: &Defaults) -> Result<(), String> {
         resolve_bar(self.bar, defaults)?;
-        resolve_terminal(self.terminal, self.panels, defaults)?;
+        let terminal = resolve_terminal(self.terminal, self.panels, defaults)?;
+        let invalid_color = |key: &str, value: &str, extra: &str| {
+            let names = launch::CURSOR_COLOR_PRESETS
+                .map(|(name, _)| name)
+                .join(", ");
+            format!(
+                "invalid terminal.{key} value {value:?}. Use {extra}preset:NAME ({names}) or custom:#RRGGBB"
+            )
+        };
+        if let Some(color) = terminal.focus_color
+            && launch::focus_color(&color).is_none()
+        {
+            return Err(invalid_color("focus_color", &color, ""));
+        }
+        if let Some(color) = terminal.cursor_trail_color
+            && launch::cursor_trail_color(&color).is_none()
+        {
+            return Err(invalid_color("cursor_trail_color", &color, "random, "));
+        }
         resolve_popups(self.popups, self.keys, defaults)?;
         shell_config(self.shell, defaults)?;
         resolve_agents(self.agents, defaults)?;
@@ -3398,6 +3416,30 @@ mod tests {
             "string" if key.path.ends_with("color") => serde_json::json!("custom:#123456"),
             "string" => serde_json::json!("fixture"),
             kind => panic!("unsupported schema kind {kind}"),
+        }
+    }
+
+    #[test]
+    fn configuration_colors_agree_with_venus() {
+        use super::launch;
+        let defaults = crate::fixtures::inputs().defaults;
+        let check = |value: &str, fixed: bool| {
+            let focus = launch::focus_color(value).is_some();
+            let trail = launch::cursor_trail_color(value).is_some();
+            for (key, accepted) in [("focus_color", focus), ("cursor_trail_color", trail)] {
+                let source = format!("[terminal]\n{key} = '{value}'");
+                let result = super::configuration_warnings(&source, Path::new("c"), &defaults);
+                let expected = fixed || (key == "cursor_trail_color" && value == "random");
+                assert_eq!((result.is_ok(), accepted), (expected, expected), "{source}");
+            }
+        };
+        for (name, _) in launch::CURSOR_COLOR_PRESETS {
+            check(&format!("preset:{name}"), true);
+        }
+        check("custom:#12aBcF", true);
+        check("custom:#+12345", false);
+        for bad in ["", "random", "preset:typo", "preset:ICE", "custom:#12345"] {
+            check(bad, false);
         }
     }
 

@@ -1,5 +1,5 @@
 //! Runtime's launch boundary with Venus: the `[bar]` settings it passes as Venus flags, the font
-//! family rule both check, and the private new-window environment handoff for Venus's children.
+//! and color rules both check, and the private new-window environment handoff for Venus's children.
 
 use crate::v52::MAX_QUOTA_SCOPE_BYTES;
 use std::{
@@ -88,6 +88,39 @@ pub fn levels(given: [Option<u8>; 3], defaults: Levels) -> Result<Levels, [&'sta
         return Err(["warning", "critical"]);
     }
     Ok([low, middle, high])
+}
+
+/// Venus's cursor and focus presets in endpoint selection order, as packed RGB.
+pub const CURSOR_COLOR_PRESETS: [(&str, u32); 8] = [
+    ("magma", 0xff3b30),
+    ("solar", 0xffd23f),
+    ("lime", 0xb7f34a),
+    ("forest", 0x35c978),
+    ("ice", 0x7ddcff),
+    ("ocean", 0x5271ff),
+    ("nebula", 0xa970ff),
+    ("bubblegum", 0xff5da2),
+];
+
+pub fn focus_color(value: &str) -> Option<u32> {
+    if let Some(name) = value.strip_prefix("preset:") {
+        return CURSOR_COLOR_PRESETS
+            .into_iter()
+            .find_map(|(preset, color)| (preset == name).then_some(color));
+    }
+    let hex = value.strip_prefix("custom:#")?;
+    if hex.len() != 6 || !hex.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    u32::from_str_radix(hex, 16).ok()
+}
+
+/// `Some(None)` is `random`, which resolves like an omitted choice.
+pub fn cursor_trail_color(value: &str) -> Option<Option<u32>> {
+    if value == "random" {
+        return Some(None);
+    }
+    focus_color(value).map(Some)
 }
 
 /// Whether `name` is a font family: nonempty, trimmed, at most 128 UTF-8 bytes, without controls.

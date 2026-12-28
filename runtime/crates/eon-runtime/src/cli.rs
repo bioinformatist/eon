@@ -4930,6 +4930,48 @@ mod tests {
     }
 
     #[test]
+    fn config_check_colors() {
+        if let Ok(key) = env::var("EON_TEST_COLOR_KEY") {
+            let inputs = crate::fixtures::inputs();
+            let run = |args: &[&str]| execute(&inputs, args.iter().map(OsString::from).collect());
+            let human = run(&["config", "check"]);
+            let status = run(&["config", "check", "--json"]).unwrap();
+            let error = human.unwrap_err();
+            assert_eq!((error.status, status), (1, 1));
+            assert!(error.message.contains(&key));
+            return;
+        }
+        let focus = ("focus_color", "random");
+        let cases = [focus, ("cursor_trail_color", "preset:typo")];
+        let results = cases.map(|(key, value)| {
+            let root = crate::test_support::TempDir::new();
+            let config = format!("[terminal]\n{key} = '{value}'\n");
+            std::fs::write(root.join("config.toml"), config).unwrap();
+            Command::new(env::current_exe().unwrap())
+                .args(["--exact", "cli::tests::config_check_colors"])
+                .args(["--nocapture", "--quiet"])
+                .env("EON_CONFIG_HOME", &*root)
+                .env("EON_TEST_COLOR_KEY", format!("terminal.{key}"))
+                .output()
+                .unwrap()
+        });
+        assert!(results.iter().all(|o| o.status.success()), "{results:?}");
+        for ((key, value), out) in cases.into_iter().zip(results) {
+            let stdout = String::from_utf8(out.stdout).unwrap();
+            let line = stdout.lines().find(|s| s.starts_with('{')).unwrap();
+            let data: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert_eq!(data["valid"], false);
+            assert_eq!(data["error"]["code"], "invalid-configuration");
+            let detail = data["error"]["detail"].as_str().unwrap();
+            assert!(detail.contains(&format!("terminal.{key}")) && detail.contains(value));
+            assert!(detail.contains("custom:#RRGGBB") && detail.contains("preset:NAME"));
+            if key == "cursor_trail_color" {
+                assert!(detail.contains("random"));
+            }
+        }
+    }
+
+    #[test]
     fn launch_capture_parent_environment_is_not_forwarded() {
         if env::var_os("EON_CAPTURE_TEST_CHILD").is_none() {
             let output = Command::new(env::current_exe().unwrap())

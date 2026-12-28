@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon config check` now reports invalid `terminal.focus_color` and
+  `terminal.cursor_trail_color` values before they prevent a window from opening (eon-rhwcn).
 - When the selected window has no supervisor, reads now report
   `supervisor-unavailable` inside Eon and `missing-supervisor` outside Eon,
   both with exit status 4 (`eon-r6ixo`).
