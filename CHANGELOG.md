@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon agent launch --pane` now rejects malformed `--tab` IDs and pane IDs used as `--name` with `--bead` before checking availability or waiting (`eon-zqqp2`).
 - `eon pane send --if-agent` now refuses to send input if reading the agent's
   state takes three seconds or more, even when the reply is already waiting (`eon-u199f`).
 - For archive installs, `eon update` now requires the installation's launcher

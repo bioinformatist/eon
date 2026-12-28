@@ -605,6 +605,58 @@ fn boat_route_is_wired_into_eon_agent() {
 }
 
 #[test]
+fn pane_launch_rejects_invalid_targets_before_admission() {
+    let mut failures = Vec::new();
+    for (target, flag, hint) in [
+        ("--name builder --tab 2", "--tab", "tN"),
+        ("--name builder --tab --window", "--tab", "tN"),
+        ("--name builder --tab --", "--tab", "tN"),
+        ("--bead eon-1 --name p1", "--name", "--bead"),
+        ("--name p1 --bead eon-1", "--name", "--bead"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("b.md"), "work\n").unwrap();
+        fs::write(
+            root.join("override.toml"),
+            r#"
+state_file = 's/a'
+log_file = 's/d'
+[[backends]]
+name = 'g'
+roles = ['implement']
+guard = ['sh', '-c', ': > probed; exit 1']
+allow_unknown_quota = true
+[backends.commands]
+medium = ['true', '{prompt}']
+high = ['true', '{prompt}']
+"#,
+        )
+        .unwrap();
+        let args = format!("launch --pane {target} --json --wait 1s --brief b.md");
+        let out = run(root, &args.split_whitespace().collect::<Vec<_>>());
+        let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap_or_default();
+        let error = &json["error"];
+        let detail = error["detail"].as_str().unwrap_or_default();
+        let probed = root.join("probed").exists();
+        let state = root.join("s").exists();
+        if out.status.code() != Some(2)
+            || error["code"] != "invalid-arguments"
+            || !detail.contains(flag)
+            || !detail.contains(hint)
+            || probed
+            || state
+        {
+            failures.push(format!(
+                "{target}: exit={:?} probed={probed} state={state} {out:?}",
+                out.status.code()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn pane_launch_wires_host_guards_and_shared_ledger() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();

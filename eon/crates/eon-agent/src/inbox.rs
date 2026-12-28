@@ -114,7 +114,7 @@ fn txt(s: &str) -> bool {
 fn abs(p: &Path) -> bool {
     p.is_absolute() && p.to_str().is_some_and(|s| !s.contains('\0'))
 }
-fn pane_ok(p: &str) -> bool {
+pub(crate) fn pane_ok(p: &str) -> bool {
     let bare = p
         .strip_prefix('p')
         .is_some_and(|r| !r.is_empty() && r.bytes().all(|b| b.is_ascii_digit()));

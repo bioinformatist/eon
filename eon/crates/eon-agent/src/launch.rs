@@ -179,6 +179,16 @@ pub fn parse(args: &[String]) -> Result<Options, Failure> {
     Ok(o)
 }
 
+pub(crate) fn target_error(o: &Options, valid_tab: fn(&str) -> bool) -> Option<&'static str> {
+    if o.tab.as_deref().is_some_and(|tab| !valid_tab(tab)) {
+        return Some("launch --tab requires a tab ID of the form tN (for example t2)");
+    }
+    if o.bead.is_some() && o.name.as_deref().is_some_and(|n| !crate::inbox::pane_ok(n)) {
+        return Some("launch --name cannot be a pane ID like p1 with --bead");
+    }
+    None
+}
+
 pub fn ensure_parent(path: &Path) -> std::io::Result<&Path> {
     let parent = path
         .parent()
@@ -995,7 +1005,12 @@ mod tests {
         .unwrap();
         assert!(p.pane && p.json && p.bead.as_deref() == Some("eon-4q2ww"));
         let p = parse(&sp("--pane --name n --tab t1 t")).unwrap();
+        assert_eq!(target_error(&p, |tab| tab == "t1"), None);
         assert_eq!((p.tab.as_deref(), p.project), (Some("t1"), None));
+        for args in ["--pane --name p1 t", "--pane --name p1x --bead eon-1 t"] {
+            let p = parse(&sp(args)).unwrap();
+            assert_eq!(target_error(&p, |_| true), None);
+        }
         assert!(
             parse(&sp(
                 "--_pane-config /c --_pane-base /b --_pane-outcome /o t"

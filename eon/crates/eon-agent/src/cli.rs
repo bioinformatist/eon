@@ -28,6 +28,8 @@ pub struct Host<'a> {
     pub proc_root: &'a Path,
     /// Path to the `eon` executable for `launch --pane`; `None` for standalone `rota`.
     pub eon: Option<PathBuf>,
+    /// Tab ID syntax for pane launches; standalone rota has no pane targets.
+    pub valid_tab: Option<fn(&str) -> bool>,
     /// A line `--help` prints after usage, such as the host's stability tier; `None` for `rota`.
     pub notice: Option<&'a str>,
 }
@@ -46,6 +48,7 @@ impl<'a> Host<'a> {
             route: None,
             proc_root: Path::new("/proc"),
             eon: None,
+            valid_tab: None,
             notice: None,
         }
     }
@@ -233,6 +236,16 @@ fn run(
     }
     if args.first().is_some_and(|s| s == "launch") {
         let options = launch::parse(&args[1..])?;
+        if let Some(valid_tab) = host.valid_tab
+            && let Some(detail) = launch::target_error(&options, valid_tab)
+        {
+            if options.json {
+                let v = serde_json::json!({"error":{"code":"invalid-arguments","detail":detail}});
+                write_json(&v);
+                return Ok(2);
+            }
+            return Err((2, detail.into()));
+        }
         let load_launch = || load_for_launch(&options, host);
         let result = launch::run(&options, host, &load_launch).map(|()| 0);
         if options.popup

@@ -7,7 +7,7 @@
 # What failure looks like in Eon:
 #   1. Live terminals killed (rule 4): R10, R22*
 #   2. Contract drift (rule 1): R19 (also class = "contract-drift": R39)
-#   3. Companion code left behind: R02, R05, R12* (also class = "companion-code": R04, R33, R34, R37, R42, R43, R47, R48, R49, R51)
+#   3. Companion code left behind: R02, R05, R12* (also class = "companion-code": R04, R33, R34, R37, R42, R43, R47, R48, R49, R51, R52)
 #   4. False success: R11
 #   5. macOS portability visible in the diff: R06, R14, R16, R18* (also class = "macos-portability": R31, R36, R40, R41, R45, R46)
 #   6. Racy or load-bound tests: R15, R21*, R27*, R28* (also class = "racy-test": R20, R29, R30, R44, R50)
@@ -767,6 +767,27 @@ mechanism = [
 [[case.expect]]
 file = "runtime/crates/eon-runtime/src/managed_environment.rs"
 lines = [3091, 3106]
+
+# REVIEW.md: Companion code left behind (untagged; class = "companion-code"; the new flag came without the check of its value)
+[[case]]
+id = "R52"
+kind = "fix-forward"
+commit = "33327877207eaa20b7da4d67b940a08e0cbc15f1"
+# Placeholder null SHA because R52 lands in the eon-zqqp2 fix commit itself.
+fixed_by = "0000000000000000000000000000000000000000"
+class = "companion-code"
+tier = "high"
+summary = "eon agent launch --pane got a --tab flag that takes any text. The form tN is checked only by eon pane create at the very end, after the start lock, the backend checks and the whole --wait. A wrong value such as --tab 2 can wait ten minutes and end with 75, which means try again, although it can never work."
+evidence = "At 33327877, eon/crates/eon-agent/src/launch.rs:94-97 stores the value of --tab unchecked and :147 only requires --pane. The other launch flags are checked in parse. Found by a check of the v0.2.0 to v0.2.1 changes. Fixed in eon-zqqp2 by a check of the ID right after parse, before the config is loaded."
+mechanism = [
+    ["--tab", "tab id", "tab value", "o.tab"],
+    ["not validated", "unvalidated", "unchecked", "no validation", "never validated", "any text", "any string", "arbitrary", "without checking", "without validating", "malformed", "invalid tab"],
+    ["--wait", "after the wait", "after admission", "before admission", "after the probes", "too late", "only when", "only at", "75", "retry"],
+]
+
+[[case.expect]]
+file = "eon/crates/eon-agent/src/launch.rs"
+lines = [94, 97]
 
 # Exact Darwin levels and legs for the whole first-parent diff.
 [[darwin]]

@@ -71,6 +71,7 @@ fn main() -> ExitCode {
             route: Some(&eon_boat::Boat::EON),
             proc_root: std::path::Path::new("/proc"),
             eon: std::env::current_exe().ok(),
+            valid_tab: Some(|tab| eon_workspace_protocol::ids::local_id(tab, "t")),
             notice: Some(concat!(
                 "Status: Linux preview; commands, flags, output and agent.toml keys may change ",
                 "in any release. launch --pane and Boat slot routing are experimental."
