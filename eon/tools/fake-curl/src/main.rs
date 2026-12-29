@@ -152,6 +152,9 @@ fn log(net: &Path, url: &str, status: &str) -> Result<(), Exit> {
 /// Answers `args` from `net`, writing a body without `--output` and the
 /// status line to `stdout`.
 fn run(args: &[String], net: Option<OsString>, stdout: &mut dyn Write) -> Result<(), Exit> {
+    if args == ["--disable", "--version"] {
+        return Ok(());
+    }
     let request = parse(args)?;
     let net = PathBuf::from(net.ok_or_else(|| usage(format!("{NET} is unset")))?);
     let body = route(&net, &request.url)?;
@@ -320,6 +323,16 @@ mod tests {
             "--url",
             url,
         ]
+    }
+
+    #[test]
+    fn installer_probe_is_local_and_exact() {
+        let net = Net::new("probe");
+        assert_eq!(net.run(&["--disable", "--version"]).0, Ok(()));
+        for args in [&["--version"][..], &["--disable", "--version", SUMS]] {
+            assert_eq!(net.run(args).0.unwrap_err().0, USAGE);
+        }
+        assert!(net.log().is_empty());
     }
 
     #[test]

@@ -61,6 +61,8 @@ fn missing_and_old_ssh_keygen_report_the_host_requirement_before_download() {
         "printf '%s\\n' 'Unsupported operation for -Y: \"match-principals\"' >&2\nexit 1\n",
     );
     assert!(run().contains("this ssh-keygen is too old (needs OpenSSH 8.9+)"));
+    script(&temp.path().join("ssh-keygen"), "exit 0");
+    assert!(run().contains("curl"));
 }
 
 #[test]
@@ -72,7 +74,8 @@ fn a_signer_record_swapped_during_the_download_authorizes_nothing() {
     // The fake curl swaps the record, between the installer's check and its use.
     script(
         &root.join("curl"),
-        r#"for arg; do
+        r#"[ "$2" = --version ] && exit 0
+for arg; do
   [ "$last" = --output ] && out=$arg
   last=$arg
 done
@@ -135,5 +138,201 @@ ssh-keygen -q -Y sign -f {key} -n eon-bundle SHA256SUMS"
     assert!(
         downloads.trim().ends_with("700"),
         "the copy must stay private: {downloads}"
+    );
+}
+
+#[test]
+fn install_checks_the_host_before_fetching_and_reuses_a_signed_version() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let archive = "eon-0.2.1-x86_64-linux.tar.zst";
+    let url = format!("https://proof.invalid/{archive}");
+    let damaged = zstd::stream::encode_all(&b"broken tar"[..], 1).unwrap();
+    fs::write(root.join(archive), damaged).unwrap();
+    let prefix = root.join("prefix");
+    let requests = root.join("requests");
+    let setup = format!(
+        r#"
+        for tool in ssh-keygen cat; do ln -s "$(command -v "$tool")" "$tool"; done
+        ssh-keygen -q -t ed25519 -N '' -f key
+        echo "eon-release $(cat key.pub)" > signers
+        chmod 600 signers
+        sha256sum {archive} > SHA256SUMS
+        ssh-keygen -q -Y sign -f key -n eon-bundle SHA256SUMS
+        mkdir -m700 prefix
+    "#
+    );
+    assert!(
+        Command::new("sh")
+            .current_dir(root)
+            .args(["-ec", &setup])
+            .status()
+            .unwrap()
+            .success()
+    );
+    script(
+        &root.join("curl"),
+        r#"
+        [ "$2" = --version ] && exit 0
+        for arg; do [ "$last" = --output ] && out=$arg; last=$arg; done
+        echo "${last##*/}" >> requests
+        [ -f full ] && exit 23
+        cat "${last##*/}" > "$out"
+    "#,
+    );
+    let mut wrong = Vec::new();
+    let mut check = |code, text: &str, expected: &str| {
+        fs::write(&requests, "").unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_eon-install"))
+            .current_dir(root)
+            .env("PATH", root)
+            .env("TMPDIR", root)
+            .args(["install", &url, "--signers"])
+            .arg(root.join("signers"))
+            .arg("--prefix")
+            .arg(&prefix)
+            .output()
+            .unwrap();
+        let got = fs::read_to_string(&requests).unwrap();
+        let err = String::from_utf8(output.stderr).unwrap();
+        if output.status.code() != Some(code)
+            || !err.contains(text)
+            || got != expected
+            || (code == 11 && !err.contains("rollback"))
+        {
+            wrong.push(format!(
+                "{text} got {:?}, {err}, requests {got:?}",
+                output.status
+            ));
+        }
+    };
+    check(1, "timeout", "");
+    script(&root.join("timeout"), "exit 125");
+    check(1, "timeout", "");
+    script(&root.join("timeout"), r#"shift 2; "$@""#);
+    check(1, "not owned", "");
+    let marker = prefix.join(".eon-install");
+    fs::write(&marker, "eon-install-v1\n").unwrap();
+    let lock = fs::File::open(marker).unwrap();
+    lock.try_lock().unwrap();
+    check(12, "busy", "");
+    drop(lock);
+    let bin = prefix.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(bin.join("eon"), "").unwrap();
+    check(1, "unrelated", "");
+    fs::remove_file(bin.join("eon")).unwrap();
+    fs::write(root.join("full"), "").unwrap();
+    check(13, "TMPDIR", "SHA256SUMS\n");
+    fs::remove_file(root.join("full")).unwrap();
+    let hash = &fs::read_to_string(root.join("SHA256SUMS")).unwrap()[..64];
+    let old = "b".repeat(64);
+    let programs = [
+        "bin/eon-venus",
+        "bin/.eon-venus-wrapped",
+        "bin/eon-orbit",
+        "libexec/eon-orbit/eon-orbit-worker",
+    ];
+    let versions = prefix.join("versions");
+    for digest in [hash, &old] {
+        let version = versions.join(digest);
+        let package = version.join("nix/store/fixture");
+        fs::create_dir_all(package.join("bin")).unwrap();
+        fs::create_dir_all(package.join("libexec/eon-orbit")).unwrap();
+        fs::set_permissions(&version, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(version.join("closure-paths.txt"), "/nix/store/fixture\n").unwrap();
+        let source = format!("https://github.com/eonterm/eon/releases/download/v0.2.1/{archive}");
+        let receipt = format!("eon-install-v1\n{digest}\n{source}\n");
+        fs::write(version.join(".eon-source"), receipt).unwrap();
+        script(
+            &version.join("launcher"),
+            "echo checked > smoke; echo eon 0.2.1 fixture",
+        );
+        std::os::unix::fs::symlink("launcher", version.join("eon")).unwrap();
+        for name in programs {
+            fs::copy(version.join("launcher"), package.join(name)).unwrap();
+        }
+    }
+    let current = prefix.join("current");
+    let selected = Path::new("versions").join(&old);
+    let rollback = || {
+        let status = Command::new(env!("CARGO_BIN_EXE_eon-install"))
+            .current_dir(root)
+            .env("PATH", root)
+            .args(["rollback", &old, "--prefix"])
+            .arg(&prefix)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(fs::read_link(&current).unwrap(), selected);
+        fs::remove_file(root.join("smoke")).unwrap();
+    };
+    rollback();
+    let target = versions.join(hash);
+    let receipt = target.join(".eon-source");
+    let sums = "SHA256SUMS\nSHA256SUMS.sig\n";
+    let retained = root.join("retained");
+    fs::rename(&target, &retained).unwrap();
+    check(10, "", &format!("{sums}{archive}\n"));
+    assert_eq!(fs::read_link(&current).unwrap(), selected);
+    fs::rename(retained, &target).unwrap();
+    let before = fs::read(&receipt).unwrap();
+    let mut changed = Vec::new();
+    let mut refuse = |code, name: &str| {
+        let previous = fs::read(&receipt).unwrap();
+        check(code, name, sums);
+        if fs::read(&receipt).unwrap() != previous
+            || fs::read_link(&current).unwrap() != selected
+            || root.join("smoke").exists()
+        {
+            changed.push(name.to_owned());
+        }
+        rollback();
+    };
+    let extra = format!("{url}\nextra\n");
+    for suffix in ["", "old\n", &extra] {
+        let bad = format!("eon-install-v1\n{hash}\n{suffix}");
+        fs::write(&receipt, &bad).unwrap();
+        refuse(1, "receipt");
+    }
+    fs::write(&receipt, &before).unwrap();
+    let package = target.join("nix/store/fixture");
+    let venus = package.join("bin/eon-venus");
+    fs::set_permissions(&venus, fs::Permissions::from_mode(0o455)).unwrap();
+    refuse(11, "eon-venus");
+    fs::set_permissions(venus, fs::Permissions::from_mode(0o700)).unwrap();
+    for name in programs {
+        let path = package.join(name);
+        fs::remove_file(&path).unwrap();
+        refuse(11, name.rsplit('/').next().unwrap());
+        fs::copy(target.join("launcher"), path).unwrap();
+    }
+    let refreshed = format!("eon-install-v1\n{hash}\n{url}\n");
+    for path in ["eon/", "eon/.", "eon/v0.2.0"] {
+        let source = format!("https://mirror.invalid/{path}/{archive}");
+        fs::write(&receipt, format!("eon-install-v1\n{hash}\n{source}\n")).unwrap();
+        check(0, "", sums);
+        if fs::read_to_string(&receipt).unwrap() != refreshed
+            || fs::read_link(&current).unwrap() != Path::new("versions").join(hash)
+            || !root.join("smoke").exists()
+        {
+            changed.push(source);
+        }
+        rollback();
+    }
+    fs::write(&receipt, before).unwrap();
+    check(0, "", sums);
+    assert_eq!(
+        fs::read_link(current).unwrap(),
+        Path::new("versions").join(hash)
+    );
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert!(changed.is_empty(), "unexpected changes for {changed:?}");
+    assert!(root.join("smoke").exists());
+    assert!(
+        fs::read_to_string(receipt)
+            .unwrap()
+            .ends_with(&format!("{url}\n"))
     );
 }

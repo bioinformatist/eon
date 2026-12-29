@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Reinstalling a retained Linux version now keeps the previous selection if a required Venus or Orbit program is missing or lacks owner execute permission (eon-s6xlv).
+- The Linux installer checks tools and the prefix before downloading, skips the archive for a retained version and reports storage failures separately from verification failures (eon-vdflb).
 - On Linux, rota can now release a slot even when a full terminal cuts off
   the warning that a process survived KILL (eon-f396u).
 - Heavy jobs now use the queue’s command matching and resolved paths for memory

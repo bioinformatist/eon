@@ -67,6 +67,18 @@ fn normal(path: &Path) -> bool {
 }
 
 fn extract(reader: impl Read, destination: &Path, root: &str) -> io::Result<()> {
+    unpack(reader, destination, root).map_err(|error| {
+        let reason = match error.kind() {
+            io::ErrorKind::StorageFull => "disk full",
+            io::ErrorKind::QuotaExceeded => "quota exceeded",
+            _ => return error,
+        };
+        let message = format!("{reason} while unpacking in {}", destination.display());
+        failure(1, invalid(message))
+    })
+}
+
+fn unpack(reader: impl Read, destination: &Path, root: &str) -> io::Result<()> {
     let mut archive = tar::Archive::new(reader);
     let mut paths = HashSet::new();
     for entry in archive.entries()? {
@@ -260,7 +272,7 @@ fn entrypoint(root: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn version(prefix: &Path, hash: &str) -> io::Result<PathBuf> {
+fn version(prefix: &Path, hash: &str, reinstall: bool) -> io::Result<PathBuf> {
     if !digest_valid(hash) {
         return Err(invalid("version must be a lowercase SHA-256 digest"));
     }
@@ -268,7 +280,14 @@ fn version(prefix: &Path, hash: &str) -> io::Result<PathBuf> {
     private_directory(&path)?;
     let receipt = path.join(".eon-source");
     if !fs::symlink_metadata(&receipt)?.is_file()
-        || !fs::read_to_string(receipt)?.starts_with(&format!("{MARKER}{hash}\n"))
+        || !fs::read_to_string(receipt)?
+            .strip_prefix(&format!("{MARKER}{hash}\n"))
+            .is_some_and(|source| {
+                !reinstall
+                    || source
+                        .strip_suffix('\n')
+                        .is_some_and(|url| url.starts_with("https://") && !url.contains('\n'))
+            })
     {
         return Err(invalid("version lacks its installer receipt"));
     }
@@ -276,18 +295,24 @@ fn version(prefix: &Path, hash: &str) -> io::Result<PathBuf> {
     Ok(path)
 }
 
-fn smoke(root: &Path, expected: Option<&str>) -> io::Result<()> {
+fn timeout() -> Command {
     // timeout owns a separate group so a hung wrapper cannot leave its child running.
     let mut command = Command::new("timeout");
     // The update helper owns cancellation of this entire group, including preflight.
     if env::var_os("EON_INSTALLER_FOREGROUND_CHECK").as_deref() == Some(std::ffi::OsStr::new("1")) {
         command.arg("--foreground");
     }
+    command
+        .arg("--signal=KILL")
+        .arg(format!("{}s", SMOKE_LIMIT.as_secs()));
+    command
+}
+
+fn smoke(root: &Path, expected: Option<&str>) -> io::Result<()> {
+    let mut command = timeout();
     let (mut output, writer) = UnixStream::pair().map_err(|error| failure(11, error))?;
     let deadline = Instant::now() + SMOKE_LIMIT;
     let mut child = command
-        .arg("--signal=KILL")
-        .arg(format!("{}s", SMOKE_LIMIT.as_secs()))
         .arg(root.join("eon"))
         .arg("versions")
         .stdin(Stdio::null())
@@ -343,10 +368,49 @@ fn smoke(root: &Path, expected: Option<&str>) -> io::Result<()> {
     Ok(())
 }
 
+// The launcher can print versions even if the programs it would launch are gone.
+fn retained_programs(root: &Path) -> io::Result<()> {
+    let list = root.join("closure-paths.txt");
+    if !fs::symlink_metadata(&list).is_ok_and(|file| file.is_file()) {
+        return Err(invalid("expected a regular closure-paths.txt"));
+    }
+    let paths = fs::read_to_string(list)?;
+    let packages = paths.lines().filter_map(|path| {
+        let relative = Path::new(path).strip_prefix("/").ok()?;
+        normal(relative).then(|| root.join(relative))
+    });
+    let owner = fs::metadata(root)?.uid();
+    let executable = |path: PathBuf| {
+        fs::symlink_metadata(path)
+            .is_ok_and(|file| file.is_file() && file.uid() == owner && file.mode() & 0o100 != 0)
+    };
+    let missing = |name: &str| {
+        invalid(format!(
+            "retained version lacks executable {name}. Use eon-install rollback with the digest of an intact version and the same --prefix"
+        ))
+    };
+    for (program, companion) in [
+        ("bin/eon-orbit", "libexec/eon-orbit/eon-orbit-worker"),
+        ("bin/eon-venus", "bin/.eon-venus-wrapped"),
+    ] {
+        let package = packages
+            .clone()
+            .find(|dir| executable(dir.join(program)))
+            .ok_or_else(|| missing(program))?;
+        if !executable(package.join(companion)) {
+            return Err(missing(companion));
+        }
+    }
+    Ok(())
+}
+
 fn select(prefix: &Path, hash: &str, expected: Option<&str>, url: Option<&str>) -> io::Result<()> {
     selected(prefix)?;
     let has_bin = bin_owned(prefix)?;
-    let target = version(prefix, hash)?;
+    let target = version(prefix, hash, url.is_some())?;
+    if url.is_some() {
+        retained_programs(&target).map_err(|error| failure(11, error))?;
+    }
     smoke(&target, expected)?;
     if let Some(url) = url {
         let mut receipt = tempfile::Builder::new()
@@ -418,6 +482,12 @@ fn download(url: &str, destination: &Path) -> io::Result<()> {
     let status = download_command(url, destination).status()?;
     if status.success() {
         Ok(())
+    } else if status.code() == Some(23) {
+        let message = format!(
+            "curl could not write {}. Check free space and permissions in TMPDIR",
+            destination.display()
+        );
+        Err(failure(13, invalid(message)))
     } else {
         Err(failure(13, invalid(format!("download failed: {url}"))))
     }
@@ -496,6 +566,14 @@ fn open_record(path: &Path) -> Option<(File, fs::Metadata)> {
     metadata.is_file().then_some((file, metadata))
 }
 
+fn exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn install(prefix: &Path, url: &str, signers: &Path, dry_run: bool) -> io::Result<()> {
     let (base, filename, root, expected) = release(url)?;
     let invalid_signers = || {
@@ -553,6 +631,26 @@ fn install(prefix: &Path, url: &str, signers: &Path, dry_run: bool) -> io::Resul
     if !parsed.status.success() {
         return Err(invalid_signers());
     }
+    let probe = |cmd: &mut Command| {
+        cmd.args(["--disable", "--version"])
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    if !probe(&mut Command::new("curl")) {
+        return Err(invalid("cannot run curl --version"));
+    }
+    if !dry_run && !probe(timeout().arg("curl")) {
+        return Err(invalid("cannot run GNU coreutils timeout"));
+    }
+    let lock_prefix = |create| -> io::Result<File> {
+        let lock = prefix_lock(prefix, create)?;
+        selected(prefix)?;
+        bin_owned(prefix)?;
+        Ok(lock)
+    };
+    let lock = (!dry_run && exists(prefix)?)
+        .then(|| lock_prefix(false))
+        .transpose()?;
     for name in ["SHA256SUMS", "SHA256SUMS.sig"] {
         download(&format!("{base}/{name}"), &downloads.path().join(name))?;
     }
@@ -568,7 +666,11 @@ fn install(prefix: &Path, url: &str, signers: &Path, dry_run: bool) -> io::Resul
         if !status.success() {
             return Err(invalid("release signature verification failed"));
         }
-        let hash = checksum(&fs::read_to_string(sums)?, filename)?;
+        checksum(&fs::read_to_string(sums)?, filename)
+    })()
+    .map_err(|error| failure(10, error))?;
+    let target = prefix.join("versions").join(&hash);
+    if lock.is_none() || !exists(&target)? {
         let archive = downloads.path().join(filename);
         download(url, &archive)?;
         let mut digest = Sha256::new();
@@ -588,11 +690,9 @@ fn install(prefix: &Path, url: &str, signers: &Path, dry_run: bool) -> io::Resul
             .collect::<String>()
             != hash
         {
-            return Err(invalid("archive SHA-256 mismatch"));
+            return Err(failure(10, invalid("archive SHA-256 mismatch")));
         }
-        Ok(hash)
-    })()
-    .map_err(|error| failure(10, error))?;
+    }
     if dry_run {
         println!(
             "Verified {hash}; would install and select under {}",
@@ -600,15 +700,11 @@ fn install(prefix: &Path, url: &str, signers: &Path, dry_run: bool) -> io::Resul
         );
         return Ok(());
     }
-    let _lock = prefix_lock(prefix, true)?;
-    selected(prefix)?;
-    bin_owned(prefix)?;
-    let target = prefix.join("versions").join(&hash);
-    let present = match fs::symlink_metadata(&target) {
-        Ok(_) => true,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
-        Err(error) => return Err(error),
+    let _lock = match lock {
+        Some(lock) => lock,
+        None => lock_prefix(true)?,
     };
+    let present = exists(&target)?;
     if !present {
         let staging = tempfile::Builder::new()
             .prefix(".eon-stage-")

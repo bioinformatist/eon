@@ -19,6 +19,39 @@ fn archive(entries: &[(&str, tar::EntryType, &str)]) -> Vec<u8> {
 }
 
 #[test]
+fn extraction_names_storage_failures() {
+    struct Failed(io::ErrorKind);
+    impl Read for Failed {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(self.0.into())
+        }
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let prefix = temp.path();
+    let current = prefix.join("current");
+    let old = Path::new("versions/old");
+    symlink(old, &current).unwrap();
+    let mut header = tar::Header::new_gnu();
+    header.set_path("bundle/file").unwrap();
+    header.set_mode(0o600);
+    header.set_size(1);
+    header.set_cksum();
+    for (kind, reason) in [
+        (io::ErrorKind::StorageFull, "disk full"),
+        (io::ErrorKind::QuotaExceeded, "quota exceeded"),
+    ] {
+        let stage = tempfile::tempdir_in(prefix).unwrap();
+        let input = header.as_bytes().as_slice().chain(Failed(kind));
+        let error = extract(input, stage.path(), "bundle").unwrap_err();
+        let result = error.get_ref().unwrap().downcast_ref::<Failure>().unwrap();
+        assert_eq!(result.status, 1, "{result}");
+        assert!(result.to_string().contains(reason), "{result}");
+        assert!(result.to_string().contains(prefix.to_str().unwrap()));
+        assert_eq!(fs::read_link(&current).unwrap(), old);
+    }
+}
+
+#[test]
 fn archive_requires_version() {
     let temp = tempfile::tempdir().unwrap();
     let prefix = temp.path().join("prefix");
@@ -183,6 +216,15 @@ fn fixture_version(prefix: &Path, hash: &str) -> PathBuf {
             .arg(root.join("nix/eon")),
     );
     symlink("nix/eon", root.join("eon")).unwrap();
+    fs::write(root.join("closure-paths.txt"), "/nix/fixture\n").unwrap();
+    let bin = root.join("nix/fixture/bin");
+    fs::create_dir_all(&bin).unwrap();
+    for name in ["eon-orbit", "eon-venus", ".eon-venus-wrapped"] {
+        fs::hard_link(root.join("nix/eon"), bin.join(name)).unwrap();
+    }
+    let worker = root.join("nix/fixture/libexec/eon-orbit/eon-orbit-worker");
+    fs::create_dir_all(worker.parent().unwrap()).unwrap();
+    fs::hard_link(root.join("nix/eon"), worker).unwrap();
     fs::write(
         root.join(".eon-source"),
         format!("{MARKER}{hash}\nhttps://proof.invalid/rc/eon-0.1.21-x86_64-linux.tar.zst\n"),
@@ -215,7 +257,7 @@ fn selection_and_removal_preserve_payloads_and_unrelated_files() {
         Path::new("/unrelated/eon")
     );
     assert!(selected(&prefix).unwrap().is_none());
-    assert!(version(&prefix, &a).is_ok() && version(&prefix, &b).is_ok());
+    assert!(version(&prefix, &a, false).is_ok() && version(&prefix, &b, false).is_ok());
     assert_eq!(
         fs::read_to_string(temp.path().join("user-config")).unwrap(),
         "keep"

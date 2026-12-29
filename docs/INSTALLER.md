@@ -84,9 +84,35 @@ network access, and the installer does not run it. To inspect before
 installing, read the source in `installer/src/`; run the downloaded
 installer's `--help` only after both checks pass.
 
-Dry-run downloads and verifies the signed checksum and archive bytes without
-changing the installation prefix. Actual installation additionally validates
-extraction and runs the packaged `eon versions` before selecting the version.
+The v0.2.0 installer used above and the v0.2.1 installer download the archive
+before locking the prefix, even on reinstall. They do not check retained
+Venus and Orbit executables or distinguish a full disk from a damaged archive
+when unpacking.
+
+**Installers newer than v0.2.1** check `curl` before downloading. A real
+install also checks `timeout`, locks an existing prefix and checks its
+ownership and selectors.
+Another install using that prefix gets a busy error immediately. A new prefix
+is created only after archive verification.
+
+If the signed checksum names a retained version, the installer skips the
+archive download and checks the receipt and the Eon launcher. In the Venus
+and Orbit packages, it also checks `bin/eon-venus`,
+`bin/.eon-venus-wrapped`, `bin/eon-orbit` and
+`libexec/eon-orbit/eon-orbit-worker`. The installer keeps the previous
+selection if the receipt is incomplete or any of these four files is missing,
+belongs to another user or lacks owner execute permission. Use
+`eon-install rollback` with an intact version's digest and the same prefix.
+For a new version the installer downloads, verifies and extracts the archive.
+Both paths run the packaged `eon versions` before selection.
+A dry run always downloads and verifies the signed checksum
+and archive bytes without touching the prefix or requiring `timeout`.
+
+If curl cannot write a download, check space and permissions in the temporary
+directory or set `TMPDIR` to another directory. Running out of space or quota
+while unpacking under the prefix exits 1 with installers newer than v0.2.1
+and leaves the selection unchanged.
+
 Both `eon-install` and `eon update` run curl under one HTTPS policy.
 `--disable` comes first, where curl honours it to ignore curlrc, `--globoff`
 disables URL globbing, `--proto =https` and `--proto-redir =https` restrict
