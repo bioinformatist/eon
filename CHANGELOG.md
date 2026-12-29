@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Venus can recover missing pictures again after a successful upload and takes one picture at a time during bursts (`eon-cxpav`).
+- Screen readers can use unchanged tabs, sidebar rows and pane buttons during terminal output and hear the zoomed pane's name (`eon-5f9bo`).
 - Detach and New Window work in the unlocked attention inbox, and Home returns
   to the top even immediately after moving down the list (`eon-9r9zn`).
 - Wheel and touchpad scrolling stops after a paste or a return to live output,

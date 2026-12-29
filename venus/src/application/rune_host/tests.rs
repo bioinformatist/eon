@@ -1534,6 +1534,64 @@ fn equal_window_events_leave_refresh_and_pending_close_alone() {
 }
 
 #[test]
+fn output_preserves_accessible_tab_focus() {
+    check_tab_focus_during_output(false);
+}
+
+#[test]
+fn a_presented_title_change_preserves_accessible_tab_focus() {
+    check_tab_focus_during_output(true);
+}
+
+fn check_tab_focus_during_output(present_title: bool) {
+    let mut rig = HeadingRig::new(busy_host(|| {}));
+    let (transport, queued) = WorkspaceTransport::capture();
+    rig.rt.state.app.workspace_transport = Some(transport);
+    let _link = activate_a11y(&mut rig.rt);
+    show_tab(&mut rig, 1, "t1", 4);
+    if present_title {
+        let app = &mut rig.rt.state.app;
+        app.terminal.transport = None;
+        app.terminal.model = SessionModel::new();
+        app.handle_transport(TransportEvent::Server(ServerMessage::Attached));
+        let win = app.window.as_ref().unwrap();
+        let g = surface_size(win.grid_screen().unwrap(), win.renderer.metrics()).unwrap();
+        for (revision, title) in [(1, "first"), (2, "second")] {
+            let mut frame = text_frame(title, "line", (g.cols, g.rows));
+            frame.revision = revision;
+            let message = ServerMessage::Frame(Box::new(frame));
+            rig.rt
+                .state
+                .app
+                .handle_transport(TransportEvent::Server(message));
+            if revision == 1 {
+                rig.settle();
+            } else {
+                rig.frame();
+            }
+        }
+        assert_eq!(rig.rt.state.app.presented_revision(), Some(2));
+    }
+    let tree = rig.rt.accessibility_tree();
+    let (_, tab) = tree
+        .nodes
+        .iter()
+        .find(|(_, node)| node.role() == accesskit::Role::Tab)
+        .unwrap();
+    assert!(
+        rig.rt
+            .accessibility_action(tab.author_id().unwrap(), accesskit::Action::Focus, None)
+    );
+    if !present_title {
+        rig.rt.state.app.presentation.content_changed();
+    }
+    rig.frame();
+    assert_eq!(rig.rt.state.app.workspace_focus, WorkspaceFocus::Tabs);
+    let focus = WorkspaceAction::Workspace(CommonAction::FocusId("t1".into()));
+    assert_eq!(queued.try_recv().unwrap().0, Outgoing::Action(focus));
+}
+
+#[test]
 fn a_warm_workspace_is_reused_until_native_geometry_changes() {
     let mut host = busy_host(|| {});
     let before = host.app.workspace_scene().unwrap();
@@ -1581,9 +1639,9 @@ fn a_warm_workspace_is_reused_until_native_geometry_changes() {
             .then_some(node.author_id()?.to_owned())
         })
         .unwrap();
-    let repaint: fn(&mut Host) = |host| host.app.presentation.content_changed();
+    let rebuild: fn(&mut Host) = |host| rebuild_workspace(&mut host.app, true);
     for (change, retains_tabs) in [
-        (repaint, true),
+        (rebuild, true),
         (|host| host.app.set_attention_inbox(true), true),
         (|host| host.app.presentation.unpublish(), false),
         (
@@ -5471,7 +5529,8 @@ fn partitioned_workspace_pixels_match_the_full_venus_painter() {
                     parent
                         .upload_image(resource.clone(), &Default::default())
                         .unwrap();
-                    host.app.apply_image_effect(ModelEffect::Resource(resource));
+                    host.app
+                        .apply_image_effect(slot.column, ModelEffect::Resource(resource));
                 }
             }
         }
@@ -5554,12 +5613,65 @@ fn partitioned_workspace_pixels_match_the_full_venus_painter() {
 }
 
 #[test]
+fn hidden_window_handles_successive_images_and_drops_a_malformed_stream() {
+    let mut host = host(&["orbit.sock"], "stdin-ready-focus-v2", || {});
+    host.apply_geometry(FULL);
+    host.app.window_occluded = true;
+    let size = grid_at(&host, FULL);
+    let peer = Peer::new(&mut host, "bad-chunk");
+    let stream = peer.orbit.accept();
+    let mut next = grid_fixture(4, size);
+    next.pop();
+    for message in &mut next {
+        match message {
+            ServerMessage::ResourceAnnounce(a) => a.resource += 1,
+            ServerMessage::ResourceChunk(c) => c.resource += 1,
+            _ => unreachable!(),
+        }
+    }
+    let duplicate = next.last().unwrap().clone();
+    let resident = |host: &Host| host.app.window.as_ref().unwrap().renderer.image_resident();
+    // The next chunk can exceed the socket buffer while admission waits for dispatch.
+    std::thread::scope(|scope| {
+        let burst = grid_fixture(0, size)
+            .into_iter()
+            .chain(grid_fixture(4, size))
+            .chain(next);
+        let mut writer = &stream;
+        scope.spawn(move || {
+            for message in burst {
+                writer
+                    .write_all(&session::encode_server_message(&message).unwrap())
+                    .unwrap();
+            }
+        });
+        peer.send(&stream, &mut host, [], |host| resident(host) > 64 * 64 * 4);
+    });
+    peer.send(&stream, &mut host, [duplicate], |host| {
+        host.app.terminal.transport.is_none()
+    });
+    assert_eq!(resident(&host), 0);
+    assert!(host.app.terminal.model.is_terminal());
+    assert!(host.app.terminal.orbit_retry.deadline.is_none());
+}
+
+#[test]
 fn refused_image_reattach_presents_only_the_new_attachment_on_the_same_renderer() {
+    check_image_recovery(true);
+}
+
+#[test]
+fn recovery_between_redraws_earns_a_new_attempt() {
+    check_image_recovery(false);
+}
+
+fn check_image_recovery(present_recovery: bool) {
     let mut host = host(&["orbit.sock"], "stdin-ready-focus-v2", || {});
     let slot = SlotGeometry::new([0.0, 0.0, 1280.0, 800.0], 1.0);
     host.apply_geometry(FULL);
     let size = grid_at(&host, FULL);
-    let peer = Peer::new(&mut host, "resync");
+    let name = if present_recovery { "resync" } else { "nodraw" };
+    let peer = Peer::new(&mut host, name);
     let first = peer.orbit.accept();
 
     let mut upload = grid_fixture(4, size);
@@ -5679,20 +5791,24 @@ fn refused_image_reattach_presents_only_the_new_attachment_on_the_same_renderer(
             .chain([ServerMessage::Frame(image_frame.clone())]),
         at_revision(7),
     );
-    let fresh = prepare(&mut host);
-    present_at(&mut host, slot, fresh);
-    assert_eq!(host.app.presented_revision(), Some(7));
+    if present_recovery {
+        let fresh = prepare(&mut host);
+        present_at(&mut host, slot, fresh);
+        assert_eq!(host.app.presented_revision(), Some(7));
+    }
     let replacement = host.app.terminal.model.scene().unwrap().graphics.clone();
     let current_renderer = &mut host.app.window.as_mut().unwrap().renderer;
     assert_eq!(current_renderer as *const Renderer, renderer);
     assert_eq!(current_renderer.image_resident(), budget);
     assert!(!current_renderer.test_image_marker(&replacement));
 
-    // Refuse a second resource while the replacement is still referenced. When
-    // the frame switches to it, the same target sizes and residency spend no further reattach.
+    // A new refusal after a confirmed upload gets its own attempt at the same sizes.
     for message in &mut upload {
         match message {
-            ServerMessage::ResourceAnnounce(message) => message.resource += 1,
+            ServerMessage::ResourceAnnounce(message) => {
+                message.resource += 1;
+                message.generation += 1;
+            }
             ServerMessage::ResourceChunk(message) => message.resource += 1,
             _ => unreachable!(),
         }
@@ -5703,16 +5819,67 @@ fn refused_image_reattach_presents_only_the_new_attachment_on_the_same_renderer(
         &second,
         &mut host,
         upload
-            .into_iter()
-            .chain([ServerMessage::Frame(image_frame)]),
+            .iter()
+            .cloned()
+            .chain([ServerMessage::Frame(image_frame.clone())]),
         at_revision(8),
     );
-    for _ in 0..2 {
-        assert_eq!(prepare(&mut host).revision, Some(8));
-        assert_eq!(
-            host.app.terminal.model.image_attachment(),
-            Some(pending.attachment)
-        );
+    assert_eq!(prepare(&mut host).revision, None);
+    let third = peer.orbit.accept();
+    // A different successful upload cannot renew the attempt for a still pending image.
+    let mut unrelated = grid_fixture(4, size);
+    unrelated.pop();
+    image_frame.revision = 9;
+    image_frame.graphics.as_mut().unwrap().placements[0].state = PlacementState::Pending;
+    peer.send(
+        &third,
+        &mut host,
+        [
+            ServerMessage::Attached,
+            ServerMessage::Frame(image_frame.clone()),
+        ],
+        at_revision(9),
+    );
+    peer.send(&third, &mut host, unrelated, |host| {
+        host.app.window.as_ref().unwrap().renderer.image_resident() == budget
+    });
+    assert_eq!(prepare(&mut host).revision, Some(9));
+    let attachment = host.app.terminal.model.image_attachment().unwrap();
+    host.app
+        .window
+        .as_mut()
+        .unwrap()
+        .renderer
+        .set_test_image_budget(0);
+    image_frame.revision = 10;
+    image_frame.graphics.as_mut().unwrap().placements[0].state = PlacementState::Ready;
+    peer.send(
+        &third,
+        &mut host,
+        upload
+            .into_iter()
+            .chain([ServerMessage::Frame(image_frame.clone())]),
+        at_revision(10),
+    );
+    host.app
+        .window
+        .as_mut()
+        .unwrap()
+        .renderer
+        .set_test_image_budget(budget);
+    for (revision, resource) in [(10, 2), (10, 2), (11, 1), (12, 2)] {
+        if revision > 10 {
+            image_frame.revision = revision;
+            image_frame.graphics.as_mut().unwrap().placements[0].resource = resource;
+            peer.send(
+                &third,
+                &mut host,
+                [ServerMessage::Frame(image_frame.clone())],
+                at_revision(revision),
+            );
+        }
+        assert_eq!(prepare(&mut host).revision, Some(revision));
+        assert_eq!(host.app.terminal.model.image_attachment(), Some(attachment));
         assert_eq!(
             host.app.window.as_ref().unwrap().renderer.image_resident(),
             budget

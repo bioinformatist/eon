@@ -1265,6 +1265,22 @@ impl Transport {
         self.events.drain()
     }
 
+    pub(crate) fn images_handled(&self) {
+        let mut state = self
+            .events
+            .0
+            .lock()
+            .expect("transport event queue lock poisoned");
+        if !state
+            .events
+            .iter()
+            .any(|queued| queued.event.is_image_data())
+        {
+            state.image_pending = false;
+            self.events.1.notify_all();
+        }
+    }
+
     /// Diagnostic receive time of a frame delivered to this terminal's model.
     #[doc(hidden)]
     pub fn frame_received_ns(&self, revision: u64) -> Option<u64> {
@@ -1278,6 +1294,15 @@ impl Drop for Transport {
     }
 }
 
+impl TransportEvent {
+    pub(crate) fn is_image_data(&self) -> bool {
+        matches!(
+            self,
+            Self::Server(ServerMessage::ResourceAnnounce(_) | ServerMessage::ResourceChunk(_))
+        )
+    }
+}
+
 /// Server events awaiting the native event loop. A push that would exceed a
 /// bound waits for the next drain, so the reader stops reading and Orbit's
 /// bounded slow-reader handling keeps its newest frame.
@@ -1286,6 +1311,9 @@ struct EventQueue(Mutex<QueuedEvents>, Condvar);
 
 #[derive(Default)]
 struct QueuedEvents {
+    #[cfg(test)]
+    admission: Option<mpsc::Sender<bool>>,
+    image_pending: bool,
     events: VecDeque<QueuedEvent>,
     received: VecDeque<(u64, u64)>,
     retained_bytes: usize,
@@ -1361,7 +1389,13 @@ impl EventQueue {
             let replaced_bytes = replaced.map_or(0, |index| state.events[index].framed_bytes);
             let retained_bytes =
                 (state.retained_bytes - replaced_bytes).saturating_add(framed_bytes);
-            let full = retained_bytes > byte_capacity
+            // The reader may hold the next descriptor, but no pixels until upload or refusal.
+            let full = (state.image_pending
+                && matches!(
+                    event,
+                    TransportEvent::Server(ServerMessage::ResourceAnnounce(_))
+                ))
+                || retained_bytes > byte_capacity
                 || (replaced.is_none()
                     && (state.events.len() == EVENT_QUEUE_CAPACITY
                         || (incoming_revision.is_some()
@@ -1371,6 +1405,10 @@ impl EventQueue {
                                 .filter_map(|queued| frame_revision(&queued.event))
                                 .count()
                                 == FRAME_QUEUE_CAPACITY)));
+            #[cfg(test)]
+            if let Some(probe) = &state.admission {
+                probe.send(full).unwrap();
+            }
             if !full {
                 break (replaced, retained_bytes);
             }
@@ -1392,6 +1430,7 @@ impl EventQueue {
                 | TransportEvent::Server(ServerMessage::Busy | ServerMessage::Exited { .. })
         );
         state.retained_bytes = retained_bytes;
+        state.image_pending |= event.is_image_data();
         state.events.push_back(QueuedEvent {
             event,
             framed_bytes,
@@ -2043,6 +2082,40 @@ pub(crate) mod tests {
                 server_wheel_frame(14),
             ]
         );
+    }
+
+    #[test]
+    fn next_image_waits_for_handling_even_after_drain() {
+        let events = Arc::new(EventQueue::default());
+        let announce = |id| {
+            TransportEvent::Server(ServerMessage::ResourceAnnounce(
+                session::ResourceAnnounce::new(id, 1, session::PixelFormat::Rgb, 1, 1).unwrap(),
+            ))
+        };
+        events.push(announce(1));
+        events.push(TransportEvent::Server(ServerMessage::ResourceChunk(
+            session::ResourceChunk {
+                resource: 1,
+                index: 0,
+                bytes: vec![1, 2, 3],
+            },
+        )));
+        events.push(server_frame(1));
+        let (probe, full) = mpsc::channel();
+        events.0.lock().unwrap().admission = Some(probe);
+        let queue = Arc::clone(&events);
+        let reader = thread::spawn(move || queue.push(announce(2)));
+        assert!(
+            full.recv().unwrap(),
+            "second announcement entered the queue"
+        );
+        assert_eq!(events.drain().last(), Some(&server_frame(1)));
+        assert!(
+            full.recv().unwrap(),
+            "drain alone admitted another resource"
+        );
+        events.close();
+        assert!(!reader.join().unwrap());
     }
 
     #[test]

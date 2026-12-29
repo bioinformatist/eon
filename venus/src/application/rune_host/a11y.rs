@@ -39,6 +39,13 @@ impl Bridge {
         }
     }
 
+    fn workspace_matches(app: &Application, painted: &PaintedView) -> bool {
+        app.dialog_open() == painted.dialog.is_some()
+            && same(&painted.workspace, &app.workspace)
+            && same(&painted.dialog, &app.dialog)
+            && painted.focus == app.projected_focus()
+    }
+
     fn stamp(&self, host: &Host, retained: Option<&Stamp>) -> Option<Stamp> {
         let app = &host.app;
         let window = app.window.as_ref()?;
@@ -51,10 +58,7 @@ impl Bridge {
             .presented
             .filter(|receipt| {
                 receipt.generation == app.presentation.generation
-                    && app.dialog_open() == painted.dialog.is_some()
-                    && same(&painted.workspace, &app.workspace)
-                    && same(&painted.dialog, &app.dialog)
-                    && painted.focus == app.projected_focus()
+                    && Self::workspace_matches(app, painted)
             })
             .map(|receipt| {
                 let scrollback = app.scrollback_label();
@@ -94,14 +98,35 @@ impl Bridge {
 
     fn action(&self, host: &Host, key: &str, action: Action) -> Option<AccessibilityTarget> {
         let (stamp, tree) = self.tree.as_ref()?;
-        // A retained tree waits for a current receipt before accepting actions.
-        (self.stamp(host, None).as_ref() == Some(stamp)).then_some(())?;
         let id = NodeId(key.split_once(':')?.0.parse().ok()?);
         let (_, node) = tree.nodes.iter().find(|(candidate, _)| id == *candidate)?;
         if self.snapshot.rune_key(id) != key || !node.supports_action(action) {
             return None;
         }
-        self.snapshot.action_target(id, action)
+        let target = self.snapshot.action_target(id, action)?;
+        let app = &host.app;
+        let presentation = &app.presentation;
+        // Plain output can change the title and links without replacing workspace controls.
+        if matches!(
+            target,
+            AccessibilityTarget::Tab(_)
+                | AccessibilityTarget::HeaderControl { .. }
+                | AccessibilityTarget::SidebarRow { .. }
+        ) && presentation.presented.is_some()
+        {
+            let paint = host.frames.painted.borrow();
+            return (host.raw.is_none()
+                && app.window.is_some()
+                && !app.window_occluded
+                && !app.dialog_open()
+                && app.workspace_update & LAYOUT_WORKSPACE == 0
+                && stamp.painted == self.painted
+                && stamp.epoch == presentation.epoch
+                && stamp.unpublished == presentation.unpublished
+                && Self::workspace_matches(app, paint.as_ref()?))
+            .then_some(target);
+        }
+        (self.stamp(host, None).as_ref() == Some(stamp)).then_some(target)
     }
 }
 

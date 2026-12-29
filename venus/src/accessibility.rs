@@ -308,10 +308,15 @@ impl Snapshot {
             .workspace
             .as_ref()
             .map_or_else(Vec::new, |scene| self.bar_nodes(scene));
-        let popup_label = self
-            .workspace
-            .as_ref()
-            .and_then(WorkspaceScene::popup_label);
+        let panel = self.workspace.as_ref().and_then(|workspace| {
+            workspace
+                .popup_label()
+                .map(|label| (Role::TabPanel, label.to_owned()))
+                .or_else(|| {
+                    let pane = workspace.zoomed_pane()?;
+                    Some((Role::Group, format!("Zoomed pane {}", pane.label())))
+                })
+        });
         let mut root_children = if let Some(workspace) = &self.workspace {
             let mut children = workspace
                 .workspace_label
@@ -328,7 +333,7 @@ impl Snapshot {
             if workspace.sidebar().is_some() {
                 children.push(SIDEBAR);
             }
-            if popup_label.is_some() {
+            if panel.is_some() {
                 children.push(POPUP_PANEL);
             } else if terminal {
                 children.push(CONTENT);
@@ -364,8 +369,8 @@ impl Snapshot {
         let visible_terminal = self.rune_terminal.map(|(_, clip)| clip);
 
         let mut nodes = vec![(WINDOW, root)];
-        if let Some(label) = popup_label {
-            let mut panel = Node::new(Role::TabPanel);
+        if let Some((role, label)) = panel {
+            let mut panel = Node::new(role);
             panel.set_label(label);
             if terminal {
                 panel.set_children(vec![CONTENT]);
@@ -5039,6 +5044,7 @@ pub(crate) mod tests {
         snapshot.set_workspace(Some(&normal));
         assert_eq!(normal.panes.len(), 3);
         snapshot.set_workspace(Some(&workspace));
+        snapshot.set_scene_title(Some(&linked_scene(1, "https://example.org")));
         let update = snapshot.tree();
         assert_eq!(workspace.panes.len(), 1);
         assert_eq!(workspace.panes[0].id, "p2");
@@ -5048,7 +5054,16 @@ pub(crate) mod tests {
             node(&update, snapshot.tab_ids["t1"]).label(),
             Some("Tab 1 of 1  /tmp/t1, zoomed")
         );
+        let label = format!("Zoomed pane {}", workspace.panes[0].label());
+        let group = node(&update, WINDOW)
+            .children()
+            .iter()
+            .map(|&id| node(&update, id))
+            .find(|n| n.role() == Role::Group && n.label() == Some(label.as_str()))
+            .expect("named zoom group");
+        assert_eq!(group.children(), &[CONTENT]);
         snapshot.set_workspace(Some(&normal));
+        assert!(node(&snapshot.tree(), WINDOW).children().contains(&CONTENT));
         assert_eq!(
             node(&snapshot.tree(), snapshot.tab_ids["t1"]).label(),
             Some("Tab 1 of 1  /tmp/t1")

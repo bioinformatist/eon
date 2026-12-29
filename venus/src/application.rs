@@ -34,7 +34,7 @@ use std::cell::Cell;
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ffi::OsString,
     io::{self, Read, Write},
     net::Shutdown,
@@ -1625,15 +1625,19 @@ struct TerminalView {
     /// Set by an image resync: the next attachment's pending entries show the marker at once,
     /// until its frame has none pending (VEN-C31).
     images_resyncing: bool,
+    /// Attachment-local resource number to (image generation, upload refused).
+    image_generations: HashMap<u64, (u64, bool)>,
     refusal_resync: RefusalResync,
 }
 
 /// VEN-C31's one resync for refused images, across attachments. A reattach spends it; it returns
-/// once the terminal's placements change or, after the next refusal, the budget gains room.
+/// on full recovery, a placement change or, after the next refusal, a budget gain.
 #[derive(Default)]
 struct RefusalResync(Option<SpentResync>);
 
 struct SpentResync {
+    /// Which refused generations have uploaded on the replacement attachment.
+    recovered: HashMap<u64, bool>,
     /// The placement target sizes when the resync was spent; identities change with each
     /// attachment.
     targets: Vec<SceneRect>,
@@ -1665,6 +1669,7 @@ impl RefusalResync {
                 let resync = lacks == ImageResync::Refused;
                 if resync {
                     self.0 = Some(SpentResync {
+                        recovered: HashMap::new(),
                         targets,
                         resident: None,
                     });
@@ -1710,11 +1715,18 @@ impl TerminalView {
             pending_viewport: None,
             pending_return_to_live: false,
             images_resyncing: false,
+            image_generations: HashMap::new(),
             refusal_resync: RefusalResync::default(),
         }
     }
 
     fn connect(&mut self, wake: &Wake, socket: PathBuf) {
+        self.image_generations.clear();
+        if let Some(spent) = &mut self.refusal_resync.0 {
+            for recovered in spent.recovered.values_mut() {
+                *recovered = false;
+            }
+        }
         self.orbit_socket = Some(socket.clone());
         let (wake, expected) = (wake.clone(), self.endpoint_identity);
         self.transport = Some(Transport::start_pinned(socket, expected, move || wake()));
@@ -1785,7 +1797,18 @@ impl TerminalView {
                 ..placement.target
             })
             .collect();
-        lacks == Some(ImageResync::Freed) || self.refusal_resync.admit(lacks, targets, resident)
+        if lacks == Some(ImageResync::Freed) {
+            return true;
+        }
+        let retry = self.refusal_resync.admit(lacks, targets, resident);
+        if retry && let Some(spent) = &mut self.refusal_resync.0 {
+            for placement in &graphics.placements {
+                if let Some(&(generation, true)) = self.image_generations.get(&placement.resource) {
+                    spent.recovered.insert(generation, false);
+                }
+            }
+        }
+        retry
     }
 }
 
@@ -4058,18 +4081,37 @@ impl Application {
 
     /// Uploads or refuses a completed resource, or retires one, before the next message is
     /// handled (VEN-C31). A refusal leaves the marker over its entries and the renderer working.
-    fn apply_image_effect(&mut self, effect: ModelEffect) {
+    fn apply_image_effect(&mut self, column: Option<usize>, effect: ModelEffect) {
         match effect {
             ModelEffect::Resource(resource) => {
                 let referenced = self.sweep_images();
                 if let Some(state) = &mut self.window
                     && !state.native.awaiting_rune_replacement()
-                    && let Err(error) = state.renderer.upload_image(resource, &referenced)
                 {
-                    report(format!("image not shown: {error}"));
+                    let id = resource.resource;
+                    let result = state.renderer.upload_image(resource, &referenced);
+                    let view = self.view_mut(column);
+                    if let Some((generation, refused)) = view.image_generations.get_mut(&id) {
+                        *refused = result.is_err();
+                        if result.is_ok()
+                            && let Some(spent) = &mut view.refusal_resync.0
+                            && let Some(done) = spent.recovered.get_mut(generation)
+                        {
+                            *done = true;
+                            if spent.recovered.values().all(|done| *done) {
+                                view.refusal_resync.0 = None;
+                            }
+                        }
+                    }
+                    if let Err(error) = result {
+                        report(format!("image not shown: {error}"));
+                    }
                 }
             }
             ModelEffect::Retired(key) => {
+                self.view_mut(column)
+                    .image_generations
+                    .remove(&key.resource);
                 if let Some(state) = &mut self.window {
                     state.renderer.retire_image(key);
                 }
@@ -4315,6 +4357,7 @@ impl Application {
             self.apply_native_requests(&mut native);
         }
         if self.attachments == attachment {
+            let images = events.iter().any(TransportEvent::is_image_data);
             let mut events = events.into_iter();
             while let Some(event) = events.next() {
                 self.handle_transport(event);
@@ -4341,14 +4384,21 @@ impl Application {
                     break;
                 }
             }
+            if images && let Some(transport) = &self.terminal.transport {
+                transport.images_handled();
+            }
         }
         for index in 0..self.column_views.len() {
             let events = self.column_views[index]
                 .transport
                 .as_ref()
                 .map_or_else(Vec::new, Transport::drain_events);
+            let images = events.iter().any(TransportEvent::is_image_data);
             for event in events {
                 self.handle_view_transport(Some(index), event);
+            }
+            if images && let Some(transport) = &self.column_views[index].transport {
+                transport.images_handled();
             }
         }
         self.drive_terminal_scroll();
@@ -5840,6 +5890,10 @@ impl Application {
         };
         let retryable_event = matches!(&event, TransportEvent::RetryableLoss(_));
         let view = self.view_mut(column);
+        let announcement = match &event {
+            TransportEvent::Server(ServerMessage::ResourceAnnounce(a)) => Some(*a),
+            _ => None,
+        };
         let (was_attached, image_attachment) =
             (view.model.is_attached(), view.model.image_attachment());
         let mut schedule_retry = false;
@@ -5961,7 +6015,7 @@ impl Application {
                         let host = (&self.events, &self.window);
                         write_clipboard_effect(host, &mut self.terminal.model, effect);
                     }
-                    Ok(Some(effect)) => self.apply_image_effect(effect),
+                    Ok(Some(effect)) => self.apply_image_effect(column, effect),
                     Ok(None) => {}
                     Err(error) => self.terminal.model.mark_lost(error.to_string()),
                 }
@@ -6092,6 +6146,10 @@ impl Application {
             }
         }
         let view = self.view_mut(column);
+        if let Some(a) = announcement.filter(|_| view.model.is_attached()) {
+            view.image_generations
+                .insert(a.resource, (a.generation, false));
+        }
         if !was_attached && view.model.is_attached() {
             view.pin_endpoint();
             view.orbit_retry.reset();
@@ -6115,7 +6173,7 @@ impl Application {
             }
         }
         if let Some(effect) = column_image_effect {
-            self.apply_image_effect(effect);
+            self.apply_image_effect(column, effect);
         }
         if column.is_none()
             && self.terminal.pending_return_to_live
