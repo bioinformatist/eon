@@ -77,7 +77,8 @@ bit.
 To check a download without touching the prefix, run the install command with
 `--dry-run` as an extra step after the checks pass. A dry run executes the
 downloaded program too. Running the real install afterwards downloads the whole
-archive once more.
+archive once more, unless an installer newer than v0.2.1 finds that version
+retained.
 
 The signature check shows that the release key signed the checksums, and
 `sha256sum -c` shows that the installer matches them; `--ignore-missing` skips
@@ -450,8 +451,9 @@ That immutable release provides `eon-VERSION-x86_64-linux.tar.zst`,
 `eon-VERSION-x86_64-linux-sources.tar.zst`, `eon-install-x86_64-linux`,
 `SHA256SUMS` and `SHA256SUMS.sig`. The archive, its source companion, the
 installer and `SHA256SUMS` each have a GitHub build attestation. The
-signature, which the maintainer adds afterwards, has none. Run
-the installed `PREFIX/bin/eon` on native Wayland; Nix is unnecessary.
+signature, which the maintainer adds afterwards, has none. Run the
+installer's install command, then the installed `PREFIX/bin/eon` on native
+Wayland; Nix is unnecessary.
 Upgrades and removal keep old payloads and live terminals. Manual download,
 verification and extraction remain available.
 
