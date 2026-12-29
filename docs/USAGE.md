@@ -413,6 +413,12 @@ object (EON-C41). It checks only when you run it.
   Dock launches because launchd's PATH may omit your profile's `bin`. This
   route has no native macOS installed proof. `nix run` and local builds still
   belong to no installation unless you name a managed target.
+- In 0.2.1, `Eon.app` puts its own package before the PATH of your login
+  shell, so adding the profile's `bin` to that PATH does not help. Inside its
+  windows, `eon update --check` can report `install-unmanaged`, and **Install
+  update** then refuses. Use `nix profile upgrade --refresh ENTRY`, with
+  `--profile PATH` for a profile other than your default. After 0.2.1,
+  `Eon.app` keeps your login PATH before its package.
 
 For an installer-owned Linux prefix, use `eon update --check --prefix /ABS/PREFIX`
 or run the selected prefix's `bin/eon update --check`. This discovers published

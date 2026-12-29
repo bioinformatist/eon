@@ -1214,7 +1214,7 @@ The raised top outline stays neutral at `border_width`; the selected pane's
 focus colour and width begin below the existing card-corner join. With pane
 frames off, Stack and Agents labels remain plain; popup and dialog frames follow
 the selected position. The setting applies when a window opens, reopens or
-reloads with `eon window reload ID`.
+reloads with `eon window reload ID` (Nix installs only).
 
 Popup and Agents headings have one Hide button (`–`) at the right, with the
 name to its left. In the notch position, the button sits in a second notch
@@ -1338,8 +1338,9 @@ default by accident). Setting `ui_font_family = "Open Sans"` also selects Eon's
 packaged copy rather than a host-installed Open Sans, the same as omitting it.
 Setting it to an unavailable or unusable family falls
 back to packaged Open Sans and logs a diagnostic rather than failing startup.
-It applies when a window opens, reopens or reloads (`eon window reload ID`).
-Terminal cell font resolution (`font_family`, `font_fallbacks`) is unchanged.
+It applies when a window opens, reopens or reloads (`eon window reload ID`,
+Nix installs only). Terminal cell font resolution (`font_family`,
+`font_fallbacks`) is unchanged.
 The terminal package includes Open Sans for interface text, DejaVu for ordinary
 text, Nerd Font icons, Accelerando and, on Linux, Noto Color Emoji; it does not
 install them system-wide.
@@ -1823,9 +1824,10 @@ shorter `EON_RUNTIME_DIR`.
 `[editor] command`. The default `["hx"]` is Eon's packaged Helix. With
 `open_in = "popup"` (the default), it opens in the tab's Editor popup: an existing
 editor receives the file as a buffer and retains its other buffers and unsaved
-edits. Otherwise Editor starts with the file. Editor shows in place of Files
-unless another popup comes to the front while the live Editor opens the file.
-In that case the other popup stays in front.
+edits. Otherwise Editor starts with the file. Editor shows in place of Files.
+After 0.2.1, if you show a popup other than Editor and other than the one
+selected when the edit began while the live Editor opens the file, that popup
+stays in front. In 0.2.1, Editor returns to the front.
 `FILE:LINE[:COL]` works as in Helix, with an existing literal filename taking
 priority. Set `open_in = "pane"` to open a new pane instead.
 
@@ -2197,7 +2199,8 @@ That CLI validates its own installation, even when it selects a newer build
 than the window. Without an external launcher, add the launcher's absolute
 directory to PATH, update a Nix profile install with
 `nix profile upgrade --refresh ENTRY`, or use `--prefix` or
-`updates.bundle_prefix` for a direct install.
+`updates.bundle_prefix` for a direct install. In 0.2.1's `Eon.app`, changing
+your login shell's PATH [does not help](USAGE.md#update).
 An incomplete pair, a relative profile, a `nix_profile` path containing `..`,
 or an empty name fails without mutation.
 `updates.bundle_prefix`, also unset, selects an existing absolute installer-owned
