@@ -191,9 +191,9 @@ fn fetch_with(
             return Ok(None);
         };
         if !status.success() {
-            let reported_error = serde_json::from_slice::<Value>(&bytes)
-                .is_ok_and(|report| report.is_object() && report["status"] == "ERROR");
-            return Err(if reported_error {
+            let provider_error = serde_json::from_slice::<Value>(&bytes)
+                .is_ok_and(|report| check_usage(&report) == Err(Failure::ProviderError));
+            return Err(if provider_error {
                 Failure::ProviderError
             } else {
                 Failure::ExitStatus
@@ -212,12 +212,7 @@ struct Bucket<'a> {
     disabled: bool,
 }
 
-/// A successful empty report clears facts; an error must preserve the last good reading.
-pub(super) fn normalize(bytes: &[u8], observed_at: u64) -> Result<Option<GoogleQuota>, Failure> {
-    if bytes.len() > MAX_BYTES {
-        return Err(Failure::OutputLimit);
-    }
-    let report: Value = serde_json::from_slice(bytes).map_err(|_| Failure::Malformed)?;
+fn check_usage(report: &Value) -> Result<(), Failure> {
     // Turns and spent tokens first: a prompt turn's report may lack any other field,
     // and must back off (EON-C27).
     let turns = report["num_turns"].as_u64();
@@ -243,6 +238,16 @@ pub(super) fn normalize(bytes: &[u8], observed_at: u64) -> Result<Option<GoogleQ
     if turns.is_none() || tokens.contains(&None) {
         return Err(Failure::Malformed);
     }
+    Ok(())
+}
+
+/// A successful empty report clears facts; an error must preserve the last good reading.
+pub(super) fn normalize(bytes: &[u8], observed_at: u64) -> Result<Option<GoogleQuota>, Failure> {
+    if bytes.len() > MAX_BYTES {
+        return Err(Failure::OutputLimit);
+    }
+    let report: Value = serde_json::from_slice(bytes).map_err(|_| Failure::Malformed)?;
+    check_usage(&report)?;
     let command = report["command"].as_object().ok_or(Failure::Malformed)?;
     if command
         .get("name")

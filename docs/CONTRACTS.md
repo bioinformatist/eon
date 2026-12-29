@@ -6144,7 +6144,8 @@ switching, billing, credits or inference actions.
 Extend the meanings of existing `start`, `malformed`, `provider_error`,
 `observation_time` and `invalid_window` descriptions to the selected collector,
 rather than adding agy-only failure enums. A CLI `status=ERROR` is
-`provider_error`; nonzero exit without that valid error envelope is `exit_status`.
+`provider_error`; a nonzero exit whose readable report shows spent turns or
+tokens is `provider_error`, all others without the error envelope stay `exit_status`.
 A missing or nonexecutable agy is `start`; an invalid reset timestamp is
 `invalid_window`. Google reader failures use these existing reasons.
 

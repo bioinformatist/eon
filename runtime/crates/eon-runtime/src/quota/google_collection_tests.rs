@@ -163,6 +163,16 @@ fn google_worker_classifies_object_reports_and_nonzero_exits() {
         ("[]".into(), 3, Failure::ExitStatus),
         ("not json".into(), 3, Failure::ExitStatus),
         (
+            json!({"num_turns":1}).to_string(),
+            3,
+            Failure::ProviderError,
+        ),
+        (
+            json!({"usage":{"input_tokens":1}}).to_string(),
+            3,
+            Failure::ProviderError,
+        ),
+        (
             json!({"status":"ERROR"}).to_string(),
             0,
             Failure::ProviderError,
@@ -503,14 +513,13 @@ fn google_unlisting_cancels_without_erasing_last_good() {
 fn google_supervisors_share_schedule_and_backoff() {
     let root = TempDir::private();
     let log = root.join("reads");
-    let mode = root.join("mode");
-    fs::write(&mode, "good").unwrap();
+    let failure = root.join("failure");
     let program = backend(
         &root,
         "agy",
         &format!(
-            "echo x >> '{log}'; if [ \"$(cat '{mode}')\" = error ]; then printf '%s' '{{\"status\":\"ERROR\"}}'; exit 3; fi; printf '%s' '{report}'",
-            mode = mode.display(),
+            "echo x >> '{log}'; if [ -f '{failure}' ]; then cat '{failure}'; exit 3; fi; printf '%s' '{report}'",
+            failure = failure.display(),
             log = log.display(),
             report = report()
         ),
@@ -531,7 +540,7 @@ fn google_supervisors_share_schedule_and_backoff() {
     );
     expect_reads(&clock, &reads, &[(299, 1), (300, 2)]);
 
-    fs::write(&mode, "error").unwrap();
+    fs::write(&failure, r#"{"num_turns":1}"#).unwrap();
     for (failures, before, due) in [
         (1, 599, 600),
         (2, 899, 960),
@@ -557,10 +566,13 @@ fn google_supervisors_share_schedule_and_backoff() {
                         .google_quota_failure
                         .is_some_and(|f| f.reason == Failure::ProviderError)
             }));
+        } else if failures == 2 {
+            expect_reads(&clock, &reads, &[(1260, 4)]);
+            fs::write(&failure, r#"{"status":"ERROR"}"#).unwrap();
         }
     }
 
-    fs::write(&mode, "good").unwrap();
+    fs::remove_file(&failure).unwrap();
     expect_reads(&clock, &reads, &[(13559, 6), (13560, 7), (13570, 7)]);
     let recovered = schedule();
     assert_eq!(recovered.failures, 0);

@@ -1608,7 +1608,7 @@ the last success waits five minutes plus up to one minute of jitter; further
 provider errors wait 30 minutes, then one hour, then two hours until success
 restores five minutes. Only a success resets the count, so a provider error
 after another failure that follows a provider error takes the 30-minute
-step. A supervisor started from an older Eon writes its own, longer delay,
+step. A supervisor started from an older Eon writes its own delay,
 which the others honor until it restarts. Successful readings atomically
 replace versioned normalized
 `$XDG_STATE_HOME/eon/quota/google.json` (`~/.local/state/eon/quota/google.json`

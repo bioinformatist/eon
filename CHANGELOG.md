@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Eon now waits longer between Google quota checks when `agy` exits with an
+  error after reporting spent turns or tokens (eon-z4zel).
 - On Linux, a later detach reconnects after a stalled Unix bus or `ibus` setup,
   and agent notices resume once its notice is sent. Eon also retries a detach
   notice once if the bus confirms that the original notification service has
