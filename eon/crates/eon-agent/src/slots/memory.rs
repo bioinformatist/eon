@@ -1,8 +1,9 @@
 //! Shared heavy-run memory policy. It never opens slot state or contacts Boat.
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::os::fd::AsFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::path::{Component, Path, PathBuf};
 
 pub(super) const GIB: u64 = 1024 * 1024 * 1024;
 
@@ -36,9 +37,37 @@ pub struct Limit {
     pub cap_gib: u8,
 }
 
+fn target_path(cwd: &Path, target: &str) -> PathBuf {
+    if target.is_empty() {
+        return PathBuf::new();
+    }
+    // Cargo may not have created the target yet, even behind a symlink.
+    let mut path = cwd.join(target);
+    // Bound cycles at the Linux pathname lookup limit.
+    'resolve: for _ in 0..=40 {
+        let mut resolved = PathBuf::new();
+        let mut parts = path.components();
+        while let Some(part) = parts.next() {
+            if part == Component::ParentDir {
+                resolved.pop();
+                continue;
+            }
+            resolved.push(part);
+            if let Ok(link) = resolved.read_link() {
+                resolved.pop();
+                path = resolved.join(link).join(parts.as_path());
+                continue 'resolve;
+            }
+        }
+        return resolved;
+    }
+    target.into()
+}
+
 impl Request {
     fn new(
         argv: &[String],
+        memory_class: Class,
         cwd: &Path,
         quiet: bool,
         policy: Option<PathBuf>,
@@ -77,48 +106,43 @@ impl Request {
             .or(cargo_arg)
             .or(inputs.cargo_target.as_deref())
             .unwrap_or("");
-        let target = if target.is_empty() {
-            String::new()
-        } else {
-            std::process::Command::new("realpath")
-                .current_dir(cwd)
-                .args(["-m", "--", target])
-                .output()
-                .ok()
-                .filter(|o| o.status.success())
-                .and_then(|o| String::from_utf8(o.stdout).ok())
-                .map(|s| s.trim_end_matches('\n').to_owned())
-                .unwrap_or_else(|| target.to_owned())
-        };
-        let command = format!(" {} ", argv.join(" "));
-        let class_cwd = inputs
-            .cwd_hint
-            .unwrap_or_else(|| cwd.to_string_lossy().into_owned());
+        let resolved = target_path(cwd, target);
+        let name = resolved.to_str();
+        // A non-UTF-8 destination and its record alias can each identify Rune.
+        let rune_target = resolved.to_string_lossy().contains("eon-rune")
+            || (name.is_none() && target.contains("eon-rune"));
+        let rune_alias = inputs.cwd_hint.is_some_and(|pwd| {
+            let path = Path::new(&pwd);
+            let id = |p: &Path| p.metadata().ok().map(|m| (m.dev(), m.ino()));
+            pwd.contains("eon-rune")
+                && path.is_absolute()
+                && id(path).zip(id(cwd)).is_some_and(|(a, b)| a == b)
+        });
         let class = if quiet {
             Class::Bench
-        } else if command.contains("nix build ") || command.contains(" nix profile ") {
-            Class::Nix
-        } else if target.contains("eon-rune") || class_cwd.contains("eon-rune") {
+        } else if rune_target || cwd.to_string_lossy().contains("eon-rune") || rune_alias {
             Class::Rune
         } else {
-            Class::Default
+            memory_class
         };
         Ok(Self {
             class,
             forced,
-            target,
+            target: name.unwrap_or(target).to_owned(),
             policy,
         })
     }
 
     pub fn from_env(
         argv: &[String],
+        memory_class: Class,
         cwd: &Path,
         quiet: bool,
         policy: Option<PathBuf>,
     ) -> Result<Self, String> {
         Self::new(
             argv,
+            memory_class,
             cwd,
             quiet,
             policy,
@@ -211,13 +235,22 @@ impl Limit {
 }
 
 pub(crate) fn helper(args: &[String]) -> Result<u8, (u8, String)> {
+    // Rust's standard streams treat EBADF as a successful write.
+    let output = |fd: std::os::fd::BorrowedFd<'_>| {
+        fd.try_clone_to_owned()
+            .map(std::fs::File::from)
+            .map_err(|e| (2, e.to_string()))
+    };
     if let [message, class, cap] = args
         && message == "--oom-message"
     {
         let class: Class = serde_json::from_value(serde_json::Value::String(class.clone()))
             .map_err(|_| (2, "invalid memory class".into()))?;
         let cap_gib = gigabytes(cap, 4).ok_or_else(|| (2, "invalid memory cap".into()))?;
-        eprintln!("{}", Limit { class, cap_gib }.oom_message());
+        let mut err = output(std::io::stderr().as_fd())?;
+        writeln!(err, "{}", Limit { class, cap_gib }.oom_message())
+            .and_then(|()| err.flush())
+            .map_err(|e| (2, e.to_string()))?;
         return Ok(0);
     }
     let [policy, quiet, separator, argv @ ..] = args else {
@@ -227,22 +260,26 @@ pub(crate) fn helper(args: &[String]) -> Result<u8, (u8, String)> {
         return Err((2, "invalid internal memory request".into()));
     }
     let cwd = std::env::current_dir().map_err(|e| (2, e.to_string()))?;
+    let (_, memory_class) = super::class_for(&[], None, argv)?;
     let request = Request::from_env(
         argv,
+        memory_class,
         &cwd,
         quiet == "1",
         (!policy.is_empty()).then(|| PathBuf::from(policy)),
     )
     .map_err(|e| (2, e))?;
     let limit = request.limit();
+    let mut out = output(std::io::stdout().as_fd())?;
     write!(
-        std::io::stdout(),
+        out,
         "1\0{}\0{}\0{}\0{}\0",
         limit.class.as_str(),
         limit.cap_gib,
         limit.high().unwrap_or(0) / GIB,
         request.target
     )
+    .and_then(|()| out.flush())
     .map_err(|e| (2, e.to_string()))?;
     Ok(0)
 }
@@ -252,14 +289,84 @@ mod tests {
     use super::*;
 
     fn request(command: &[&str], cwd: &Path, quiet: bool, inputs: Inputs) -> Request {
-        Request::new(
-            &command.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-            cwd,
-            quiet,
-            None,
-            inputs,
-        )
-        .unwrap()
+        let argv: Vec<_> = command.iter().map(|s| s.to_string()).collect();
+        let (_, class) = super::super::class_for(&[], None, &argv).unwrap();
+        Request::new(&argv, class, cwd, quiet, None, inputs).unwrap()
+    }
+
+    fn resolved_target(cwd: &Path, target: &str) -> String {
+        let args = ["cargo", "--target-dir", target];
+        request(&args, cwd, false, Inputs::default()).target
+    }
+
+    #[test]
+    fn non_utf8_destination_keeps_rune_alias_limit() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let raw = std::ffi::OsStr::from_bytes(b"out-\xff");
+        std::os::unix::fs::symlink(raw, dir.path().join("eon-rune")).unwrap();
+        let args = ["cargo", "--target-dir=eon-rune"];
+        let job = request(&args, dir.path(), false, Inputs::default());
+        assert_eq!(job.limit().high(), Some(7 * GIB));
+    }
+
+    #[test]
+    fn target_links_may_be_relative_and_point_to_missing_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::os::unix::fs::symlink("eon-rune/out", root.join("link")).unwrap();
+        assert_eq!(
+            resolved_target(&root, "link/../target"),
+            root.join("eon-rune/target").to_string_lossy()
+        );
+        std::os::unix::fs::symlink("cycle", root.join("cycle")).unwrap();
+        assert_eq!(resolved_target(&root, "cycle"), "cycle");
+    }
+
+    #[test]
+    fn non_utf8_target_preserves_the_original_alias() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("alias");
+        let raw = std::ffi::OsStr::from_bytes(b"out-\xff");
+        std::os::unix::fs::symlink(raw, link).unwrap();
+        assert_eq!(resolved_target(dir.path(), "alias"), "alias");
+    }
+
+    #[test]
+    fn rune_high_starts_at_two_gib() {
+        let class = Class::Rune;
+        assert_eq!(Limit { class, cap_gib: 1 }.high(), None);
+        assert_eq!(Limit { class, cap_gib: 2 }.high(), Some(GIB));
+    }
+
+    #[test]
+    fn memory_checks_pwd_identity_and_keeps_the_real_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path();
+        let rune = plain.join("eon-rune");
+        std::fs::create_dir(&rune).unwrap();
+        let alias = plain.join("eon-rune-link");
+        std::os::unix::fs::symlink(plain, &alias).unwrap();
+        let neutral = plain.join("link");
+        std::os::unix::fs::symlink(&rune, &neutral).unwrap();
+        let class = |cwd: &Path, pwd: &Path| {
+            let inputs = Inputs {
+                cwd_hint: Some(pwd.to_str().unwrap().into()),
+                ..Inputs::default()
+            };
+            request(&["cargo"], cwd, false, inputs).limit().class
+        };
+        let observed = [
+            class(&rune, plain),
+            class(&rune, Path::new("")),
+            class(plain, &alias),
+            class(&rune, &neutral),
+        ];
+        assert_eq!(
+            (class(plain, &rune), observed),
+            (Class::Default, [Class::Rune; 4])
+        );
     }
 
     #[test]
@@ -327,6 +434,7 @@ mod tests {
             assert!(
                 Request::new(
                     &["true".into()],
+                    Class::Default,
                     cwd,
                     false,
                     None,

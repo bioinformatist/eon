@@ -5,6 +5,10 @@ see.
 
 ## Unreleased
 
+- Heavy jobs now use the queue’s command matching and resolved paths for memory
+  limits, keep Rune throttling, and report memory helper output failures (eon-fdyeb).
+- Quiet grants return `unknown` on final slot read errors, status shows mismatched
+  queue locks, and job log warnings name the program (eon-w3chq).
 - After an interruption, the quiet scheduler finishes a release or manual extension and
   removes any extra wait from a grant that never took effect (eon-xrbte).
 - If a quiet grant fails before its journal entry becomes visible, the scheduler restores

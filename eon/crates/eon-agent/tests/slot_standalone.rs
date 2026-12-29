@@ -131,6 +131,118 @@ fn list(root: &Path) -> (Value, String) {
 }
 
 #[test]
+fn memory_uses_queue_command_boundaries_without_losing_rune_high() {
+    let dir = tempfile::tempdir().unwrap();
+    let rune = dir.path().join("eon-rune");
+    fs::create_dir(&rune).unwrap();
+    let nix = b"1\0nix\x008\x000\0\0".as_slice();
+    for (args, plain) in [
+        (&["/bin/nix", "profile", "install"][..], nix),
+        (&["sh", "-c", "true;nix build;true"], nix),
+        (&["sh", "-c", "out=`nix build .#x --print-out-paths`"], nix),
+        (&["sh", "-c", r"\nix build .#x"], nix),
+        (&["unix", "build"], b"1\0default\x006\x000\0\0"),
+    ] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rota"));
+        cmd.env_clear().args(["_heavy-memory", "", "0", "--"]);
+        cmd.args(args);
+        for (cwd, expected) in [(dir.path(), plain), (&rune, b"1\0rune\x008\x007\0\0")] {
+            let out = cmd.current_dir(cwd).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+            assert_eq!(out.stdout, expected, "{cmd:?}");
+        }
+    }
+}
+
+#[test]
+fn heavy_memory_rejects_read_only_outputs() {
+    let run = |args: &[&str]| {
+        let read = || File::open("/dev/null").unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rota"));
+        cmd.env_clear().arg("_heavy-memory").args(args);
+        cmd.stdout(read()).stderr(read()).status().unwrap().code()
+    };
+    let record = run(&["", "0", "--", "true"]);
+    let oom = run(&["--oom-message", "rune", "8G"]);
+    assert_eq!([record, oom], [Some(2); 2]);
+}
+
+#[test]
+fn quiet_dir_repair_names_the_program() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("priority-roots"), "/priority").unwrap();
+    let log = dir.path().join("quarry-quiet-pass.jsonl");
+    fs::write(&log, "{").unwrap();
+    fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+    let args = "slot quiet record-start --dir . --cwd /priority --run-key x --pid 1";
+    let out = rota(dir.path(), &args.split_whitespace().collect::<Vec<_>>());
+    assert!(out.status.success() && out.stderr.starts_with(b"rota slot:"));
+}
+
+#[test]
+fn heavy_memory_keeps_rune_high_behind_a_non_utf8_target() {
+    use std::os::unix::ffi::OsStrExt;
+    let dir = tempfile::tempdir().unwrap();
+    let raw = std::ffi::OsStr::from_bytes(b"eon-rune/out-\xff");
+    fs::create_dir_all(dir.path().join(raw)).unwrap();
+    std::os::unix::fs::symlink(raw, dir.path().join("link")).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rota"))
+        .current_dir(dir.path())
+        .env_clear()
+        .args(["_heavy-memory", "", "0", "--"])
+        .args(["cargo", "build", "--target-dir=link"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(out.stdout, b"1\0rune\x008\x007\0link\0");
+}
+
+#[test]
+fn heavy_memory_record_resolves_a_link_without_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let rune = root.join("eon-rune");
+    fs::create_dir(&rune).unwrap();
+    std::os::unix::fs::symlink(&rune, root.join("link")).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rota"))
+        .current_dir(&root)
+        .env_clear()
+        .env("PATH", "")
+        .args(["_heavy-memory", "", "0", "--"])
+        .args(["cargo", "build", "--target-dir=link/new/target"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let record = format!("1\0rune\x008\x007\0{}/new/target\0", rune.display());
+    assert_eq!(output.stdout, record.as_bytes());
+}
+
+#[test]
+fn heavy_memory_reports_a_failed_record_flush() {
+    let (_, writer) = io::pipe().unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rota"))
+        .env_clear()
+        .args(["_heavy-memory", "", "0", "--", "true"])
+        .stdout(writer)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+}
+
+#[test]
+fn heavy_memory_handles_unwritable_oom_stderr() {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_rota"));
+    cmd.args(["_heavy-memory", "--oom-message", "rune", "8G"]);
+    let output = cmd.output().unwrap();
+    assert!(output.status.success());
+    let message = b"heavy.sh: OOM-KILLED at cap 8G (class rune)";
+    assert!(output.stderr.starts_with(message));
+    let (_, writer) = io::pipe().unwrap();
+    let output = cmd.stderr(writer).output().unwrap();
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+}
+
+#[test]
 fn quiet_status_uses_the_requested_epoch() {
     let dir = root("[slots.quiet]\nfleet_state_dir = '<ROOT>'");
     fs::write(dir.path().join("quiet-slots.txt"), "100 1 a p1 granted\n").unwrap();

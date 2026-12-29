@@ -13,7 +13,7 @@ pub use route::{
     foreground_on_exec,
 };
 
-use crate::config::{Config, SlotConfig};
+use crate::config::{Config, SlotClass, SlotConfig};
 use crate::launch::{Failure, atomic_write, io_failure};
 use crate::run::random;
 use crate::session::state_dir;
@@ -252,34 +252,37 @@ fn argv_matches(words: &[&str], pattern: &[&str]) -> bool {
     })
 }
 
-fn class_for<'a>(config: &'a SlotConfig, options: &RunOptions<'_>) -> Result<&'a str, Failure> {
-    if let Some(class) = options.class {
-        if config.classes.is_empty() && matches!(class, "run" | "nix") {
-            return Ok(if class == "run" { "run" } else { "nix" });
-        }
-        return config
-            .classes
-            .iter()
-            .find(|entry| entry.name == class)
-            .map(|entry| entry.name.as_str())
-            .ok_or_else(|| (2, format!("unknown slot class {class:?}")));
-    }
-    let argv: Vec<_> = options.argv.iter().map(String::as_str).collect();
-    let joined = options.argv.join(" ");
+fn class_for<'a>(
+    classes: &'a [SlotClass],
+    requested: Option<&'a str>,
+    args: &[String],
+) -> Result<(&'a str, Class), Failure> {
+    let argv: Vec<_> = args.iter().map(String::as_str).collect();
+    let joined = args.join(" ");
     let words: Vec<_> = joined
-        .split(|c: char| c.is_whitespace() || ";&|()<>\x27\"".contains(c))
+        .split(|c: char| c.is_whitespace() || ";&|()<>\x27\"`\\".contains(c))
         .filter(|word| !word.is_empty())
         .collect();
     let matches = |pattern: &[&str]| argv_matches(&argv, pattern) || argv_matches(&words, pattern);
-    Ok(if config.classes.is_empty() {
-        if matches(&["nix", "build"]) || matches(&["nix", "profile"]) {
-            "nix"
-        } else {
-            "run"
-        }
+    // Explicit and configured queue names cannot raise the command's memory limit.
+    let (default, memory) = if matches(&["nix", "build"]) || matches(&["nix", "profile"]) {
+        ("nix", Class::Nix)
     } else {
-        config
-            .classes
+        ("run", Class::Default)
+    };
+    let queue = if let Some(class) = requested {
+        if classes.is_empty() && matches!(class, "run" | "nix") {
+            return Ok((class, memory));
+        }
+        classes
+            .iter()
+            .find(|entry| entry.name == class)
+            .map(|entry| entry.name.as_str())
+            .ok_or_else(|| (2, format!("unknown slot class {class:?}")))?
+    } else if classes.is_empty() {
+        default
+    } else {
+        classes
             .iter()
             .find(|entry| {
                 entry.match_argv.is_empty()
@@ -290,7 +293,8 @@ fn class_for<'a>(config: &'a SlotConfig, options: &RunOptions<'_>) -> Result<&'a
             })
             .map(|entry| entry.name.as_str())
             .unwrap_or("run")
-    })
+    };
+    Ok((queue, memory))
 }
 
 #[derive(Deserialize, Serialize)]
@@ -576,6 +580,7 @@ pub(crate) struct Slots<'a> {
 // False means lock contention. A failed audit write still has to stop a job at start.
 fn append_log(
     mut file: File,
+    program: Option<&str>,
     name: &str,
     write: impl FnOnce(&mut File, u64) -> io::Result<()>,
 ) -> io::Result<bool> {
@@ -595,8 +600,9 @@ fn append_log(
     let result = write(&mut file, end);
     drop(file);
     if separated {
+        let prefix = program.map_or_else(String::new, |p| format!("{p} slot: "));
         slot_stderr(
-            format!("{name}: previous line lacked a newline, added one\n"),
+            format!("{prefix}{name}: previous line lacked a newline, added one\n"),
             None,
         );
     }
@@ -858,7 +864,7 @@ impl Slots<'_> {
             .create(true)
             .mode(0o600)
             .open(self.root.join("log.jsonl"))?;
-        if !append_log(file, "log.jsonl", |file, end| {
+        if !append_log(file, Some(self.program), "log.jsonl", |file, end| {
             #[cfg(test)]
             let written = tests::write_event(file, &line, &self.root, event);
             #[cfg(not(test))]
@@ -1053,10 +1059,11 @@ fn write_slot_stderr(
 }
 
 fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Failure> {
-    let class = class_for(slots.config, options)?;
+    let (class, memory_class) = class_for(&slots.config.classes, options.class, options.argv)?;
     let cwd = std::env::current_dir().map_err(io_failure)?;
     let memory = memory::Request::from_env(
         options.argv,
+        memory_class,
         &cwd,
         options.quiet_exempt,
         slots
@@ -1292,7 +1299,7 @@ fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Fail
                     let _ = fs::remove_file(&path);
                     slots.failure(&holder.ticket, format!("grant slot {slot}: {e}"))
                 })?;
-                quiet::record_job(slots.config, "start", &holder).map_err(|e| {
+                quiet::record_job(&slots, "start", &holder).map_err(|e| {
                     let _ = fs::remove_file(&path);
                     slots.failure(&holder.ticket, format!("quarry record-start: {e}"))
                 })?;
@@ -1366,7 +1373,7 @@ fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Fail
                     .map_or_else(|error| error.0, |st| exit_code(*st)),
             ),
         );
-        if let Err(e) = quiet::record_job(slots.config, "end", &holder) {
+        if let Err(e) = quiet::record_job(&slots, "end", &holder) {
             let p = slots.program;
             slot_stderr(format!("{p} slot: quarry record-end: {e}\n"), None);
         }

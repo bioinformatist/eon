@@ -273,7 +273,7 @@ fn run(
     }
     if args.first().is_some_and(|s| s == "slot") {
         if args.get(1).is_some_and(|s| s == "quiet") && args[2..].iter().any(|s| s == "--dir") {
-            return slots::quiet::run(None, &args[2..]);
+            return slots::quiet::run_with_program(None, &args[2..], Some(host.program));
         }
         let (loaded, rest) =
             if host.slot_config_flag && args.get(1).is_some_and(|s| s == "--config") {
