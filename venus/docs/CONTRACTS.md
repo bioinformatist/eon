@@ -1148,8 +1148,9 @@ automated proof. Later proof records retain their own exact scope.
     key answers, scrolling, admitted Alt+Shift+D shortcut, self-closing on
     workspace loss and AccessKit alert dialog, and is worded from the current snapshot,
     again whenever only `busy` or `running.this` changes. While `busy` is empty,
-    Venus requests an Inspect when Quit begins. It asks or sends Stop
-    according to that reply's snapshot. A `stop-incomplete` failure leaves the
+    Venus requests an Inspect when Quit begins. Before the workspace worker
+    runs, it waits for the worker's first Inspect instead. It asks or sends
+    Stop according to that reply's snapshot. A `stop-incomplete` failure leaves the
     retained snapshot to decide, because the supervisor refuses refreshes
     after a failed Stop. Any other failure or a suppressed snapshot leaves
     the decision to the next snapshot after that reply. Enter sends EON-C11's

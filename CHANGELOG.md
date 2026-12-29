@@ -12,8 +12,8 @@ names the old key and its replacement.
 
 - Eon's Bash adds your Carapace directory once before `~/.bashrc` runs, preserving command pins set there. Later `PATH` changes can still clear pins when Eon moves the Atuin fallback, updates the Carapace directory or activates mise (eon-g7yjb).
 - Eon waits up to two seconds to find Atuin and mise, though shell commands can still wait for a slow `PATH` folder. When its Atuin integration is on, a folder stays silent and no Atuin turns up, Eon names the folder and leaves Atuin history search off in that shell (eon-0o1o7).
-- Boat's local fallback respects shell job control and `nohup`, forwards
-  successive signals and, for a supervised command, holds the slot through
+- Boat's local fallback respects shell job control and `nohup` and, for a
+  supervised command, forwards successive signals and holds the slot through
   cleanup of same-session workers even after normal exit (eon-h1mvx).
 - Boat picks up rapid edits, preserves stored line endings, accepts safe links
   under linked temporary directories, runs locally when the working folder is

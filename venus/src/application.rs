@@ -1484,7 +1484,8 @@ enum QuitProgress {
     Idle,
     /// Wait for Quit's ticket. Remember whether the preceding reply was stop-incomplete.
     Inspecting(u64, bool),
-    /// An idle Quit needs a snapshot, initially from its own Inspect.
+    /// An idle Quit needs a snapshot, initially from its own Inspect, or from the
+    /// worker's first one when Quit comes before the worker runs.
     Pending,
     /// A Stop is in flight under this ticket; quitting again does nothing until it is answered.
     Stopping(u64),
