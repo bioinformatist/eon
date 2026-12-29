@@ -114,8 +114,15 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+// Ratconfig is pinned but ships neither a binary nor a linked library.
+const UNSHIPPED: &[&str] = &["ratconfig"];
+
 pub fn parse_and_validate(input: &str) -> Result<(), Error> {
-    validate(&parse(input)?)
+    let manifest = parse(input)?;
+    for target in &manifest.product.targets {
+        check_shipped(&manifest, target, UNSHIPPED)?;
+    }
+    Ok(())
 }
 
 // Eon's approved platforms: each graph target with the Rust architecture and
@@ -143,7 +150,6 @@ pub fn version_reports(input: &str, omitted: &[&str]) -> Result<(String, String)
 /// The exact workspace, attachment and frame versions Venus consumes.
 pub fn presentation_protocols(input: &str) -> Result<[u16; 3], Error> {
     let manifest = parse(input)?;
-    validate(&manifest)?;
     let venus = manifest
         .components
         .iter()
@@ -168,7 +174,6 @@ pub fn presentation_protocols(input: &str) -> Result<[u16; 3], Error> {
 
 fn target_reports(input: &str, target: &str, omitted: &[&str]) -> Result<(String, String), Error> {
     let manifest = parse(input)?;
-    validate(&manifest)?;
     required(
         manifest.product.targets.iter().any(|name| name == target),
         "unsupported build target",
@@ -198,17 +203,58 @@ fn target_reports(input: &str, target: &str, omitted: &[&str]) -> Result<(String
         );
         lines.join("\n")
     };
-    // Ratconfig is pinned but ships neither a binary nor a linked library.
     let mut unshipped = omitted.to_vec();
-    unshipped.push("ratconfig");
+    unshipped.extend_from_slice(UNSHIPPED);
+    check_shipped(&manifest, target, &unshipped)?;
     Ok((report(&[]), report(&unshipped)))
+}
+
+fn check_shipped(manifest: &Manifest, target: &str, unshipped: &[&str]) -> Result<(), Error> {
+    for component in &manifest.components {
+        if unshipped.contains(&component.id.as_str())
+            || !component.targets.iter().any(|name| name == target)
+        {
+            continue;
+        }
+        for need in &component.requires {
+            required(
+                !unshipped.contains(&need.component.as_str()),
+                format!("{} requires omitted {}", component.id, need.component),
+            )?;
+        }
+    }
+    let activation = &manifest.activation;
+    for id in activation
+        .required_contracts
+        .iter()
+        .map(|r| &r.component)
+        .chain(activation.required_interfaces.iter().map(|r| &r.component))
+    {
+        required(
+            !unshipped.contains(&id.as_str()),
+            format!("activation requires omitted {id}"),
+        )?;
+    }
+    Ok(())
 }
 
 fn parse(input: &str) -> Result<Manifest, Error> {
     let decoded: serde_json::Value = serde_json::from_str(input)
         .map_err(|error| Error(format!("invalid manifest JSON: {error}")))?;
+    // Deserialization errors can quote input, including credentials.
+    let manifest = serde_json::from_str(input).map_err(|e| {
+        if e.to_string().starts_with("missing field `") {
+            return Error(format!("invalid manifest JSON: {e}"));
+        }
+        Error(format!(
+            "invalid manifest JSON at line {} column {}",
+            e.line(),
+            e.column()
+        ))
+    })?;
+    validate(&manifest)?;
     validate_strings(&decoded)?;
-    serde_json::from_str(input).map_err(|error| Error(format!("invalid manifest JSON: {error}")))
+    Ok(manifest)
 }
 
 fn validate_strings(value: &serde_json::Value) -> Result<(), Error> {
@@ -254,8 +300,13 @@ fn validate(manifest: &Manifest) -> Result<(), Error> {
             "missing component project",
         )?;
         required(
-            !component.version.trim().is_empty(),
-            "missing component version",
+            !component.version.is_empty()
+                && component.version.bytes().all(|b| b.is_ascii_graphic())
+                && !component.version.contains("/nix/store"),
+            format!(
+                "{}: invalid version (use graphic ASCII without store paths)",
+                component.id
+            ),
         )?;
         required(!component.targets.is_empty(), "component has no targets")?;
         let mut targets = HashSet::new();
@@ -276,15 +327,11 @@ fn validate(manifest: &Manifest) -> Result<(), Error> {
                     "invalid component revision",
                 )?;
                 required(
-                    url.strip_prefix("https://")
-                        .and_then(|source| source.split_once('/'))
-                        .is_some_and(|(host, path)| {
-                            !host.is_empty()
-                                && path.rsplit('/').next().is_some_and(|repository| {
-                                    repository != ".git" && repository.ends_with(".git")
-                                })
-                        }),
-                    "component source must be an HTTPS Git repository",
+                    git_url(url),
+                    format!(
+                        "{}: invalid HTTPS Git repository (need host and .git path without credentials, query or fragment)",
+                        component.id
+                    ),
                 )?;
             }
             // The repository revision identifies in-tree components.
@@ -331,8 +378,8 @@ fn validate(manifest: &Manifest) -> Result<(), Error> {
         for interface in &component.interfaces {
             required(interface.version > 0, "invalid interface version")?;
             required(
-                interfaces.insert((interface.id.as_str(), interface.version)),
-                "duplicate interface",
+                interfaces.insert(interface.id.as_str()),
+                format!("{}: duplicate interface {}", component.id, interface.id),
             )?;
             required(token(&interface.id), "invalid interface id")?;
             required(revision(&interface.proof), "invalid interface proof")?;
@@ -356,8 +403,11 @@ fn validate(manifest: &Manifest) -> Result<(), Error> {
             for interface in &requirement.interfaces {
                 required(interface.version > 0, "invalid required interface version")?;
                 required(
-                    required_interfaces.insert((interface.id.as_str(), interface.version)),
-                    "duplicate required interface",
+                    required_interfaces.insert(interface.id.as_str()),
+                    format!(
+                        "{}: duplicate required interface {}",
+                        component.id, interface.id
+                    ),
                 )?;
                 required(token(&interface.id), "invalid required interface id")?;
                 required(
@@ -453,6 +503,12 @@ fn validate(manifest: &Manifest) -> Result<(), Error> {
         "activation has no required contracts",
     )?;
     let mut required_contracts = HashSet::new();
+    let activation_target = |component: &Component| {
+        required(
+            component.targets.len() == product_targets.len(),
+            format!("{}: activation lacks a product target", component.id),
+        )
+    };
     for requirement in &manifest.activation.required_contracts {
         required(
             required_contracts.insert((
@@ -464,6 +520,7 @@ fn validate(manifest: &Manifest) -> Result<(), Error> {
         let component = components
             .get(requirement.component.as_str())
             .ok_or_else(|| Error("activation contract references missing component".into()))?;
+        activation_target(component)?;
         required(
             component
                 .contracts
@@ -483,13 +540,16 @@ fn validate(manifest: &Manifest) -> Result<(), Error> {
             required_interfaces.insert((
                 requirement.component.as_str(),
                 requirement.interface.as_str(),
-                requirement.version,
             )),
-            "duplicate activation interface",
+            format!(
+                "{}: duplicate activation interface {}",
+                requirement.component, requirement.interface
+            ),
         )?;
         let component = components
             .get(requirement.component.as_str())
             .ok_or_else(|| Error("activation interface references missing component".into()))?;
+        activation_target(component)?;
         required(
             component.interfaces.iter().any(|interface| {
                 interface.id == requirement.interface && interface.version == requirement.version
@@ -503,6 +563,33 @@ fn validate(manifest: &Manifest) -> Result<(), Error> {
 
 fn required(condition: bool, message: impl Into<String>) -> Result<(), Error> {
     condition.then_some(()).ok_or_else(|| Error(message.into()))
+}
+
+fn git_url(url: &str) -> bool {
+    let Some((authority, path)) = url.strip_prefix("https://").and_then(|s| s.split_once('/'))
+    else {
+        return false;
+    };
+    let valid_host = if authority.starts_with('[') {
+        authority.parse::<std::net::SocketAddrV6>().is_ok()
+            || format!("{authority}:443")
+                .parse::<std::net::SocketAddrV6>()
+                .is_ok()
+    } else {
+        let (host, port) = authority.split_once(':').unwrap_or((authority, "443"));
+        !host.trim_matches('.').is_empty()
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-_".contains(&b))
+            && port.parse::<u16>().is_ok()
+    };
+    valid_host
+        && !url.contains(['?', '#'])
+        && !url.contains(|c: char| c.is_whitespace() || c.is_control() || c == '\\')
+        && path
+            .rsplit('/')
+            .next()
+            .is_some_and(|name| name != ".git" && name.ends_with(".git"))
 }
 
 fn revision(value: &str) -> bool {
@@ -545,6 +632,137 @@ mod tests {
     #[test]
     fn canonical_manifest_is_valid() {
         parse_and_validate(CANONICAL).unwrap();
+        for target in ["x86_64-linux", "aarch64-darwin"] {
+            target_reports(CANONICAL, target, &["helix"]).unwrap();
+        }
+        let mut graph: Value = serde_json::from_str(CANONICAL).unwrap();
+        component_mut(&mut graph, "helix")["version"] = "!1.0+git~".into();
+        parse_and_validate(&graph.to_string()).unwrap();
+    }
+
+    #[test]
+    fn unusable_entries_are_rejected() {
+        use serde_json::json;
+
+        let base: Value = serde_json::from_str(CANONICAL).unwrap();
+        let mut failures = Vec::new();
+        let mut check = |graph: &Value, omitted: &[&str], expected: &str| {
+            let result = target_reports(&graph.to_string(), "x86_64-linux", omitted);
+            let error = result.err().map(|e| e.to_string()).unwrap_or_default();
+            assert!(!error.contains("secret") && !error.contains("https://"));
+            if !error.contains(expected) {
+                failures.push(format!("expected {expected}, got {error:?}"));
+            }
+        };
+        for version in ["", "a b", "a\nb", "a\x1b", "a\0", "é", "a/nix/storeX"] {
+            let mut graph = base.clone();
+            component_mut(&mut graph, "helix")["version"] = version.into();
+            check(&graph, &[], "helix: invalid version");
+        }
+        for address in [
+            "host/.git",
+            "/repo.git",
+            ":443/repo.git",
+            "?query/repo.git",
+            "host/?repo.git",
+            "host/#repo.git",
+            "example.org/repo.git?access_token=secret",
+            "example.org/repo.git#secret",
+            "secret@example.org/repo.git",
+            "bad host/repo.git",
+            "host:bad/repo.git",
+            "secret@[::1]/repo.git",
+            "secret:password@host/repo.git",
+        ] {
+            let mut graph = base.clone();
+            component_mut(&mut graph, "anima")["source"]["url"] =
+                format!("https://{address}").into();
+            check(&graph, &[], "anima: invalid HTTPS Git");
+        }
+        let mut graph = base.clone();
+        graph["schema"] = 0.into();
+        check(&graph, &[], "unsupported manifest schema");
+        let mut graph = base.clone();
+        graph["composition"]["libraries"][0] = "helix".into();
+        check(&graph, &[], "multiple roles");
+        let mut graph = base.clone();
+        component_mut(&mut graph, "orbit")["contracts"][0]["proof"] = "bad".into();
+        check(&graph, &[], "invalid contract proof");
+        let mut graph = base.clone();
+        graph["activation"]["required_interfaces"][0]["version"] = 0.into();
+        check(&graph, &[], "unproved interface");
+        let mut graph = base.clone();
+        component_mut(&mut graph, "orbit")["interfaces"][0]["version"] = 0.into();
+        check(&graph, &[], "invalid interface version");
+
+        let interface = json!({"id":"TEST","version":1,"proof":"1".repeat(40)});
+        let mut provider = base.clone();
+        let tool = component_mut(&mut provider, "helix");
+        tool["contracts"] = json!([{"id":"TEST","proof":"1".repeat(40)}]);
+        tool["interfaces"] = json!([interface]);
+        for (field, entry) in [
+            (
+                "required_contracts",
+                json!({"component":"helix","contract":"TEST"}),
+            ),
+            (
+                "required_interfaces",
+                json!({"component":"helix","interface":"TEST","version":1}),
+            ),
+        ] {
+            let mut graph = provider.clone();
+            graph["activation"][field] = json!([entry]);
+            check(&graph, &["helix"], "activation requires omitted helix");
+            component_mut(&mut graph, "helix")["targets"] = json!(["x86_64-linux"]);
+            check(&graph, &[], "helix: activation lacks a product target");
+        }
+        for id in ["helix", "ratconfig"] {
+            let mut graph = base.clone();
+            component_mut(&mut graph, id)["interfaces"] = json!([interface]);
+            component_mut(&mut graph, "anima")["requires"] =
+                json!([{"component":id,"interfaces":[interface]}]);
+            check(&graph, &["helix"], &format!("anima requires omitted {id}"));
+        }
+        let mut second = interface.clone();
+        second["version"] = 2.into();
+        let mut graph = provider.clone();
+        component_mut(&mut graph, "helix")["interfaces"] = json!([interface, second]);
+        check(&graph, &[], "helix: duplicate interface TEST");
+        component_mut(&mut provider, "anima")["requires"] =
+            json!([{"component":"helix","interfaces":[interface,second]}]);
+        check(&provider, &[], "anima: duplicate required interface TEST");
+        let mut graph = base;
+        let entries = graph["activation"]["required_interfaces"]
+            .as_array_mut()
+            .unwrap();
+        let mut other = entries[0].clone();
+        other["version"] = 999.into();
+        entries.push(other);
+        check(&graph, &[], "orbit: duplicate activation interface");
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn standalone_validation_checks_unshipped_requirements() {
+        let mut graph: Value = serde_json::from_str(CANONICAL).unwrap();
+        let interfaces = serde_json::json!([{"id":"TEST","version":1,"proof":"1".repeat(40)}]);
+        component_mut(&mut graph, "ratconfig")["interfaces"] = interfaces.clone();
+        component_mut(&mut graph, "anima")["requires"] =
+            serde_json::json!([{"component":"ratconfig","interfaces":interfaces}]);
+        rejected("anima requires omitted ratconfig", &graph);
+    }
+
+    #[test]
+    fn decoding_names_missing_fields_without_echoing_input() {
+        let mut graph: Value = serde_json::from_str(CANONICAL).unwrap();
+        let helix = component_mut(&mut graph, "helix");
+        helix.as_object_mut().unwrap().remove("version");
+        let message = |g: &Value| parse_and_validate(&g.to_string()).unwrap_err().to_string();
+        let error = message(&graph);
+        assert!(error.contains("missing field `version`"), "{error}");
+        component_mut(&mut graph, "helix")["source"]["kind"] = "secret".into();
+        component_mut(&mut graph, "helix")["version"] = "1".into();
+        assert!(!message(&graph).contains("secret"));
     }
 
     #[test]
@@ -716,12 +934,6 @@ mod tests {
         let mut nul_string = canonical.clone();
         component_mut(&mut nul_string, "helix")["project"] = Value::String("Helix\0".into());
         rejected("manifest string contains NUL", &nul_string);
-
-        for url in ["https:///repo.git", "https://example.com/.git"] {
-            let mut graph = canonical.clone();
-            component_mut(&mut graph, "anima")["source"]["url"] = Value::String(url.into());
-            rejected("component source must be an HTTPS Git repository", &graph);
-        }
 
         for path in [r"\u002fnix\/store\/escaped", r"\u002fnix\/store"] {
             let escaped_path = CANONICAL.replacen(

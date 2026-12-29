@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon tutor` explains when the sidebar is off, handles progress updates
+  during listing and reports lock and picker output failures accurately (eon-6t4uq).
 - `eon doctor` now reports an unusable NVIDIA cache lock even before staging
   and checks that the cache directory is writable for a new lease (eon-fcxs6).
 - Eon now waits longer between Google quota checks when `agy` exits with an

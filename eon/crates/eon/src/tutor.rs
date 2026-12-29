@@ -31,7 +31,7 @@ pub(crate) fn initial_picker_header() -> u8 {
         }
         notice.push_str("New to Eon? Run eon tutor.");
     }
-    u8::from(io::stdout().lock().write_all(notice.as_bytes()).is_err())
+    u8::from(write_stdout(&notice).is_err())
 }
 
 const HELP: &str = "\
@@ -293,6 +293,9 @@ fn blocked(
     keys: Option<&Value>,
     editor_available: Option<bool>,
 ) -> Option<String> {
+    if lesson.id == "attention" && keys.is_some_and(|map| map["sidebar"] == "off") {
+        return Some("The sidebar is off. Set [sidebar] enabled = true.".into());
+    }
     if let Some(entries) = keys.and_then(|keys| keys["popups"].as_array())
         && let Some(reason) = lesson.lines.iter().find_map(|line| match line {
             Popup(id, _) if !entries.iter().any(|entry| entry["id"] == *id) => {
@@ -338,8 +341,10 @@ fn render(
     wrap(&mut lines, "Welcome to Eon. Learn in your own pane.");
     wrap(&mut lines, &format!("{}/10: {}", index + 1, lesson.title));
     lines.push(String::new());
+    let reason = blocked(lesson, keys, editor_available);
     for line in lesson.lines {
         match line {
+            Action("toggle_sidebar", _) if reason.is_some() => break,
             Text(text) => wrap(&mut lines, text),
             Action(_, command) | Popup(_, command) => {
                 if let Some(key) = binding(keys, line) {
@@ -359,7 +364,7 @@ fn render(
             }
         }
     }
-    if let Some(reason) = blocked(lesson, keys, editor_available) {
+    if let Some(reason) = reason {
         wrap(&mut lines, &reason);
     }
     if keys.is_none() {
@@ -419,6 +424,22 @@ pub(crate) fn run(arguments: &[OsString]) -> u8 {
     }
 }
 
+fn lesson_json(
+    index: usize,
+    progress: &state::Progress,
+    keys: Option<&Value>,
+    editor_available: Option<bool>,
+) -> Value {
+    let lesson = &LESSONS[index];
+    json!({
+        "id": lesson.id, "number": index + 1, "title": lesson.title,
+        "text": render(index, progress, keys, editor_available),
+        "read": progress.read[index],
+        "verified": progress.verified[index], "checkable": index != 9,
+        "blocked_reason": blocked(lesson, keys, editor_available),
+    })
+}
+
 fn execute(args: &[OsString], json: bool) -> Result<io::Result<()>, (u8, bool, String)> {
     let op = parse(args).map_err(|e| (2, true, e.into()))?;
     let (keys, editor_available) = if op != Operation::List || json {
@@ -453,18 +474,8 @@ fn execute(args: &[OsString], json: bool) -> Result<io::Result<()>, (u8, bool, S
             }
             format!("{}\n", lines.join("\n"))
         } else {
-            let lessons = LESSONS
-                .iter()
-                .enumerate()
-                .map(|(index, lesson)| {
-                    json!({
-                        "id": lesson.id, "number": index + 1, "title": lesson.title,
-                        "text": render(index, progress, keys.as_ref(), editor_available),
-                        "read": progress.read[index],
-                        "verified": progress.verified[index], "checkable": index != 9,
-                        "blocked_reason": blocked(lesson, keys.as_ref(), editor_available),
-                    })
-                })
+            let lessons = (0..LESSONS.len())
+                .map(|index| lesson_json(index, progress, keys.as_ref(), editor_available))
                 .collect::<Vec<_>>();
             let response = json!({"schema_version": 1, "catalog_version": 1,
                 "current_lesson": progress.current + 1, "check_available": false,
@@ -481,6 +492,34 @@ fn execute(args: &[OsString], json: bool) -> Result<io::Result<()>, (u8, bool, S
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn attention_only_offers_steps_when_the_sidebar_is_available() {
+        let progress = state::Progress::default();
+        let mut keys = json!({"sidebar":"off","bindings":[],"popups":[]});
+        for bound in [false, true] {
+            if bound {
+                keys["bindings"] = json!([{"action":"toggle_sidebar","display":"Alt+Shift+H"}]);
+            }
+            let lesson = lesson_json(7, &progress, Some(&keys), None);
+            let reason = lesson["blocked_reason"].as_str().expect("sidebar off");
+            let lines = render(7, &progress, Some(&keys), None);
+            assert_eq!(lesson["text"], json!(lines));
+            let text = lines.join(" ");
+            assert!(reason.contains("[sidebar]") && text.contains(reason));
+            assert!(!text.contains("eon sidebar show") && !text.contains("Alt+Shift+H"));
+            assert!(!text.contains("Choose a row"));
+        }
+        let closed = json!({"sidebar":"closed"});
+        for map in [None, Some(&closed)] {
+            assert!(blocked(&LESSONS[7], map, None).is_none());
+            assert!(
+                render(7, &progress, map, None)
+                    .join(" ")
+                    .contains("eon sidebar show")
+            );
+        }
+    }
 
     #[test]
     fn locked_input_shows_the_cli_step_for_a_bound_chord() {

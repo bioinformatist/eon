@@ -88,6 +88,10 @@ impl Progress {
 
 fn private(file: &File, directory: Option<&Path>) -> Result<(), String> {
     let metadata = file.metadata().map_err(|e| e.to_string())?;
+    check_private(&metadata, directory)
+}
+
+fn check_private(metadata: &fs::Metadata, directory: Option<&Path>) -> Result<(), String> {
     let valid = if directory.is_some() {
         metadata.is_dir() && metadata.mode() & 0o022 == 0
     } else {
@@ -171,6 +175,34 @@ pub(super) fn claim_discovery() -> bool {
     .is_ok()
 }
 
+fn lock_error(error: std::fs::TryLockError) -> String {
+    match error {
+        std::fs::TryLockError::WouldBlock => "Tutor progress is busy; try again".into(),
+        std::fs::TryLockError::Error(e) => format!("Cannot lock tutor progress: {e}"),
+    }
+}
+
+fn progress_file(
+    list: bool,
+    mut open: impl FnMut() -> std::io::Result<File>,
+) -> Result<Option<File>, String> {
+    for _ in 0..3 {
+        let file = match open() {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("Cannot read tutor progress: {e}")),
+        };
+        let metadata = file.metadata().map_err(|e| e.to_string())?;
+        // An unlocked list can open the old inode just before a writer replaces it.
+        if list && metadata.nlink() == 0 {
+            continue;
+        }
+        check_private(&metadata, None)?;
+        return Ok(Some(file));
+    }
+    Err("Tutor progress kept changing. Try again.".into())
+}
+
 /// Serializes load, pre-staging, delivery, and atomic publish under one lock (`bool` = pre-stdout).
 pub(super) fn run(
     at: Option<&Path>,
@@ -186,16 +218,15 @@ pub(super) fn run(
             .map_err(|e| (true, format!("Cannot lock tutor progress: {e}")))?;
         private(&lock, None).map_err(|e| (true, e))?;
         // Refuse contention rather than hang a shell.
-        if lock.try_lock().is_err() {
-            return Err((true, "Tutor progress is busy; try again".into()));
-        }
+        lock.try_lock().map_err(|error| (true, lock_error(error)))?;
         Some(lock)
     } else {
         None
     };
-    let (mut progress, previous) = match open_at(&root, c"tutor-v1.json", OFlags::RDONLY) {
-        Ok(file) => {
-            private(&file, None).map_err(|e| (true, e))?;
+    let file = progress_file(!mutate, || open_at(&root, c"tutor-v1.json", OFlags::RDONLY))
+        .map_err(|e| (true, e))?;
+    let (mut progress, previous) = match file {
+        Some(file) => {
             let metadata = file.metadata().map_err(|e| (true, e.to_string()))?;
             let identity = (metadata.dev(), metadata.ino());
             let mut bytes = Vec::new();
@@ -210,8 +241,7 @@ pub(super) fn run(
                 Some(identity),
             )
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => (Progress::default(), None),
-        Err(error) => return Err((true, format!("Cannot read tutor progress: {error}"))),
+        None => (Progress::default(), None),
     };
     if !mutate {
         return Ok(deliver(&progress));
@@ -265,4 +295,50 @@ pub(super) fn run(
     }
     publish.map_err(|e| (false, e))?;
     Ok(output)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::TryLockError;
+
+    #[test]
+    fn list_reopens_replaced_progress_at_most_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("progress");
+        let publish = |bytes: &[u8]| {
+            let mut next = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            next.write_all(bytes).unwrap();
+            next.persist(&path).unwrap();
+        };
+        publish(b"old");
+        let stale = File::open(&path).unwrap();
+        publish(b"new");
+        let mut first = Some(stale.try_clone().unwrap());
+        let mut file = progress_file(true, || first.take().map_or_else(|| File::open(&path), Ok))
+            .unwrap()
+            .unwrap();
+        let mut bytes = String::new();
+        file.read_to_string(&mut bytes).unwrap();
+        assert_eq!(bytes, "new");
+
+        let mut opens = 0;
+        let error = progress_file(true, || {
+            opens += 1;
+            assert!(opens <= 3);
+            stale.try_clone()
+        })
+        .unwrap_err();
+        assert_eq!(opens, 3);
+        assert!(!error.contains("owned"));
+    }
+
+    #[test]
+    fn only_contention_is_busy() {
+        assert!(lock_error(TryLockError::WouldBlock).contains("busy"));
+        let cause = std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        let reason = cause.to_string();
+        let message = lock_error(TryLockError::Error(cause));
+        assert!(message.contains(&reason) && !message.contains("busy"));
+    }
 }

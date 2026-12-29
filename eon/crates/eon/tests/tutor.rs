@@ -49,6 +49,16 @@ fn tutor_navigation_json_and_reset_preserve_other_work() {
     assert_eq!(jumped["lessons"][1]["read"], false);
     assert_eq!(jumped["lessons"][4]["read"], true);
     assert_eq!(jumped["check_available"], false);
+    let state = root.join("state/eon/tutor-v1.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&state).unwrap()).unwrap();
+    saved["verified"] = serde_json::json!([jumped["lessons"][0]["id"]]);
+    fs::write(&state, saved.to_string()).unwrap();
+    let list = String::from_utf8(run(root, &["list"]).stdout).unwrap();
+    let rows: Vec<_> = list.lines().skip(1).collect();
+    assert!(rows[0].ends_with(" - verified"));
+    assert!(rows[1].ends_with(" - unread"));
+    assert!(rows[4].starts_with(">  5 ") && rows[4].ends_with(" - read"));
+    assert_eq!(list.matches('>').count(), 1);
     assert!(jumped["check_result"].is_null());
     assert_eq!(json(root, &["next", "--json"])["current_lesson"], 6);
     assert_eq!(
@@ -56,7 +66,6 @@ fn tutor_navigation_json_and_reset_preserve_other_work() {
         false
     );
     assert_eq!(json(root, &["next", "--json"])["current_lesson"], 10);
-    let state = root.join("state/eon/tutor-v1.json");
     let before = fs::read(&state).unwrap();
     json(root, &["list", "--json"]);
     assert_eq!(fs::read(&state).unwrap(), before);
@@ -138,6 +147,14 @@ fn tutor_refuses_bad_arguments_and_state_without_overwriting() {
         assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
         let error: Value = serde_json::from_slice(&output.stdout).unwrap();
         assert!(error["error"]["code"].is_string());
+        if args[0] == "unknown" {
+            let human = run(root, &["unknown"]);
+            let message = error["error"]["message"].as_str().unwrap();
+            assert!(
+                message.contains("Unknown tutor argument") && message.contains("eon tutor --help")
+            );
+            assert!(String::from_utf8(human.stderr).unwrap().contains(message));
+        }
         assert!(!root.join("state").exists());
     }
     let first = json(root, &["--json"]);
@@ -303,6 +320,9 @@ fn initial_picker_header_claims_once_and_only_with_ready_context() {
     let armed = command(eon).args(COMMAND).output().unwrap();
     assert!(armed.status.success(), "{armed:?}");
     assert_eq!(armed.stdout, COMBINED.as_bytes());
+    let (_, writer) = std::io::pipe().unwrap();
+    let failed = command(eon).args(COMMAND).stdout(writer).status().unwrap();
+    assert_eq!(failed.code(), Some(1));
     assert_eq!(
         command(eon)
             .args(COMMAND)
