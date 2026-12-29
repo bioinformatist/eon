@@ -217,7 +217,10 @@ pub fn select<'a>(
             from_flag: true,
         }));
     }
-    let Some(repo) = repository_of(cwd) else {
+    if config.projects.is_empty() {
+        return Ok(None);
+    }
+    let Some(repo) = discover(cwd)? else {
         return Ok(None);
     };
     let matches: Vec<_> = config
@@ -246,33 +249,33 @@ pub fn select<'a>(
 /// nearest ancestor with `.git`. A `.git` file (linked worktree, submodule or separate git dir)
 /// is followed through `gitdir:` and `commondir`, each relative to the file naming it.
 pub fn repository_of(dir: &Path) -> Option<PathBuf> {
-    for at in dir.ancestors() {
-        let dot_git = at.join(".git");
-        let Ok(meta) = fs::metadata(&dot_git) else {
-            continue;
+    discover(dir).ok().flatten()
+}
+
+fn discover(dir: &Path) -> Result<Option<PathBuf>, Failure> {
+    let read = |p: &Path| {
+        crate::slots::private::read_input(p).map_err(|e| (2, format!("{}: {e}", p.display())))
+    };
+    let Some(at) = dir.ancestors().find(|p| p.join(".git").exists()) else {
+        return Ok(None);
+    };
+    let git = at.join(".git");
+    if !git.is_dir()
+        && let Some(line) = read(&git)?.lines().next()
+        && let Some(pointer) = line.strip_prefix("gitdir:")
+        && let Ok(dir) = fs::canonicalize(at.join(pointer.trim()))
+        && dir.join("commondir").exists()
+    {
+        let common = read(&dir.join("commondir"))?;
+        let Ok(mut repo) = fs::canonicalize(dir.join(common.trim())) else {
+            return Ok(None);
         };
-        if meta.is_dir() {
-            return Some(at.to_path_buf());
+        if repo.ends_with(".git") {
+            repo.pop();
         }
-        let text = fs::read_to_string(&dot_git).ok()?;
-        let Some(gitdir) = text.lines().next().and_then(|l| l.strip_prefix("gitdir:")) else {
-            return Some(at.to_path_buf());
-        };
-        let Ok(gitdir) = fs::canonicalize(at.join(gitdir.trim())) else {
-            return Some(at.to_path_buf());
-        };
-        let Ok(common) = fs::read_to_string(gitdir.join("commondir")) else {
-            // A submodule or separate git dir: the checkout is where the `.git` file is.
-            return Some(at.to_path_buf());
-        };
-        let common = fs::canonicalize(gitdir.join(common.trim())).ok()?;
-        return Some(match common.file_name() {
-            Some(name) if name == ".git" => common.parent()?.to_path_buf(),
-            // A worktree of a bare repository.
-            _ => common,
-        });
+        return Ok(Some(repo));
     }
-    None
+    Ok(Some(at.to_path_buf()))
 }
 
 /// The process identity a record keeps: PID and start time in clock ticks since boot.

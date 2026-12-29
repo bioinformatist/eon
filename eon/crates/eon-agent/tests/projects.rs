@@ -593,6 +593,65 @@ fn leads_and_the_popup_are_never_capped() {
 }
 
 #[test]
+fn launch_rejects_unsafe_inputs_before_counting() {
+    let mut failures = Vec::new();
+    for name in ["prompt", "w/.git", "repo/.git/worktrees/w/commondir"] {
+        for kind in ["pipe", "device", "large"] {
+            let root = root();
+            let backend = backend("cl", "claude", "['implement']", "");
+            root.config(&format!("{backend}{}", project("tide", "")));
+            let path = root.p(name);
+            fs::remove_file(&path).unwrap();
+            match kind {
+                "pipe" => {
+                    let mut fifo = Command::new("mkfifo");
+                    assert!(fifo.arg(&path).status().unwrap().success());
+                }
+                "device" => std::os::unix::fs::symlink("/dev/null", &path).unwrap(),
+                _ => fs::write(&path, vec![b'x'; (1 << 20) + 1]).unwrap(),
+            }
+            let prompt = root.p("prompt");
+            let args = ["launch", "--name", "probe-exit", prompt.to_str().unwrap()];
+            let out = if kind == "pipe" {
+                // A blocking open has no writer to wake it.
+                Command::new("timeout")
+                    .args(["10s", env!("CARGO_BIN_EXE_rota")])
+                    .args(args)
+                    .env("ROTA_CONFIG", root.p("config.toml"))
+                    .current_dir(root.p("w"))
+                    .output()
+                    .unwrap()
+            } else {
+                root.rota("w", &args)
+            };
+            let err = text(&out.stderr);
+            let why = if kind == "large" {
+                "1 MiB"
+            } else {
+                "regular file"
+            };
+            if out.status.code() != Some(2)
+                || !err.contains(path.to_str().unwrap())
+                || !err.contains(why)
+                || root.reads() != 0
+                || !root.records().is_empty()
+            {
+                failures.push(format!(
+                    "{name} {kind}: {:?}, {} reads, {err}",
+                    out.status,
+                    root.reads()
+                ));
+            }
+            if name == "w/.git" && kind == "device" {
+                root.config(&backend);
+                assert!(root.rota("w", &args).status.success());
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+#[test]
 fn selection_by_flag_folder_and_worktree() {
     let root = root();
     root.config(&format!(

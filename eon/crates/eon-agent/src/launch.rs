@@ -549,10 +549,10 @@ pub(crate) fn prepare(options: &Options, default_cwd: Option<&Path>) -> Result<P
     let brief = if options.popup {
         None
     } else {
-        let file = fs::canonicalize(&options.prompt_file)
-            .map_err(|e| (2, format!("cannot read prompt file: {e}")))?;
-        let prompt =
-            fs::read_to_string(&file).map_err(|e| (2, format!("cannot read prompt file: {e}")))?;
+        let path = &options.prompt_file;
+        let error = |e| (2, format!("cannot read {}: {e}", path.display()));
+        let file = fs::canonicalize(path).map_err(error)?;
+        let prompt = crate::slots::private::read_input(&file).map_err(error)?;
         if prompt.contains('\0') {
             return Err((2, "prompt contains a NUL byte".into()));
         }

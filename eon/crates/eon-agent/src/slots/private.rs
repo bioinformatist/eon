@@ -28,24 +28,43 @@ pub fn check(path: &Path, noun: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn regular(
+    path: &Path,
+    options: &mut OpenOptions,
+    private: bool,
+) -> io::Result<(File, fs::Metadata)> {
+    let flags = if private { libc::O_NOFOLLOW } else { 0 };
+    let file = options
+        .custom_flags(flags | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || (private && meta.uid() != rustix::process::geteuid().as_raw()) {
+        return Err(io::Error::other(if private {
+            format!("unsafe owner-only file {}", path.display())
+        } else {
+            "not a regular file".into()
+        }));
+    }
+    Ok((file, meta))
+}
+
+pub(crate) fn read_input(path: &Path) -> io::Result<String> {
+    const LIMIT: u64 = 1 << 20;
+    let (file, _) = regular(path, OpenOptions::new().read(true), false)?;
+    let mut bytes = Vec::new();
+    if file.take(LIMIT + 1).read_to_end(&mut bytes)? as u64 > LIMIT {
+        return Err(io::Error::other("file exceeds 1 MiB"));
+    }
+    String::from_utf8(bytes).map_err(io::Error::other)
+}
+
 /// Opens `path`, checked on the descriptor itself so a swapped path, link, FIFO or another
 /// user's file is never used. A mode open to group or others is refused unless `loose`.
 fn open(path: &Path, options: &mut OpenOptions, loose: bool) -> io::Result<Option<File>> {
-    let file = match options
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
+    let (file, meta) = match regular(path, options, true) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         file => file?,
     };
-    let meta = file.metadata()?;
-    let own = meta.is_file() && meta.uid() == rustix::process::geteuid().as_raw();
-    if !own {
-        return Err(io::Error::other(format!(
-            "unsafe owner-only file {}",
-            path.display()
-        )));
-    }
     if !loose && !owner_only(&meta) {
         return Err(io::Error::other(format!(
             "unsafe permissions, use chmod 600 {}",

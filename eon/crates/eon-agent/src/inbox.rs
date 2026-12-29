@@ -8,14 +8,21 @@ use slots::private::{Access, lock, lockfile};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::File,
-    io::{Read, Write},
-    os::unix::fs::FileExt,
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::fs::{FileExt, MetadataExt},
     path::{Path, PathBuf},
     process::Command,
     time::Duration,
 };
 
 const SCHEMA: u32 = 1;
+const LAST_ID: &str = "last-id.v1";
+#[cfg(not(test))]
+const JSONL_LIMIT: usize = 16 * 1024 * 1024;
+#[cfg(test)]
+const JSONL_LIMIT: usize = 4096;
+// New entries stop at JSONL_LIMIT. Keep the same amount again for answers.
+const WITH_ANSWERS: usize = 2 * JSONL_LIMIT;
 const DEFAULT_ALARM_SECONDS: u64 = 900;
 const HELP: &str = "Fleet/experimental (hidden from user help).\n\
 Usage: {p} inbox ask --bead ID --agent NAME --kind REQUEST|BLOCKED|HANDOFF|READY|PLAN_READY [--pane NAME] [--inbox FILE] [--rec TEXT] [--created RFC3339] [--json] -- TEXT\n\
@@ -165,39 +172,99 @@ fn acquire_lock(sf: &Path, name: &str, wait: Option<Duration>) -> Result<File, F
         .then_some(f)
         .ok_or_else(|| (1, "inbox lock busy".into()))
 }
+fn full(path: &Path, limit: usize, reason: &str) -> Failure {
+    let file = path.display();
+    let action = if path.ends_with("requests.jsonl") {
+        "Shorten the new text or archive completed requests, keeping the highest ID"
+    } else {
+        "Archive inactive watches"
+    };
+    io_failure(format!(
+        "{file}: {reason} the limit of {limit} bytes. {action} and retry."
+    ))
+}
 fn read_jsonl<T: DeserializeOwned>(
     path: &Path,
+    limit: usize,
     mut check: impl FnMut(&T) -> Result<(), String>,
 ) -> Result<Vec<T>, Failure> {
-    let Some(mut f) = lockfile(path, Access::Read, true).map_err(io_failure)? else {
+    let Some(f) = lockfile(path, Access::Read, true).map_err(io_failure)? else {
         return Ok(Vec::new());
     };
-    let mut text = String::new();
-    f.read_to_string(&mut text).map_err(io_failure)?;
+    let mut reader = BufReader::new(f.take(limit as u64 + 1));
+    let mut line = String::new();
     let (mut rows, loc) = (Vec::new(), path.display());
-    for (i, line) in text.lines().enumerate() {
+    for ln in 1.. {
+        line.clear();
+        let error = |e| io_failure(format!("{loc}:{ln}: {e}"));
+        let read = reader.read_line(&mut line);
+        if reader.get_ref().limit() == 0 {
+            return Err(full(path, limit, "file exceeds"));
+        }
+        if read.map_err(error)? == 0 {
+            break;
+        }
         if line.trim().is_empty() {
             continue;
         }
-        let ln = i + 1;
-        let rec: T = serde_json::from_str(line)
+        let rec: T = serde_json::from_str(&line)
             .map_err(|e| (1, format!("{loc}:{ln}: malformed inbox record: {e}")))?;
         check(&rec).map_err(|e| (1, format!("{loc}:{ln}: malformed inbox record: {e}")))?;
         rows.push(rec);
     }
     Ok(rows)
 }
-fn write_jsonl<T: Serialize>(path: &Path, rows: &[T]) -> Result<(), Failure> {
+fn write_jsonl<T: Serialize>(path: &Path, rows: &[T], limit: usize) -> Result<(), Failure> {
+    let buf = encode_jsonl(path, rows, limit)?;
+    atomic_write(path, &buf).map_err(io_failure)
+}
+fn encode_jsonl<T: Serialize>(path: &Path, rows: &[T], limit: usize) -> Result<Vec<u8>, Failure> {
     let mut buf = Vec::new();
     for r in rows {
         serde_json::to_writer(&mut buf, r).map_err(io_failure)?;
         buf.push(b'\n');
+        if buf.len() > limit {
+            return Err(full(path, limit, "update would exceed"));
+        }
     }
-    atomic_write(path, &buf).map_err(io_failure)
+    Ok(buf)
+}
+// Under .lock, remember IDs from older stores too, before their completed rows can be archived.
+fn last_id(sf: &Path, rows: &[AskRecord]) -> Result<u64, Failure> {
+    let path = store(sf, LAST_ID);
+    let last = slots::private::read::<u64>(&path, "inbox")
+        .map_err(|e| io_failure(format!("{}: {e}", path.display())))?;
+    let max = rows
+        .iter()
+        .filter_map(|r| parse_id(&r.id).ok())
+        .chain(last)
+        .max()
+        .unwrap_or(0);
+    if max > last.unwrap_or(0) {
+        atomic_write(&path, max.to_string().as_bytes()).map_err(io_failure)?;
+    }
+    Ok(max)
+}
+
+fn answer_limit(path: &Path, rows: &[AskRecord]) -> Result<usize, Failure> {
+    // Leave a timestamp for each pending delivery and an equal share for each unanswered ask.
+    let open = rows.iter().filter(|r| r.answered.is_none()).count();
+    let unanswered = rows.iter().filter(|r| r.answer.is_none()).count();
+    let room = WITH_ANSWERS - 20 * (open - unanswered);
+    if unanswered <= 1 {
+        return Ok(room - 20);
+    }
+    let used = encode_jsonl(path, rows, WITH_ANSWERS)?.len();
+    let share = room.saturating_sub(used) / unanswered;
+    Ok(room - share * (unanswered - 1) - 20)
 }
 fn read_asks(sf: &Path) -> Result<Vec<AskRecord>, Failure> {
+    load_asks(sf, WITH_ANSWERS)
+}
+fn load_asks(sf: &Path, limit: usize) -> Result<Vec<AskRecord>, Failure> {
     let mut ids = BTreeSet::new();
-    read_jsonl(&store(sf, "requests.jsonl"), |r| validate_ask(r, &mut ids))
+    let path = store(sf, "requests.jsonl");
+    read_jsonl(&path, limit, |r| validate_ask(r, &mut ids))
 }
 
 /// Upserts a watched builder into `<state_dir>/inbox/watched.jsonl` under bounded lock.
@@ -214,10 +281,10 @@ pub fn register_watch(state_file: &Path, entry: WatchEntry) -> Result<WatchRecor
     validate_watch(&rec).map_err(|e| (2, e))?;
     let _lock = acquire_lock(state_file, ".lock", Some(session::LOCK_WAIT))?;
     let path = store(state_file, "watched.jsonl");
-    let mut rows = read_jsonl(&path, validate_watch)?;
+    let mut rows = read_jsonl(&path, JSONL_LIMIT, validate_watch)?;
     rows.retain(|r| !(r.bead == rec.bead && r.agent == rec.agent));
     rows.push(rec.clone());
-    write_jsonl(&path, &rows)?;
+    write_jsonl(&path, &rows, JSONL_LIMIT)?;
     Ok(rec)
 }
 
@@ -234,9 +301,9 @@ fn file_ask(
         None => now_s,
     };
     let _lock = acquire_lock(sf, ".lock", Some(session::LOCK_WAIT))?;
-    let mut asks = read_asks(sf)?;
+    let mut asks = load_asks(sf, JSONL_LIMIT)?;
     let w = if !vals.contains_key("--pane") || !vals.contains_key("--inbox") {
-        let rows = read_jsonl(&store(sf, "watched.jsonl"), validate_watch)?;
+        let rows = read_jsonl(&store(sf, "watched.jsonl"), JSONL_LIMIT, validate_watch)?;
         rows.iter()
             .rev()
             .find(|x| x.bead == *bead && x.agent == *agent)
@@ -256,12 +323,7 @@ fn file_ask(
         .map(PathBuf::from)
         .or(wi)
         .ok_or_else(|| miss("--inbox"))?;
-    let max = asks
-        .iter()
-        .filter_map(|r| parse_id(&r.id).ok())
-        .max()
-        .unwrap_or(0);
-    let next = max
+    let next = last_id(sf, &asks)?
         .checked_add(1)
         .ok_or_else(|| (1, "ask id overflow".into()))?;
     let rec = AskRecord {
@@ -280,7 +342,11 @@ fn file_ask(
     };
     validate_ask(&rec, &mut BTreeSet::new()).map_err(|e| (2, e))?;
     asks.push(rec.clone());
-    write_jsonl(&store(sf, "requests.jsonl"), &asks)?;
+    let path = store(sf, "requests.jsonl");
+    let buf = encode_jsonl(&path, &asks, JSONL_LIMIT)?;
+    // Reserve before publication. An interrupted write may skip an ID but cannot repeat it.
+    atomic_write(&store(sf, LAST_ID), rec.id.as_bytes()).map_err(io_failure)?;
+    atomic_write(&path, &buf).map_err(io_failure)?;
     Ok(rec)
 }
 
@@ -320,28 +386,47 @@ fn append_inbox_at(
     ts: &str,
     before_write: impl FnOnce(),
 ) -> Result<(), Failure> {
-    let mut bytes = Vec::new();
-    f.read_to_end(&mut bytes).map_err(io_failure)?;
     let body = answer.replace(['\r', '\n'], " ");
     let mark = format!(" lead [ask:{id}]: {body}");
-    let delivered = bytes.split(|&b| b == b'\n').any(|line| {
-        let line = line.strip_suffix(b"\r").unwrap_or(line);
-        line.strip_prefix(b"- ")
-            .and_then(|s| s.strip_suffix(mark.as_bytes()))
-            .is_some_and(|stamp| !stamp.is_empty() && !stamp.contains(&b' '))
-    });
-    if !delivered {
-        before_write();
-        // Another writer may have appended an unfinished line during the scan.
-        let mut last = *b"\n";
-        if let Some(offset) = f.metadata().map_err(io_failure)?.len().checked_sub(1) {
-            f.read_exact_at(&mut last, offset).map_err(io_failure)?;
-        }
-        let sep = if last == *b"\n" { "" } else { "\n" };
-        let buf = format!("{sep}- {ts}{mark}\n");
-        f.write_all(buf.as_bytes()).map_err(io_failure)?;
-        f.sync_data().map_err(io_failure)?;
+    let size = f.metadata().map_err(io_failure)?.len();
+    // Match "- STAMP" followed by the exact mark, even across buffers and at an unfinished EOF.
+    enum Step {
+        Start,
+        Dash,
+        First,
+        Stamp,
+        Tail(usize),
+        Cr,
+        Skip,
     }
+    use Step::*;
+    let mut step = Start;
+    let reader = BufReader::new((&f).take(size));
+    for byte in reader.bytes().chain([Ok(b'\n')]) {
+        step = match (step, byte.map_err(io_failure)?) {
+            (Tail(n), b'\n') if n == mark.len() => return Ok(()),
+            (Cr, b'\n') => return Ok(()),
+            (_, b'\n') => Start,
+            (Start, b'-') => Dash,
+            (Dash, b' ') => First,
+            (First, b' ') => Skip,
+            (Stamp, b' ') => Tail(1),
+            (First | Stamp, _) => Stamp,
+            (Tail(n), b'\r') if n == mark.len() => Cr,
+            (Tail(n), b) if mark.as_bytes().get(n) == Some(&b) => Tail(n + 1),
+            _ => Skip,
+        };
+    }
+    before_write();
+    // Another writer may have appended an unfinished line during the scan.
+    let mut last = *b"\n";
+    if let Some(offset) = f.metadata().map_err(io_failure)?.len().checked_sub(1) {
+        f.read_exact_at(&mut last, offset).map_err(io_failure)?;
+    }
+    let sep = if last == *b"\n" { "" } else { "\n" };
+    let buf = format!("{sep}- {ts}{mark}\n");
+    f.write_all(buf.as_bytes()).map_err(io_failure)?;
+    f.sync_data().map_err(io_failure)?;
     Ok(())
 }
 
@@ -397,6 +482,9 @@ fn answer_ask(
     let (bead, agent, pane, inbox, file) = {
         let _lock = acquire_lock(sf, ".lock", wait)?;
         let mut asks = read_asks(sf)?;
+        let path = store(sf, "requests.jsonl");
+        let limit = answer_limit(&path, &asks)?;
+        last_id(sf, &asks)?;
         let ask = open_ask(&mut asks, id)?;
         let pane = po.unwrap_or(&ask.pane).to_owned();
         let inbox = io.unwrap_or(&ask.inbox).to_path_buf();
@@ -405,15 +493,27 @@ fn answer_ask(
             usage(same, "ask has conflicting pending answer or target")?;
         }
         let file = open_inbox(&inbox)?;
+        let target = file.metadata().map_err(io_failure)?;
+        let counter = store(sf, LAST_ID).metadata().map_err(io_failure)?;
+        if (target.dev(), target.ino()) == (counter.dev(), counter.ino()) {
+            return Err((
+                2,
+                format!(
+                    "{} is the request ID counter. Choose a different --inbox file.",
+                    inbox.display()
+                ),
+            ));
+        }
         let (bead, agent) = (ask.bead.clone(), ask.agent.clone());
         if ask.answer.is_none() {
             ask.answer = Some(answer.to_owned());
             (ask.pane, ask.inbox) = (pane.clone(), inbox.clone());
-            write_jsonl(&store(sf, "requests.jsonl"), &asks)?;
+            write_jsonl(&path, &asks, limit)?;
         }
         (bead, agent, pane, inbox, file)
     };
-    append_inbox_at(file, id, answer, &utc(clock()), || ())?;
+    append_inbox_at(file, id, answer, &utc(clock()), || ())
+        .map_err(|(code, e)| (code, format!("{}: {e}", inbox.display())))?;
     let f = [
         ("{pane}", pane.as_str()),
         ("{bead}", &bead),
@@ -431,7 +531,7 @@ fn answer_ask(
     let created = rfc3339(&ask.created).unwrap_or(0);
     ask.answered = Some(utc(clock().max(created)));
     let updated = ask.clone();
-    write_jsonl(&store(sf, "requests.jsonl"), &asks)?;
+    write_jsonl(&store(sf, "requests.jsonl"), &asks, WITH_ANSWERS)?;
     Ok(updated)
 }
 
@@ -552,7 +652,8 @@ pub fn cli(
             emit(serde_json::to_value(&r).unwrap(), s);
         }
         _ => {
-            let mut rows = read_jsonl(&store(&cfg.state_file, "watched.jsonl"), validate_watch)?;
+            let path = store(&cfg.state_file, "watched.jsonl");
+            let mut rows = read_jsonl(&path, JSONL_LIMIT, validate_watch)?;
             rows.sort_by_key(|r| rfc3339(&r.launched).unwrap_or(0));
             println!("{}", serde_json::to_string_pretty(&rows).unwrap());
         }
@@ -658,7 +759,7 @@ mod tests {
         register_watch(&sf, watch("b1", "a1", "pane-1", &i1, p)).unwrap();
         register_watch(&sf, watch("b1", "a1", "pane-2", &i2, p)).unwrap();
         register_watch(&sf, watch("b1", "a2", "pane-rev", &i3, p)).unwrap();
-        let rows = read_jsonl(&store(&sf, "watched.jsonl"), validate_watch).unwrap();
+        let rows = read_jsonl(&store(&sf, "watched.jsonl"), JSONL_LIMIT, validate_watch).unwrap();
         assert_eq!(rows.len(), 2);
 
         let r1 = ask(&sf, "b1", "a1", None, Kind::Request, 1_700_000_000).unwrap();
@@ -684,13 +785,150 @@ mod tests {
             row.id = id.into();
             row.created = utc(90);
         }
-        write_jsonl(&store(&sf, "requests.jsonl"), &records).unwrap();
+        write_jsonl(&store(&sf, "requests.jsonl"), &records, JSONL_LIMIT).unwrap();
         let rows = list_asks(&sf, 99, 1, false, false).unwrap();
         let ids: Vec<_> = rows.iter().map(|(r, _, _)| r.id.as_str()).collect();
         assert_eq!(ids, ["2", "10", "1"]);
         assert_eq!((rows[2].1, rows[2].2), (0, false));
         let done = ans(&sf, &["nudge"], "ok", &[], 98, ok).unwrap();
         assert_eq!(done.answered, Some(r.created));
+    }
+
+    #[test]
+    fn delivery_cannot_overwrite_the_request_counter() {
+        let d = tempfile::tempdir().unwrap();
+        let sf = d.path().join("s/a");
+        let counter = store(&sf, "last-id.v1");
+        let request = ask(&sf, "b", "a", Some(&counter), Kind::Request, 0).unwrap();
+        let alias = d.path().join("alias");
+        fs::hard_link(&counter, &alias).unwrap();
+        let send = |opts: &[(&'static str, &str)]| ans(&sf, &["nudge"], "ok", opts, 1, ok);
+        let override_path = [("--inbox", alias.to_str().unwrap())];
+        for opts in [&[][..], &override_path[..]] {
+            let err = send(opts).unwrap_err();
+            assert_eq!(err.0, 2);
+            assert_eq!(rd(&counter), request.id);
+            assert_eq!(read_asks(&sf).unwrap()[0], request);
+        }
+        let safe = d.path().join("last-id.v1");
+        send(&[("--inbox", safe.to_str().unwrap())]).unwrap();
+        assert!(rd(&safe).contains("[ask:1]: ok"));
+        let next = ask(&sf, "b", "a", Some(&safe), Kind::Request, 2).unwrap();
+        assert_eq!(next.id, "2");
+    }
+
+    #[test]
+    fn one_answer_cannot_spend_another_open_requests_space() {
+        let d = tempfile::tempdir().unwrap();
+        let sf = d.path().join("s/a");
+        let inbox = d.path().join("I");
+        let req = store(&sf, "requests.jsonl");
+        for _ in 0..2 {
+            ask(&sf, "b", "a", Some(&inbox), Kind::Request, 0).unwrap();
+        }
+        let mut rows = read_asks(&sf).unwrap();
+        rows[0]
+            .text
+            .push_str(&"x".repeat(JSONL_LIMIT - rd(&req).len()));
+        write_jsonl(&req, &rows, JSONL_LIMIT).unwrap();
+        let big = "x".repeat(JSONL_LIMIT - 18);
+        assert!(ans(&sf, &["nudge"], &big, &[], 1, ok).is_err());
+        assert_eq!(read_asks(&sf).unwrap(), rows);
+        for id in ["2", "1"] {
+            answer_ask(&sf, &cfg(&["nudge"]), id, "ok", &map(&[]), || 2, None, ok).unwrap();
+        }
+        assert_eq!(rd(&inbox).matches("]: ok").count(), 2);
+    }
+
+    #[test]
+    fn archiving_completed_asks_cannot_reuse_a_delivery_id() {
+        let d = tempfile::tempdir().unwrap();
+        let sf = d.path().join("s/a");
+        let inbox = d.path().join("I");
+        let new = || ask(&sf, "b", "a", Some(&inbox), Kind::Request, 0).unwrap();
+        let first = new();
+        ans(&sf, &["nudge"], "ok", &[], 1, ok).unwrap();
+        fs::rename(store(&sf, "requests.jsonl"), d.path().join("archive")).unwrap();
+        let next = new();
+        answer_ask(
+            &sf,
+            &cfg(&["nudge"]),
+            &next.id,
+            "ok",
+            &map(&[]),
+            || 2,
+            None,
+            ok,
+        )
+        .unwrap();
+        assert_ne!(first.id, next.id);
+        assert_eq!(rd(&inbox).matches("]: ok").count(), 2);
+    }
+
+    #[test]
+    fn long_bullets_and_stamps_do_not_block_or_duplicate_delivery() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("I");
+        let bullet = format!("- {}", "q".repeat(2 * JSONL_LIMIT));
+        let send = || append_inbox_at(open_inbox(&p).unwrap(), "1", "ok", &utc(0), || ()).unwrap();
+        fs::write(&p, &bullet).unwrap();
+        send();
+        assert_eq!(rd(&p), format!("{bullet}\n- {} lead [ask:1]: ok\n", utc(0)));
+        let delivered = format!("{bullet} lead [ask:1]: ok\r\n");
+        fs::write(&p, &delivered).unwrap();
+        send();
+        assert_eq!(rd(&p), delivered);
+    }
+
+    #[test]
+    fn delivery_scan_stops_at_a_match_before_the_end_of_the_file() {
+        use std::io::Seek;
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("I");
+        let data = format!("- {} lead [ask:1]: ok\n{}", utc(0), "x".repeat(65536));
+        fs::write(&p, &data).unwrap();
+        let f = open_inbox(&p).unwrap();
+        let mut position = f.try_clone().unwrap();
+        append_inbox_at(f, "1", "ok", &utc(1), || panic!()).unwrap();
+        assert!(position.stream_position().unwrap() < data.len() as u64);
+    }
+
+    #[test]
+    fn full_store_refuses_new_asks_but_finishes_existing_answers() {
+        let d = tempfile::tempdir().unwrap();
+        let sf = d.path().join("s/a");
+        let req = store(&sf, "requests.jsonl");
+        let inbox = d.path().join("INBOX.md");
+        let new = || ask(&sf, "b", "a", Some(&inbox), Kind::Request, 0);
+        new().unwrap();
+        let mut rows = read_asks(&sf).unwrap();
+        rows[0].text = "x".repeat(JSONL_LIMIT - rd(&req).len() + rows[0].text.len());
+        write_jsonl(&req, &rows, JSONL_LIMIT).unwrap();
+        let before = rd(&req);
+        assert!(new().unwrap_err().1.contains(req.to_str().unwrap()));
+        assert_eq!(rd(&req), before);
+        let body = "y".repeat(512);
+        let record = format!("- {} lead [ask:1]: {body}\r\n", utc(0));
+        let delivered = "q".repeat(65536) + "\n" + &record;
+        fs::write(&inbox, &delivered).unwrap();
+        let done = ans(&sf, &["nudge"], &body, &[], 1, ok).unwrap();
+        assert!(new().is_err());
+        assert_eq!(done.answer, Some(body));
+        assert_eq!(read_asks(&sf).unwrap(), [done]);
+        assert_eq!(rd(&inbox), delivered);
+    }
+
+    #[test]
+    fn oversized_store_is_not_parsed_as_an_empty_inbox() {
+        let d = tempfile::tempdir().unwrap();
+        let sf = d.path().join("s/a");
+        let req = store(&sf, "requests.jsonl");
+        launch::ensure_parent(&req).unwrap();
+        let bytes = " ".repeat(2 * JSONL_LIMIT + 1);
+        fs::write(&req, &bytes).unwrap();
+        let err = read_asks(&sf).unwrap_err();
+        assert!(err.1.contains(req.to_str().unwrap()));
+        assert_eq!(rd(&req), bytes);
     }
 
     #[test]
@@ -928,10 +1166,8 @@ mod tests {
         // Malformed watched.jsonl and symlink requests.jsonl both fail closed without overwrite.
         let wp = store(&sf, "watched.jsonl");
         fs::write(&wp, "{bad\n").unwrap();
-        assert_eq!(
-            (read_jsonl(&wp, validate_watch).unwrap_err().0, rd(&wp)),
-            (1, "{bad\n".into())
-        );
+        let error = read_jsonl(&wp, JSONL_LIMIT, validate_watch).unwrap_err();
+        assert_eq!((error.0, rd(&wp)), (1, "{bad\n".into()));
         fs::remove_file(&req).unwrap();
         let target = d.path().join("target.jsonl");
         fs::write(&target, format!("{good}\n")).unwrap();

@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon agent` rejects pipes, devices and files over 1 MiB for launch prompts and Git pointers, scans delivery files in chunks during `inbox answer`, limits new requests and watches to 16 MiB per store, and cannot list or answer requests in stores over 32 MiB (eon-llkz9).
 - `eon agent launch --pane` now names an unsafe state folder and tells you how to respond when an agent requests input without a message or title (eon-en2ki).
 - When a short window ID matches no running window after its supervisor died, `unknown-window` errors now name up to three matching full IDs that Eon finds and can select, and `eon window attach FULL-ID` to recover surviving terminals (`eon-f5bds`).
 - When Detach has no shortcut, `eon tutor` now shows how to detach from the Window menu and return from another shell (eon-zslor).
