@@ -292,7 +292,13 @@ commands support `--dry-run`. Rollback uses an already installed version and
 does not download it again. Removal deletes only installer-owned command and
 current links; a replaced user command is preserved.
 
-`eon update --install` may fail in a build from before the move to `eonterm/eon`.
+Eon moved from `Yazelix/eon` to `eonterm/eon`. On `v0.1.29-rc.1`,
+`eon update --check` rejects the prerelease tag before contacting GitHub
+and prints `Update: unknown (provenance-invalid)`. With that prefix selected,
+`eon update --install` reports `Install: refused, provenance-invalid`.
+Older builds that reach the former repository may report HTTP 301
+(`remote-unavailable`).
+
 Repeat the [verified install](#install-a-release) once into the same `--prefix`,
 then start new windows with `PREFIX/bin/eon`. Old payloads and live work stay.
 

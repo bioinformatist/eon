@@ -47,12 +47,18 @@ fn version(value: &str) -> Option<[u64; 3]> {
     ])
 }
 
-fn archive_version(url: &str) -> Option<(&str, &str)> {
-    let path = url
-        .strip_prefix(REPOSITORY)?
-        .strip_prefix("/releases/download/v")?;
+fn archive_version(path: &str) -> Option<(&str, &str)> {
+    let path = path.strip_prefix("/releases/download/v")?;
     let (tag, file) = path.split_once('/')?;
-    let number = tag.split_once('-').map_or(tag, |(number, _)| number);
+    let number = if let Some((number, suffix)) = tag.split_once('-') {
+        let publishable = |b: u8| b.is_ascii_alphanumeric() || b == b'.';
+        if suffix.is_empty() || !suffix.bytes().all(publishable) {
+            return None;
+        }
+        number
+    } else {
+        tag
+    };
     version(number)?;
     (file == format!("eon-{number}-x86_64-linux.tar.zst")).then_some((number, tag))
 }
@@ -185,15 +191,20 @@ pub(super) fn inspect(
     if *recorded_hash != hash {
         return Some(report);
     }
-    let Some((number, tag)) = archive_version(url) else {
-        return Some(report);
-    };
-    if let Some((_, suffix)) = tag.split_once('-') {
-        let publishable = |b: u8| b.is_ascii_alphanumeric() || b == b'.';
-        if !suffix.is_empty() && suffix.bytes().all(publishable) {
-            let message = "This is a prerelease install; eon update covers stable releases only. Reinstall from a stable release or inspect and update manually.";
+    let Some((number, tag)) = url.strip_prefix(REPOSITORY).and_then(archive_version) else {
+        if url
+            .strip_prefix("https://github.com/Yazelix/eon")
+            .and_then(archive_version)
+            .is_some()
+        {
+            let message = "Eon moved from Yazelix/eon to eonterm/eon. Reinstall a verified stable release into the same prefix.";
             unavailable(&mut report, "provenance-invalid", message);
         }
+        return Some(report);
+    };
+    if tag != number {
+        let message = "This is a prerelease install; eon update covers stable releases only. Reinstall from a stable release or inspect and update manually.";
+        unavailable(&mut report, "provenance-invalid", message);
         return Some(report);
     }
     let entry = root.join("eon");
@@ -1480,10 +1491,14 @@ pub(super) mod tests {
         let receipt = text(&source).unwrap().replace("v0.1.21/", "v0.1.21-rc.1/");
         let manual = "This prefix lacks a valid installer-owned selector and receipt chain; inspect it manually.";
         let prerelease = "This is a prerelease install; eon update covers stable releases only. Reinstall from a stable release or inspect and update manually.";
+        let moved = "Eon moved from Yazelix/eon to eonterm/eon. Reinstall a verified stable release into the same prefix.";
+        let old_prerelease = receipt.replace("eonterm", "Yazelix");
         for (receipt, expected) in [
             (receipt.replace("rc.1", "rc.01"), prerelease),
-            (text(&source).unwrap().replace("eonterm", "Yazelix"), manual),
-            (receipt.replace("eonterm", "Yazelix"), manual),
+            (text(&source).unwrap().replace("eonterm", "Yazelix"), moved),
+            (old_prerelease.replace("rc.1", "rc+1"), manual),
+            (old_prerelease, moved),
+            (receipt.replace("eonterm", "fork"), manual),
             (receipt.replace("eon-0.1.21", "eon-0.1.22"), manual),
             (receipt.replace("-rc.1/", "-/"), manual),
             (receipt.replace("rc.1", "rc-1"), manual),

@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- For archives from `Yazelix/eon`, `eon update` explains the move to `eonterm/eon` and recommends reinstalling a verified stable release into the same prefix (`eon-51byn`).
 - For archive installs, `eon update` reports a missing target without blaming the archive’s origin, identifies interruptions at confirmation and keeps competing updates out until it reads the result (`eon-hh1ui`).
 - `eon update` withdraws the install offer when release checks fail, timestamps ambiguous checks, skips another Nix read on decline and distinguishes failed profile reads from changes (`eon-ehqd3`).
 - `eon update` now shows the calling window’s version when available and gives specific guidance for configuration and launcher failures (`eon-wnrv1`).
@@ -657,8 +658,11 @@ This version was cut on 2026-12-21 and published on 2026-12-22.
 
 - Action needed: Eon's repository moved from `Yazelix/eon` to `eonterm/eon`,
   and updates and releases use only the new name. In builds from before the
-  move, `eon update --check` and `eon update --install` may fail with HTTP 301
-  (`remote-unavailable`), and `nix profile upgrade` keeps the old source. For the
+  move, `eon update --check` and `eon update --install` can fail locally
+  with `unknown (provenance-invalid)` on `v0.1.29-rc.1` or report HTTP 301
+  (`remote-unavailable`) if they reach the old repository. For archive installs,
+  repeat the [verified install](docs/INSTALLER.md#install-a-release) into the
+  same prefix. `nix profile upgrade` keeps the old source. For the
   default package on `main`, run `nix build --no-link --refresh github:eonterm/eon/main`,
   then `nix profile remove eon` and `nix profile add --refresh github:eonterm/eon/main`.
   The [migration steps](docs/USAGE.md#move-a-pre-transfer-nix-entry) cover other

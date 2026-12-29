@@ -107,12 +107,26 @@ impl TestProcess {
 
 impl Drop for TestProcess {
     fn drop(&mut self) {
-        let _ = fs::write(&self.stop, "");
-        if self.child.try_wait().ok().flatten().is_none() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        match self.child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                let _ = fs::write(&self.stop, "");
+            }
+            Err(_) => {}
         }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
+}
+
+#[test]
+fn dropping_a_finished_test_process_leaves_no_stop_file() {
+    let root = tempfile::tempdir().unwrap();
+    let stop = root.path().join("stop");
+    let mut process = TestProcess::spawn(&mut Command::new("true"), stop.clone());
+    assert!(process.child.wait().unwrap().success());
+    drop(process);
+    assert!(!stop.try_exists().unwrap());
 }
 
 struct ManagedChild(Child);
