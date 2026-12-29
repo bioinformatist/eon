@@ -392,8 +392,9 @@ fn terminal_check(inputs: &Inputs, caller: &CallerBuild, infocmp: Option<&Path>)
     let status = infocmp.map(|program| {
         let mut command = Command::new(program);
         command.args(["-x", "eon"]);
-        if inside && let Ok(launch) = &inputs.launch {
-            match launch.caller_terminfo_dirs() {
+        if inside && let Some(captured) = launch::caller_terminfo_dirs(inputs.launch.as_ref().ok())
+        {
+            match captured {
                 Some(dirs) => {
                     command.env("TERMINFO_DIRS", dirs);
                 }

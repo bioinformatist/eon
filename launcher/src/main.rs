@@ -2,7 +2,7 @@
 
 //! Stands in for the makeWrapper scripts of the relinked bundle. A copy of this static
 //! program replaces each wrapper, applies that wrapper's environment relative to the tree
-//! it runs from, and runs the wrapped program with the same arguments, argv[0] included.
+//! it runs from, and preserves argv[0] for command dispatch.
 
 use std::{
     env,
@@ -45,6 +45,15 @@ fn prefix(path: &[u8], current: &OsStr) -> OsString {
     OsString::from_vec(elements.join(&b':'))
 }
 
+fn saved_value(name: impl AsRef<OsStr>) -> OsString {
+    let Some(original) = env::var_os(name) else {
+        return OsString::from("-");
+    };
+    let mut value = OsString::from("+");
+    value.push(original);
+    value
+}
+
 fn launch() -> io::Result<()> {
     let executable = env::current_exe()?.into_os_string().into_vec();
     let (root, wrapper) = WRAPPERS
@@ -63,6 +72,17 @@ fn launch() -> io::Result<()> {
     let mut arguments = env::args_os();
     let mut command = Command::new(OsString::from_vec(relocate(wrapper.target)));
     if let Some(argv0) = arguments.next() {
+        #[cfg(target_os = "linux")]
+        if argv0 == "eon" && wrapper.program.ends_with("/bin/eon") {
+            // current_exe resolves away the session link, and PATH may now select another build.
+            let path = OsStr::from_bytes(rustix::param::linux_execfn().to_bytes());
+            let launcher = if path.is_empty() {
+                OsStr::from_bytes(&executable).to_owned()
+            } else {
+                std::path::absolute(path)?.into_os_string()
+            };
+            command.env("EON_LAUNCH_EXECFN", launcher);
+        }
         command.arg0(argv0);
     }
     command.args(arguments);
@@ -84,6 +104,13 @@ fn launch() -> io::Result<()> {
             });
         command.env(name, value);
     }
+    if wrapper.program.ends_with("/bin/eon") {
+        command.env_remove("EON_LAUNCH_FACTS");
+        command.env(
+            "EON_LAUNCH_SAVED_TERMINFO_DIRS",
+            saved_value("TERMINFO_DIRS"),
+        );
+    }
     if wrapper.program.ends_with("/bin/eon-venus") {
         let mut originals = Vec::new();
         for (name, _) in command.get_envs() {
@@ -93,15 +120,7 @@ fn launch() -> io::Result<()> {
             if env::var_os(&saved).is_some_and(|v| matches!(v.as_bytes(), b"-" | [b'+', ..])) {
                 continue;
             }
-            let value = match env::var_os(name) {
-                Some(original) => {
-                    let mut value = OsString::from("+");
-                    value.push(original);
-                    value
-                }
-                None => OsString::from("-"),
-            };
-            originals.push((saved, value));
+            originals.push((saved, saved_value(name)));
         }
         command.envs(originals);
         for (name, path) in wrapper.set_default {

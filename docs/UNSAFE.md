@@ -74,8 +74,8 @@ Some of these sites could use a safe API from a crate that Eon does not depend o
 - **Runtime's `localtime_r`**: `jiff` could replace it.
 - **Runtime's home-directory lookup and Orbit's test helpers**: `nix` could replace them.
 - **rota's signal handlers**: `signal-hook` could replace them.
-- **The macOS launcher**: rustix could replace its two declarations, but the launcher has no
-  dependencies.
+- **The macOS launcher**: rustix could replace its two declarations. The launcher uses rustix
+  on Linux and has no dependencies on macOS.
 - **mac-proof**: its array construction and its libdispatch queue could use `objc2-foundation`
   and `dispatch2`.
 

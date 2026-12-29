@@ -7,6 +7,10 @@ publish = false
 
 [workspace]
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Use startup auxv without /proc access. Static musl needs runtime's direct getauxval link.
+rustix = { version = "=1.1.4", default-features = false, features = ["param", "runtime", "use-libc-auxv"] }
+
 [lints.rust]
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"

@@ -30549,7 +30549,7 @@ fn update_direct_checks_and_installs_only_through_the_owned_payload_helper() {
     let tools = root.join("tools");
     fs::create_dir(&tools).unwrap();
     symlink(path_executable("cat"), tools.join("cat")).unwrap();
-    // Reproduce the archive wrapper's preserved argv[0], including a shell's bare name.
+    // Exercise the bare-name fallback by running the payload without its wrapper.
     let check = |program: &Path, directories: &[PathBuf]| {
         let path = std::env::join_paths(directories.iter().chain([&tools])).unwrap();
         let mut command = if program == Path::new("eon") {

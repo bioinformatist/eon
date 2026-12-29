@@ -301,6 +301,96 @@ in
       done
     done
 
+    # Inside a pane, infocmp must see the shell's search path before Eon repairs it.
+    mkdir home/empty
+    info="$root${lib.head eonWrapper.environment.prefix.TERMINFO_DIRS}"
+    for dirs in unset /home/eon/empty "$info"; do
+      setting=()
+      if [[ $dirs != unset ]]; then setting=(--setenv TERMINFO_DIRS "$dirs"); fi
+      result=0
+      bwrap ${host} --ro-bind ${tree} "$root" --bind "$PWD/home" /home/eon \
+        --setenv PATH "$root${eonPackage}/libexec/eon/bin" \
+        --setenv HOME /home/eon --setenv EON_TERMINAL pane --setenv TERM eon \
+        "''${setting[@]}" -- "$root${eonWrapper.program}" doctor --json > diagnosis || result=$?
+      status=$(jq -er '.checks[] | select(.id == "terminal") | .status' diagnosis)
+      echo "$dirs $status $result" | tee -a terminal-results
+    done
+    printf '%s\n' 'unset FAIL 1' '/home/eon/empty FAIL 1' "$info PASS 0" | diff -u - terminal-results
+
+    # A shell can remember the session link after the installed launcher takes
+    # first place on PATH. Only update may execute the replacement.
+    session="$root${eonPackage}/libexec/eon/bin"
+    mkdir -p home/remembered home/prefix/bin
+    ln -s "$session/eon" home/remembered/eon
+    cat > home/prefix/bin/eon <<'EOF'
+    #!/bin/sh
+    echo "$EON_UPDATE_HANDOFF $*" >> "$HOME/calls"
+    EOF
+    chmod +x home/prefix/bin/eon
+    remembered() {
+      bwrap ${host} --ro-bind ${tree} "$root" --bind "$PWD/home" /home/eon \
+        --ro-bind ${busybox} /bin/sh --setenv HOME /home/eon --setenv PATH "$path" \
+        --argv0 eon -- /home/eon/remembered/eon "$@"
+    }
+    for path in "$session:/home/eon/prefix/bin" "/home/eon/prefix/bin:$session"; do
+      : > home/calls
+      result=0
+      remembered update --check || result=$?
+      remembered doctor --json > diagnosis || result=$?
+      cat home/calls
+      jq '.checks[] | select(.id == "update")' diagnosis
+      printf '%s\n' '1 update --check' | cmp - home/calls
+      jq -e '.checks[] | select(.id == "update") |
+        .status == "PASS" and (.message | contains("external"))' diagnosis >/dev/null
+      test "$result" = 0
+    done
+
+    # An explicit product argv[0] wins over an alias, even through the session link.
+    bundled_cli() {
+      bwrap ${host} --ro-bind ${tree} "$root" --bind "$PWD/home" /home/eon \
+        --setenv HOME /home/eon --setenv PATH "$session" "$@" </dev/null
+    }
+    failures=0
+    if ! bundled_cli --argv0 eon -- "$session/eon-commands" doctor --json > diagnosis ||
+       ! jq -e '.checks | any(.id == "terminal")' diagnosis >/dev/null; then
+      echo "bare eon dispatched as eon-commands" >&2
+      failures=1
+    fi
+    result=0
+    bundled_cli --setenv EON_LAUNCH_FACTS "" --setenv EON_TERMINAL pane --setenv TERM eon \
+      -- "$session/eon" doctor --json > diagnosis || result=$?
+    if [[ $result != 1 ]] || ! jq -e '.checks | any(.id == "terminal" and .status == "FAIL")' diagnosis >/dev/null; then
+      echo "inherited launch facts masked missing terminfo" >&2
+      failures=1
+    fi
+    # Deny both ways of rereading auxv. A static target needs no loader file opens.
+    if ! bundled_cli --ro-bind ${pkgs.pkgsStatic.strace}/bin/strace "$root${eonWrapper.target}" \
+        -- /strace -qq -o /dev/null --inject=prctl:error=EINVAL --inject=open,openat:error=EACCES \
+        --argv0=eon -- "$session/eon" -V; then
+      echo "bare eon failed without auxv access" >&2
+      failures=1
+    fi
+    test "$failures" = 0
+
+    # The dispatch name is eon, but maintenance still needs the actual alias chain.
+    ln -s "$session/eon-commands" home/outer-alias
+    for alias in "$session/eon-commands" /home/eon/outer-alias; do
+      for path in "$session:/home/eon/prefix/bin" "/home/eon/prefix/bin:$session"; do
+        : > home/calls
+        via_alias=(--ro-bind ${busybox} /bin/sh --setenv PATH "$path" --argv0 eon -- "$alias")
+        result=0
+        bundled_cli "''${via_alias[@]}" update --check || result=$?
+        bundled_cli "''${via_alias[@]}" doctor --json > diagnosis || result=$?
+        echo "maintenance via $alias on $path"
+        cat home/calls
+        jq '.checks[] | select(.id == "update")' diagnosis
+        printf '%s\n' '1 update --check' | cmp - home/calls
+        jq -e '.checks | any(.id == "update" and .status == "PASS" and
+          (.message | contains("external")))' diagnosis >/dev/null
+        test "$result" = 0
+      done
+    done
+
     # A wrapper addition must also be restorable by native_command.
     sed -n '/^const VENUS_VARIABLES:/,/^];/p' ${../venus/src/native_command.rs} > restorable
     for name in ${lib.escapeShellArgs (nixWrites ++ writes venus.environment ++ darwinFontNames ++ writes bundled ++ lib.attrNames bundled.setDefault)}; do
@@ -342,7 +432,11 @@ in
         launched+=(--setenv "$1" "''${2//@ROOT@/$root}")
         shift 2
       done
-      if [[ $program == ${venus.program} ]]; then
+      if [[ $program == ${eonWrapper.program} ]]; then
+        local original=-
+        if [[ -v supplied[TERMINFO_DIRS] ]]; then original="+''${supplied[TERMINFO_DIRS]}"; fi
+        reference+=("EON_LAUNCH_SAVED_TERMINFO_DIRS=$original")
+      elif [[ $program == ${venus.program} ]]; then
         for name in ${lib.escapeShellArgs (writes bundled)}; do
           if [[ ! -v supplied[EON_VENUS_SAVED_$name] ]]; then
             local original=-
@@ -402,6 +496,7 @@ in
         inherited+=(--setenv "$name" "$value")
       done < nested
     done
+    stat -c 'PASS bundle launch (eon-launcher bytes: %s)' ${launcher}/bin/eon-launcher
     touch "$out"
   '';
 }

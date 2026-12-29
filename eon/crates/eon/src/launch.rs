@@ -5,9 +5,28 @@ use std::{
     ffi::{OsStr, OsString},
     fs::{self, OpenOptions},
     io::Read,
-    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{OpenOptionsExt, PermissionsExt},
+    },
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
+
+static BUNDLE_TERMINFO: OnceLock<OsString> = OnceLock::new();
+pub(crate) static BUNDLE_EXECFN: OnceLock<PathBuf> = OnceLock::new();
+
+// An absent capture leaves infocmp alone. A captured absence removes TERMINFO_DIRS.
+pub(crate) fn caller_terminfo_dirs(launch: Option<&LaunchInputs>) -> Option<Option<&OsStr>> {
+    if let Some(launch) = launch {
+        return Some(launch.caller_terminfo_dirs());
+    }
+    match BUNDLE_TERMINFO.get()?.as_bytes() {
+        b"-" => Some(None),
+        [b'+', dirs @ ..] => Some(Some(OsStr::from_bytes(dirs))),
+        _ => None,
+    }
+}
 
 /// Removes the launch-capture variables from the process environment.
 ///
@@ -19,7 +38,6 @@ use std::{
     reason = "process-wide removal requires the single-threaded caller"
 )]
 pub(crate) unsafe fn clear_capture() {
-    use std::os::unix::ffi::OsStrExt;
     for (name, _) in std::env::vars_os() {
         if name
             .as_bytes()
@@ -39,6 +57,12 @@ pub(crate) fn capture() -> Result<LaunchInputs, String> {
         .iter()
         .any(|(name, _)| name == LAUNCH_FACTS_VARIABLE)
     {
+        if let Some(saved) = std::env::var_os("EON_LAUNCH_SAVED_TERMINFO_DIRS") {
+            BUNDLE_TERMINFO.get_or_init(|| saved);
+        }
+        if let Some(path) = std::env::var_os("EON_LAUNCH_EXECFN") {
+            BUNDLE_EXECFN.get_or_init(|| path.into());
+        }
         return Err("no installed launch capture; target is ineligible".into());
     }
     let executable = std::env::current_exe().map_err(|error| error.to_string())?;

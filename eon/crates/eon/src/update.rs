@@ -680,8 +680,13 @@ impl Places {
             env::current_dir()
                 .ok()
                 .map(|directory| directory.join(program))
+        } else if program == Path::new("eon")
+            && let Some(path) = crate::launch::BUNDLE_EXECFN.get()
+            && path.is_absolute()
+        {
+            Some(path.clone())
         } else if program == Path::new("eon") {
-            // The archive wrapper preserves a bare argv[0]. Only the first PATH hit counts.
+            // For an unwrapped bare argv[0], only the first PATH hit counts.
             path_launcher().and_then(|first| {
                 let directory = invoked.as_deref()?;
                 let launcher = std::path::absolute(first).ok()?;
