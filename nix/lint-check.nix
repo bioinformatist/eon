@@ -1,6 +1,7 @@
 # Workflows and shell scripts: actionlint over every workflow (with ShellCheck on
-# its run: blocks), ShellCheck over every *.sh and *.bash file, and no workflow trigger that hands pull request code the repository's secrets
-# (docs/DISTRIBUTION.md, Pull request checks).
+# its run: blocks), ShellCheck over every *.sh and *.bash file, no workflow
+# trigger that hands pull request code the repository's secrets
+# (docs/DISTRIBUTION.md, Pull request checks), and actions/checkout credentials.
 { pkgs }:
 let
   inherit (pkgs) lib;
@@ -19,7 +20,7 @@ let
     ];
   };
 in
-pkgs.runCommand "eon-lint" { nativeBuildInputs = [ pkgs.actionlint pkgs.shellcheck pkgs.git ]; } ''
+pkgs.runCommand "eon-lint" { nativeBuildInputs = [ pkgs.actionlint pkgs.shellcheck pkgs.yq-go pkgs.git ]; } ''
   cd ${source}
   # Check literal repository inputs through the default package, before unrelated checks.
   end=$(sed -n '/^ *eonPackage = compose /=' flake.nix)
@@ -125,6 +126,35 @@ pkgs.runCommand "eon-lint" { nativeBuildInputs = [ pkgs.actionlint pkgs.shellche
   elif test $? != 1; then
     exit 1
   fi
+  check_checkout_credentials() {
+    local bad
+    bad=$(yq -N '
+      explode(.) | select(.jobs) | .jobs[] | select(.steps) | .steps[]
+      | select((.uses | tag) == "!!str") | select(.uses | test("(?i)^actions/checkout([/@]|$)"))
+      | select(.["with"]["persist-credentials"] != false) | select(.["with"]["persist-credentials"] != "false")
+      | filename + ":" + (.uses | line | to_string) + ": actions/checkout step must set with.persist-credentials: false"
+    ' "$@") || return 1
+    [ -z "$bad" ] || { printf '%s\n' "$bad" >&2; return 1; }
+  }
+  check_checkout_credentials "''${workflows[@]}"
+  for step in \
+    $'      - uses: actions/checkout@v4\n        with:\n          # persist-credentials: false' \
+    $'      - uses: actions/checkout@v4\n      - uses: other/action@v1\n        with:\n          persist-credentials: false' \
+    $'      - uses: actions/checkout@v4\n        with:\n          persist-credentials: true' \
+    '      - { uses: Actions/Checkout/sub@v4 }' \
+    '      - { name: &co actions/checkout@v4, uses: *co }'; do
+    printf 'jobs:\n  a:\n    steps:\n%s\n' "$step" > "$TMPDIR/bad.yml"
+    msg=$(check_checkout_credentials "$TMPDIR/bad.yml" 2>&1) && { echo "Expected checkout check to fail" >&2; exit 1; }
+    [[ $msg == *"$TMPDIR/bad.yml:4:"* ]] || { echo "Expected file and line in: $msg" >&2; exit 1; }
+  done
+  for step in \
+    $'      - uses: actions/checkout@v4\n        with:\n          persist-credentials: false\n      - uses: actions/checkout@v4\n        with: { persist-credentials: "false" }' \
+    '      - { uses: actions/checkout@v4, with: { persist-credentials: false } }'; do
+    printf 'jobs:\n  reuse:\n    uses: org/repo/.github/workflows/ci.yml@v1\n  a:\n    steps:\n%s\n' "$step" > "$TMPDIR/good.yml"
+    check_checkout_credentials "$TMPDIR/good.yml"
+  done
+  printf 'jobs: [\n' > "$TMPDIR/broken.yml"
+  ! check_checkout_credentials "$TMPDIR/broken.yml" 2>/dev/null || { echo "Expected invalid YAML to fail" >&2; exit 1; }
   test "$missing" = 0
   touch "$out"
 ''

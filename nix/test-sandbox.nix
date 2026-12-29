@@ -31,6 +31,13 @@ let
   nextestThreads = entry: ''
     if [[ ''${NEXTEST_TEST_THREADS:-} =~ ^(\+?[0-9]*[1-9][0-9]*|num-cpus)$ ]]; then
       environment+=(${entry})
+    elif [ -n "''${NEXTEST_TEST_THREADS:-}" ]; then
+      (
+        export LC_ALL=C
+        shown=''${NEXTEST_TEST_THREADS:0:64}
+        [ "''${#NEXTEST_TEST_THREADS}" -le 64 ] || shown+=...
+        printf 'eon-test: ignoring NEXTEST_TEST_THREADS="%s" (expected a positive integer or num-cpus)\n' "''${shown//[^[:print:]]/?}" >&2
+      ) || true
     fi
   '';
   linuxNextestThreads = nextestThreads ''--setenv NEXTEST_TEST_THREADS "$NEXTEST_TEST_THREADS"'';
@@ -397,37 +404,50 @@ let
     work=$(mktemp -d)
     trap 'rm -rf "$work"' EXIT
     check_threads() (
-      local mode=$1 got="$work/threads.got" want="$work/threads.want"
-      shift
+      local mode=$1 want_shown=$2 got="$work/threads.got" want="$work/threads.want" err="$work/threads.err"
+      shift 2
       local -a environment=()
+      exec 3>&2 2>"$err"
+      if [ "$want_shown" = --closed-stderr ]; then
+        exec 2>&-
+        trap 'echo "FAIL [threads/$mode/closed-stderr]: failed with closed stderr" >&3' EXIT
+      fi
       case $mode in
-        linux)
-          ${linuxNextestThreads}
-          ;;
-        macos)
-          ${macosNextestThreads}
-          ;;
+        linux) ${linuxNextestThreads} ;;
+        macos) ${macosNextestThreads} ;;
       esac
+      trap - EXIT
+      exec 2>&3 3>&-
       [ "''${#environment[@]}" -eq "$#" ] || { echo "FAIL [threads/$mode]: count ''${#environment[@]} != $#" >&2; exit 1; }
       if [ "$#" -gt 0 ]; then
         printf '%s\0' "''${environment[@]}" > "$got"
         printf '%s\0' "$@" > "$want"
         cmp "$want" "$got" || { echo "FAIL [threads/$mode]: argv mismatch" >&2; exit 1; }
       fi
+      [ "$want_shown" != --closed-stderr ] || exit 0
+      : > "$want"
+      [ -z "$want_shown" ] || printf 'eon-test: ignoring NEXTEST_TEST_THREADS="%s" (expected a positive integer or num-cpus)\n' "$want_shown" > "$want"
+      cmp "$want" "$err" || { echo "FAIL [threads/$mode]: stderr mismatch" >&2; cat "$err" >&2; exit 1; }
     )
+    long_threads=$(printf 'a%.0s' {1..80})
     for mode in linux macos; do
       unset NEXTEST_TEST_THREADS
-      check_threads "$mode"
+      check_threads "$mode" ""
+      NEXTEST_TEST_THREADS="" check_threads "$mode" ""
       for value in 2 10 01 +2 num-cpus; do
         if [ "$mode" = linux ]; then
-          NEXTEST_TEST_THREADS=$value check_threads "$mode" --setenv NEXTEST_TEST_THREADS "$value"
+          NEXTEST_TEST_THREADS=$value check_threads "$mode" "" --setenv NEXTEST_TEST_THREADS "$value"
         else
-          NEXTEST_TEST_THREADS=$value check_threads "$mode" "NEXTEST_TEST_THREADS=$value"
+          NEXTEST_TEST_THREADS=$value check_threads "$mode" "" "NEXTEST_TEST_THREADS=$value"
         fi
       done
-      for value in 0 00 +0 + -2 abc "" "2 3" $'2\n3'; do
-        NEXTEST_TEST_THREADS=$value check_threads "$mode"
+      for value in 0 00 +0 + -2 abc "2 3"; do
+        NEXTEST_TEST_THREADS=$value check_threads "$mode" "$value"
       done
+      NEXTEST_TEST_THREADS=$'2\n3' check_threads "$mode" "2?3"
+      NEXTEST_TEST_THREADS=$'2\n\x1b[31m3' check_threads "$mode" "2??[31m3"
+      NEXTEST_TEST_THREADS=$long_threads check_threads "$mode" "''${long_threads:0:64}..."
+      NEXTEST_TEST_THREADS=abc check_threads "$mode" --closed-stderr
     done
     export HOME="$work/home" CARGO_TARGET_DIR="$work/target"
     mkdir -p "$HOME" "$work/fixture/src"
