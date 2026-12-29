@@ -409,12 +409,10 @@ fn select_window(
                 return Err(unknown_window(argument));
             }
         }
-        for name in [argument, &generation[3..]] {
-            match fs::symlink_metadata(parent.join(name)) {
-                Ok(_) => return Err(damaged_window(argument, name)),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(unavailable(error.to_string())),
-            }
+        if let Some(name) = generation_collision(&parent, argument, generation)
+            .map_err(|error| unavailable(error.to_string()))?
+        {
+            return Err(damaged_window(argument, name));
         }
         if !private_directory_exists(&parent.join(generation), "generation runtime directory")
             .map_err(unavailable)?
@@ -568,7 +566,11 @@ fn select_window(
             }
             Err(ambiguous_window(argument, &windows))
         }
-        Match::None => Err(unknown_window(argument)),
+        Match::None => Err(retained_failure(
+            &format!("no running Eon window has an ID that starts with {argument}"),
+            unknown_window(argument),
+            &retained_windows(base, argument, lifetime.is_some(), inspection.deadline),
+        )),
     }
 }
 
@@ -646,7 +648,11 @@ pub(super) fn missing_default(
 ) -> Failure {
     match running_windows(inputs, base, inspection) {
         Ok(windows) => match windows.first() {
-            None => failure("missing-supervisor", DEFAULT_NOT_RUNNING),
+            None => retained_failure(
+                DEFAULT_NOT_RUNNING,
+                failure("missing-supervisor", DEFAULT_NOT_RUNNING),
+                &retained_windows(base, "w-g1-", true, inspection.deadline),
+            ),
             Some(window) => failure(
                 "missing-supervisor",
                 format!(
@@ -671,6 +677,130 @@ fn unknown_window(argument: &str) -> Failure {
             "no running Eon window has an ID that starts with {argument}; run `eon window ls` to list them"
         ),
     )
+}
+
+fn retained_failure(lead: &str, mut fallback: Failure, ids: &[String]) -> Failure {
+    const LIMIT: usize = 3;
+    fallback.detail = match ids {
+        [] => return fallback,
+        [only] => format!(
+            "{lead}. No supervisor answered for it. Run `eon window attach {}` to recover it.",
+            only.escape_debug()
+        ),
+        _ => {
+            let list = ids
+                .iter()
+                .take(LIMIT)
+                .map(|id| id.escape_debug().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let tail = match ids.len().saturating_sub(LIMIT) {
+                0 => String::new(),
+                more => format!(" and {more} more"),
+            };
+            format!(
+                "{lead}. No supervisor answered for {} kept windows: {list}{tail}. Run `eon window attach FULL-ID` to recover one.",
+                ids.len()
+            )
+        }
+    };
+    fallback
+}
+
+fn generation_collision<'a>(
+    parent: &Path,
+    argument: &'a str,
+    generation: &'a str,
+) -> Result<Option<&'a str>, std::io::Error> {
+    for name in [argument, &generation[3..]] {
+        match fs::symlink_metadata(parent.join(name)) {
+            Ok(_) => return Ok(Some(name)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+fn retained_windows(
+    base: &Path,
+    prefix: &str,
+    lifetime: bool,
+    deadline: Option<Instant>,
+) -> Vec<String> {
+    retained_windows_with(base, prefix, lifetime, deadline, || {
+        deadline.is_some_and(|limit| Instant::now() >= limit)
+    })
+}
+
+fn retained_windows_with(
+    base: &Path,
+    prefix: &str,
+    lifetime: bool,
+    deadline: Option<Instant>,
+    mut expired: impl FnMut() -> bool,
+) -> Vec<String> {
+    use super::generation as gen_mod;
+    if expired() {
+        return Vec::new();
+    }
+    let list = |ns: Namespace<'_>| {
+        gen_mod::generation_inventory_until(ns, deadline)
+            .and_then(gen_mod::GenerationInventory::bounded)
+            .ok()
+    };
+    let valid = |rt: &Path| {
+        validate_private_directory(rt)
+            .ok()
+            .and_then(|()| gen_mod::Identity::read(rt).ok())
+    };
+    let mut matches = Vec::new();
+    if lifetime {
+        let Some(entries) = list(Namespace::standalone(base)) else {
+            return Vec::new();
+        };
+        let parent = base.join(LEGACY_PARENT);
+        for (name, rt) in entries {
+            if expired() {
+                return Vec::new();
+            }
+            if let Some(id) = name.to_str().filter(|id| valid_generation(id)) {
+                let full = canonical_window_id(None, id);
+                if full.starts_with(prefix)
+                    && matches!(generation_collision(&parent, &full, id), Ok(None))
+                    && valid(&rt).flatten().is_some()
+                {
+                    matches.push(full);
+                }
+            }
+        }
+    } else {
+        let Ok(entries) = window_entries(base) else {
+            return Vec::new();
+        };
+        if entries.len() > gen_mod::MAX_GENERATIONS {
+            return Vec::new();
+        }
+        for (id, root) in entries {
+            if expired() {
+                return Vec::new();
+            }
+            let full = format!("w-{id}");
+            if let Ok(root) = root
+                && full.starts_with(prefix)
+                && let Some(gens) = list(Namespace { base, root: &root })
+                && gens.iter().try_fold(0usize, |n, (_, rt)| {
+                    if expired() {
+                        return None;
+                    }
+                    Some(n + usize::from(valid(rt)?.is_some()))
+                }) == Some(1)
+            {
+                matches.push(full);
+            }
+        }
+    }
+    if expired() { Vec::new() } else { matches }
 }
 
 /// The failure for an argument that selects the damaged entry `name`.
@@ -2117,5 +2247,139 @@ mod tests {
         assert_eq!(match_id(&own[..14], &ids, &aliases), Match::One(0));
         assert_eq!(match_id(&other[..14], &ids, &aliases), Match::One(1));
         assert_eq!(match_id("w-default", &ids, &aliases), Match::One(0));
+    }
+
+    fn add_kept_generation(dir: &std::path::Path, id: &str) {
+        crate::supervisor::prepare_runtime(dir).unwrap();
+        crate::generation::Identity::initial(id, id, None)
+            .publish(dir)
+            .unwrap();
+    }
+
+    #[test]
+    fn unknown_prefix_offers_kept_valid_records_and_skips_damaged_ones() {
+        let inputs = crate::fixtures::inputs();
+        let base = crate::test_support::TempDir::private();
+        let inspect = super::InventoryInspection::workspace(None);
+        let gen_dir = |id: &str| base.join("generations").join(id);
+        let sel = |id: &str| {
+            let err = super::select_window(&inputs, &base, id, inspect)
+                .err()
+                .unwrap();
+            assert_eq!(err.code, "unknown-window");
+            err.detail
+        };
+
+        let a1 = "g1-aaaa1111111111111111111111111111";
+        add_kept_generation(&gen_dir(a1), a1);
+        std::fs::write(gen_dir(a1).join("orbit.sock.record"), b"live").unwrap();
+        let one = sel("w-g1-aaaa1111");
+        assert!(
+            one.contains("No supervisor answered for it")
+                && !one.contains("not running")
+                && one.contains(&format!("eon window attach w-{a1}")),
+            "{one}"
+        );
+        let def = super::missing_default(&inputs, &base, inspect);
+        assert_eq!(def.code, "missing-supervisor");
+        assert!(
+            def.detail.starts_with(super::DEFAULT_NOT_RUNNING)
+                && def.detail.contains("No supervisor answered for it")
+                && def.detail.contains(&format!("eon window attach w-{a1}")),
+            "{def:?}"
+        );
+
+        let more = [
+            "g1-aaaa2222222222222222222222222222",
+            "g1-aaaa3333333333333333333333333333",
+            "g1-aaaa4444444444444444444444444444",
+        ];
+        for id in more {
+            add_kept_generation(&gen_dir(id), id);
+        }
+        let many = sel("w-g1-aaaa");
+        assert!(
+            [a1, more[0], more[1]]
+                .iter()
+                .all(|id| many.contains(&format!("w-{id}"))),
+            "{many}"
+        );
+        assert!(
+            many.contains("No supervisor answered for 4 kept windows")
+                && !many.contains("not running")
+                && !many.contains(more[2])
+                && many.contains("and 1 more")
+                && many.contains("eon window attach FULL-ID"),
+            "{many}"
+        );
+
+        let (b1, b2) = (
+            "g1-bbbb1111111111111111111111111111",
+            "g1-bbbb2222222222222222222222222222",
+        );
+        add_kept_generation(&gen_dir(b1), b1);
+        for bad in [b2, "g1-bbbb-bad"] {
+            crate::supervisor::prepare_runtime(&gen_dir(bad)).unwrap();
+        }
+        let filtered = sel("w-g1-bbbb");
+        assert!(
+            filtered.contains(&format!("eon window attach w-{b1}"))
+                && !filtered.contains(b2)
+                && !filtered.contains("g1-bbbb-bad"),
+            "{filtered}"
+        );
+
+        let d1 = "g1-dddd1111111111111111111111111111";
+        add_kept_generation(&gen_dir(d1), d1);
+        crate::supervisor::prepare_runtime(&gen_dir(&d1[3..])).unwrap();
+        assert!(sel(&format!("w-{d1}")).contains("damaged Eon generation directory"));
+        assert_eq!(sel("w-g1-dddd"), super::unknown_window("w-g1-dddd").detail);
+
+        let c1 = "g1-cccc1111111111111111111111111111";
+        add_kept_generation(&base.join("w/abcd1234/g").join(c1), c1);
+        crate::supervisor::prepare_runtime(&base.join("w/abcd5678/g").join(c1)).unwrap();
+        let ind = sel("w-abcd");
+        assert!(
+            ind.contains("eon window attach w-abcd1234") && !ind.contains("w-abcd5678"),
+            "{ind}"
+        );
+
+        for miss in ["w-g1-cccc", "w-g1-ffff", "w-ffff"] {
+            assert_eq!(sel(miss), super::unknown_window(miss).detail);
+        }
+    }
+
+    #[test]
+    fn retained_scan_drops_hint_when_deadline_expires_after_listing() {
+        let base = crate::test_support::TempDir::private();
+        let a1 = "g1-aaaa1111111111111111111111111111";
+        let c1 = "g1-cccc1111111111111111111111111111";
+        add_kept_generation(&base.join("generations").join(a1), a1);
+        add_kept_generation(&base.join("w/abcd1234/g").join(c1), c1);
+
+        for (prefix, lifetime, ok_at, expected) in [
+            ("w-g1-aaaa1111", true, 4usize, format!("w-{a1}")),
+            ("w-abcd", false, 5usize, "w-abcd1234".to_owned()),
+        ] {
+            for expire_on in 1..ok_at {
+                let mut checks = 0usize;
+                let ids = super::retained_windows_with(&base, prefix, lifetime, None, || {
+                    checks += 1;
+                    checks >= expire_on
+                });
+                let err = super::retained_failure("unused", super::unknown_window(prefix), &ids);
+                assert_eq!(
+                    (err.code.as_str(), err.detail),
+                    ("unknown-window", super::unknown_window(prefix).detail),
+                    "{prefix} expire_on={expire_on} checks={checks}"
+                );
+            }
+            let mut checks = 0usize;
+            let ids = super::retained_windows_with(&base, prefix, lifetime, None, || {
+                checks += 1;
+                checks >= ok_at
+            });
+            assert_eq!(ids, vec![expected], "{prefix} checks={checks}");
+        }
     }
 }

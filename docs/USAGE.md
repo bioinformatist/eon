@@ -325,6 +325,12 @@ carried through an in-place update. The notice gives the
 `eon window attach ID` command that brings the window back. Run `eon report`
 in that window to find its log. If the short ID in either notice matches
 several windows, retry with the full `id` from `eon window ls --json`.
+After 0.2.1, if the supervisor died while its terminals kept running and no
+running window matches the notice's short ID, `eon window attach ID` refuses
+the short ID. If Eon finds matching kept windows that a full ID can select,
+the error says no supervisor answered and names up to three of those IDs. Run
+`eon window attach FULL-ID` with the full ID from that error to recover any
+surviving terminals.
 An eonbase window has no Quit, so closing it
 detaches; so does closing a window whose supervisor does not answer, or that failed to stop.
 Alt+Shift+D detaches the window without stopping its terminals, but logging out

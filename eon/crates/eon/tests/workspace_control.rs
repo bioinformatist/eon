@@ -15444,6 +15444,59 @@ fn retained_attach_excludes_delegation_marker_from_replacement_supervisor() {
 }
 
 #[test]
+fn notice_short_id_recovers_killed_supervisor_terminals() {
+    let window = PairWindow::new();
+    let mut command = window.command(&[]);
+    command.arg("--dir").arg(&window.launch);
+    let mut first = window.start_ready(command);
+    let generation = window.generation();
+    let lifetime = generation.file_name().unwrap().to_str().unwrap().to_owned();
+    let host = live_identity(&generation.join("orbit.sock"));
+    let before = snapshot_sessions(&window.inspect("before-kill"));
+    window.crash(&mut first);
+    let short = format!("w-{}", &lifetime[..11]);
+    let refused = window.eon(&["window", "attach", &short]);
+    assert_eq!(refused.status.code(), Some(3), "{refused:?}");
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(stderr.contains("No supervisor answered for it"), "{stderr}");
+    let full = stderr
+        .split('`')
+        .find_map(|part| part.strip_prefix("eon window attach "))
+        .unwrap_or_else(|| panic!("missing attach command in: {stderr}"));
+    let json = window.eon(&["window", "stop", &short, "--json"]);
+    assert_eq!(json.status.code(), Some(3), "{json:?}");
+    let body: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(body["error"]["code"], "unknown-window", "{body}");
+    let detail = body["error"]["detail"].as_str().unwrap();
+    assert_eq!(stderr, format!("error unknown-window: {detail}\n"));
+    let missing = window.eon(&["window", "attach"]);
+    assert_eq!(missing.status.code(), Some(4), "{missing:?}");
+    let missing_stderr = String::from_utf8_lossy(&missing.stderr);
+    assert!(
+        missing_stderr.contains("the default Eon window is not running; run `eon` to open it")
+            && missing_stderr.contains("No supervisor answered for it")
+            && missing_stderr.contains(&format!("eon window attach {full}")),
+        "{missing_stderr}"
+    );
+    let attached = window
+        .command_with_arguments(&["window", "attach", full])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert!(attached.status.success(), "{attached:?}");
+    assert_eq!(live_identity(&generation.join("orbit.sock")), host);
+    assert_eq!(snapshot_sessions(&window.inspect("after-recovery")), before);
+    assert!(
+        window
+            .eon(&["window", "stop", full, "--json"])
+            .status
+            .success()
+    );
+    wait_for_generation_removal(&generation);
+}
+
+#[test]
 fn launch_sweeps_257_dead_lifetimes_and_exact_stop_survives_retained_overflow() {
     let window = PairWindow::new();
     let generations = window.runtime.join("generations");
