@@ -4479,6 +4479,247 @@ fn captured_host() -> (Host, mpsc::Receiver<ClientMessage>) {
     (host, sent)
 }
 
+fn scrolling_host() -> (
+    Host,
+    mpsc::Receiver<ClientMessage>,
+    Box<orbit_protocol::Frame>,
+) {
+    let mut host = host(&["orbit.sock"], "stdin-ready-focus-v2", || {});
+    host.apply_geometry(FULL);
+    on_focus(&mut host, true, &mut Tx::default());
+    let sent = Transport::capture_next();
+    host.app.start_orbit("unused-orbit.sock".into());
+    let Some(ServerMessage::Frame(mut frame)) = grid_fixture(0, grid_at(&host, FULL)).pop() else {
+        unreachable!()
+    };
+    frame.revision = 10;
+    frame.scroll_position.history_rows = 10;
+    frame.scroll_position.rows_from_live = 1;
+    // The fixture's selected span hides the return button.
+    for cell in frame.rows.iter_mut().flat_map(|row| &mut row.cells) {
+        cell.style.selected = false;
+    }
+    let first = ServerMessage::Frame(frame.clone());
+    deliver(&mut host, [ServerMessage::Attached, first]);
+    let shown = prepare(&mut host);
+    present_at(&mut host, root_slot(FULL.size, FULL.scale as f32), shown);
+    move_to_terminal(&mut host);
+    sent.try_iter().for_each(drop);
+    (host, sent, frame)
+}
+
+fn fling(app: &mut Application) -> Instant {
+    let height = f64::from(app.window.as_ref().unwrap().renderer.metrics().height);
+    let start = Instant::now();
+    let end = start + Duration::from_millis(20);
+    let motion = &mut app.terminal.terminal_scroll;
+    motion.push_pixels(height / 8.0, TouchPhase::Started, start, height);
+    motion.push_pixels(height / 8.0, TouchPhase::Ended, end, height);
+    assert!(motion.velocity > 0.0);
+    app.drive_terminal_scroll();
+    end
+}
+
+#[test]
+fn paste_completion_retires_motion_resumed_during_the_read() {
+    let (mut host, sent, frame) = scrolling_host();
+    assert!(host.app.begin_paste());
+    fling(&mut host.app);
+    let rows = preview_rows(frame.dimensions.cols, frame.rows[..1].to_vec());
+    deliver(&mut host, [upward_preview(10, rows)]);
+    assert!(host.app.terminal_scroll_offset() > 0.0);
+    let paste = ClientMessage::Paste(b"text".to_vec());
+    host.app.finish_paste(Ok(paste.clone()));
+    assert_eq!(sent.try_iter().filter(|m| *m == paste).count(), 1);
+    assert_eq!(host.app.terminal_scroll_offset(), 0.0);
+}
+
+#[test]
+fn only_a_screen_switch_retires_wheel_and_drag() {
+    use orbit_protocol::Screen::{Alternate, Primary};
+    for (screen, resize) in [(Primary, false), (Primary, true), (Alternate, false)] {
+        for drag in [false, true] {
+            let (mut host, sent, mut frame) = scrolling_host();
+            if drag {
+                left(&mut host, ElementState::Pressed);
+            } else {
+                wheel(&mut host);
+            }
+            let active = |app: &Application| {
+                let view = &app.terminal;
+                let moving = view.terminal_scroll.active(view.pending_viewport);
+                (moving, app.input.is_selecting())
+            };
+            assert_eq!(active(&host.app), (!drag, drag));
+            frame.revision += 1;
+            frame.screen = screen;
+            if resize {
+                frame.dimensions.rows -= 1;
+                frame.rows.pop();
+            }
+            if screen == Alternate {
+                frame.scroll_position = Default::default();
+            }
+            deliver(&mut host, [ServerMessage::Frame(frame)]);
+            assert_eq!(host.app.terminal.model.scene().unwrap().screen, screen);
+            if screen == Primary {
+                assert_eq!(active(&host.app), (!drag, drag));
+                continue;
+            }
+            let shown = prepare(&mut host);
+            present_at(&mut host, root_slot(FULL.size, FULL.scale as f32), shown);
+            assert_eq!(active(&host.app), (false, false));
+            let cancel = ClientMessage::Selection(SelectionAction::Cancel);
+            let cancels = sent.try_iter().filter(|m| *m == cancel).count();
+            assert_eq!(cancels, usize::from(drag));
+            move_to_terminal(&mut host);
+            left(&mut host, ElementState::Released);
+            let mut after = sent.try_iter();
+            assert!(after.all(|m| matches!(m, ClientMessage::Mouse(_))));
+        }
+    }
+}
+
+#[test]
+fn terminal_routed_wheel_fractions_end_at_a_screen_switch() {
+    let (mut host, sent, mut frame) = scrolling_host();
+    let step = |host: &mut Host, fraction| {
+        let app = &mut host.app;
+        let height = f64::from(app.window.as_ref().unwrap().renderer.metrics().height);
+        let motion = &mut app.terminal.terminal_scroll;
+        let pixels = height * fraction;
+        motion.push_pixels(pixels, TouchPhase::Started, Instant::now(), height);
+        app.drive_terminal_scroll();
+        let routed = session::PreviewOutcome::TerminalRouted;
+        let answer = upward_preview(app.presented_revision().unwrap(), routed);
+        deliver(host, [answer]);
+    };
+    step(&mut host, 0.75);
+    frame.revision += 1;
+    frame.screen = orbit_protocol::Screen::Alternate;
+    frame.scroll_position = Default::default();
+    deliver(&mut host, [ServerMessage::Frame(frame)]);
+    let shown = prepare(&mut host);
+    present_at(&mut host, root_slot(FULL.size, FULL.scale as f32), shown);
+    step(&mut host, 0.25);
+    assert_eq!(sent.try_iter().count(), 2, "only the two previews");
+}
+
+#[test]
+fn accessible_return_stops_a_fling() {
+    let (host, sent, _) = scrolling_host();
+    let mut rig = HeadingRig::capturing_at(host, false, FULL);
+    rig.frames(3);
+    let end = fling(&mut rig.rt.state.app);
+    // The fling changes link availability, so use the tree presented during motion.
+    let _link = activate_a11y(&mut rig.rt);
+    rig.frames(3);
+    assert!(rig.rt.state.app.scrollback_rect(None).is_some());
+    sent.try_iter().for_each(drop);
+    assert!(
+        rig.rt
+            .accessibility_action("10:0", accesskit::Action::Click, None)
+    );
+    rig.frames(3);
+    let app = &mut rig.rt.state.app;
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        [ClientMessage::ReturnToLive]
+    );
+    app.advance_terminal_scroll(end + Duration::from_millis(16));
+    let view = &app.terminal;
+    assert!(!view.terminal_scroll.active(view.pending_viewport));
+    assert!(sent.try_recv().is_err());
+}
+
+fn deferred_return() -> (
+    Host,
+    mpsc::Receiver<ClientMessage>,
+    Box<orbit_protocol::Frame>,
+) {
+    let (mut host, sent, frame) = scrolling_host();
+    wheel(&mut host);
+    let rows = preview_rows(frame.dimensions.cols, frame.rows[..3].to_vec());
+    deliver(&mut host, [upward_preview(10, rows)]);
+    assert_eq!(
+        sent.try_iter().last(),
+        Some(ClientMessage::ScrollVertical {
+            frame_revision: 10,
+            rows: -3,
+        })
+    );
+    host.app.return_to_live();
+    assert!(sent.try_recv().is_err());
+    (host, sent, frame)
+}
+
+#[test]
+fn deferred_return_stops_resumed_wheel_motion() {
+    let (mut host, sent, mut frame) = deferred_return();
+    wheel(&mut host);
+    assert!(host.app.terminal_scroll_offset() > 0.0);
+    frame.revision = 11;
+    frame.scroll_position.rows_from_live = 4;
+    let outcome = ScrollOutcome::Viewport {
+        requested_rows: -3,
+        applied_rows: -3,
+        next: preview_rows(frame.dimensions.cols, frame.rows[..3].to_vec()),
+        frame,
+    };
+    deliver(&mut host, [ServerMessage::ScrollOutcome(outcome)]);
+    let offset = host.app.terminal_scroll_offset();
+    let shown = prepare(&mut host);
+    assert_eq!(shown.revision, Some(11));
+    present_at(&mut host, root_slot(FULL.size, FULL.scale as f32), shown);
+    assert_eq!(
+        sent.try_iter().collect::<Vec<_>>(),
+        [ClientMessage::ReturnToLive]
+    );
+    assert_eq!(offset, 0.0);
+}
+
+#[test]
+fn screen_switch_discards_deferred_return() {
+    let (mut host, sent, mut frame) = deferred_return();
+    frame.revision = 11;
+    frame.screen = orbit_protocol::Screen::Alternate;
+    frame.scroll_position = Default::default();
+    deliver(&mut host, [ServerMessage::Frame(frame)]);
+    let owned = ScrollOutcome::TerminalOwned { requested_rows: -3 };
+    deliver(&mut host, [ServerMessage::ScrollOutcome(owned)]);
+    assert_eq!(pane(&host), "Attached 11");
+    assert!(host.app.terminal.pending_viewport.is_none());
+    assert_eq!(sent.try_iter().next(), None);
+}
+
+#[test]
+fn a_current_preview_needs_no_refresh_before_repaint() {
+    let (mut host, sent, mut frame) = scrolling_host();
+    fling(&mut host.app);
+    frame.revision = 11;
+    frame.scroll_position.rows_from_live = 0;
+    let rows = preview_rows(frame.dimensions.cols, frame.rows[..1].to_vec());
+    let reply = upward_preview(11, rows);
+    deliver(&mut host, [ServerMessage::Frame(frame), reply]);
+    assert_eq!(sent.try_iter().count(), 1);
+}
+
+#[test]
+fn preview_names_the_presented_frame_during_output() {
+    let (mut host, sent, mut frame) = scrolling_host();
+    frame.revision = 11;
+    deliver(&mut host, [ServerMessage::Frame(frame)]);
+    assert_eq!(host.app.presented_revision(), Some(10));
+    wheel(&mut host);
+    assert_eq!(
+        sent.try_iter().last(),
+        Some(ClientMessage::PreviewVertical {
+            frame_revision: 10,
+            direction: session::VerticalDirection::Up,
+        })
+    );
+}
+
 /// A captured host whose scroll by three rows waits for Orbit.
 fn waiting_scroll() -> (Host, mpsc::Receiver<ClientMessage>) {
     let (mut host, sent) = captured_host();
@@ -9648,6 +9889,43 @@ fn inbox_host_with_timestamped_entry() -> Host {
     host.app.set_attention_inbox(true);
     prepare(&mut host);
     host
+}
+
+#[test]
+fn inbox_home_overrides_a_pending_reveal_before_paint() {
+    use winit::keyboard::{KeyLocation::Standard, NamedKey};
+    let mut host = inbox_host_with_timestamped_entry();
+    host.apply_geometry(FULL);
+    let mut snapshot = host.app.workspace_model.snapshot().unwrap().clone();
+    for index in 2..=64 {
+        let mut entry = snapshot.attention_queue[0].clone();
+        entry.target = format!("p{index}");
+        snapshot.attention_queue.push(entry);
+    }
+    host.app.handle_workspace(snapshot_event(snapshot));
+    let sent = Transport::capture_next();
+    host.app.start_orbit("unused-orbit.sock".into());
+    deliver(&mut host, [ServerMessage::Attached]);
+    prepare(&mut host);
+    sent.try_iter().for_each(drop);
+    let press = |app: &mut Application, code, name| {
+        let logical = Key::Named(name);
+        for state in [ElementState::Pressed, ElementState::Released] {
+            let event = ShortcutKey {
+                physical_key: PhysicalKey::Code(code),
+                state,
+                repeat: false,
+            };
+            app.handle_native_key(event, &logical, Standard, None, logical.clone());
+        }
+    };
+    for _ in 1..64 {
+        press(&mut host.app, KeyCode::ArrowDown, NamedKey::ArrowDown);
+    }
+    assert!(host.app.dialog_scene().unwrap().scroll > 0.0);
+    press(&mut host.app, KeyCode::Home, NamedKey::Home);
+    assert!(sent.try_recv().is_err());
+    assert_eq!(host.app.prepare_dialog().unwrap().scroll, 0.0);
 }
 
 #[test]

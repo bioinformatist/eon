@@ -2199,26 +2199,27 @@ impl Application {
 
     fn drive_terminal_scroll(&mut self) {
         let pending = self.terminal.pending_viewport;
-        if matches!(pending, Some(PendingViewportRequest::SelectionTick(_)))
-            || self.window.is_some() && self.presented_revision().is_none()
-        {
+        if matches!(pending, Some(PendingViewportRequest::SelectionTick(_))) {
             return;
         }
-        let Some(frame_revision) = self.terminal.model.scene().map(|scene| scene.revision) else {
+        let Some(scene) = self.terminal.model.scene() else {
             self.terminal.terminal_scroll.reset();
             self.terminal.pending_viewport = None;
+            return;
+        };
+        let Some(presented) = self.presented_revision() else {
             return;
         };
         let Some(metrics) = self.window.as_ref().map(|state| state.renderer.metrics()) else {
             return;
         };
-        let (lines, request) = {
+        let (lines, mut request) = {
             let preview = self.terminal.model.scroll_preview();
             (
                 self.terminal.terminal_scroll.resolve_preview(preview),
                 self.terminal.terminal_scroll.next_request(
                     self.terminal.pending_viewport,
-                    frame_revision,
+                    scene.revision,
                     preview,
                     f64::from(metrics.height),
                     self.terminal
@@ -2228,6 +2229,10 @@ impl Application {
                 ),
             )
         };
+        // Freshness follows received output, but a new request names the displayed frame.
+        if let Some(ClientMessage::PreviewVertical { frame_revision, .. }) = &mut request {
+            *frame_revision = presented;
+        }
         if let Some(lines) = lines {
             for message in self.input.wheel(
                 MouseScrollDelta::LineDelta(0.0, lines as f32),
@@ -3217,6 +3222,9 @@ impl Application {
             || self.handle_input_lock_key(event)
             || (!locked && self.handle_command_q(event))
             || (locked && self.handle_quit_hold_key(event))
+            || (!locked
+                && self.attention_inbox.open
+                && (self.handle_detach_key(event) || self.handle_new_window_key(event)))
             || self.handle_attention_inbox_key(event)
             || (!locked && (self.handle_detach_key(event) || self.handle_quit_hold_key(event)))
             || self.handle_close_prompt_key(event)
@@ -3228,8 +3236,7 @@ impl Application {
             || self.handle_workspace_key(event, pending_picker, popup_close)
     }
 
-    /// Opens a new Eon window from the admitted shortcut, with no dialog open
-    /// or while the unlocked shortcut viewer is (VEN-C20, VEN-C23).
+    /// The admitted shortcut also works in the unlocked viewer and inbox (VEN-C20, VEN-C23).
     fn handle_new_window_key(&mut self, event: &ShortcutKey) -> bool {
         // Other keys belong to their handlers, including the viewer's repeat scrolling.
         if event.physical_key != PhysicalKey::Code(KeyCode::KeyN) {
@@ -3381,7 +3388,9 @@ impl Application {
             return;
         };
         let scroll = list_scroll_offset(dialog.scroll, pixels, dialog.max_scroll);
-        if *self.dialog_scroll() != scroll {
+        if *self.dialog_scroll() != scroll
+            || (self.attention_inbox.reveal && dialog.scroll != scroll)
+        {
             *self.dialog_scroll() = scroll;
             self.dialog = None;
             if self.window_menu.open {
@@ -6002,8 +6011,22 @@ impl Application {
                     if awaiting_frame && let Some(state) = &mut self.window {
                         state.renderer.attach_cursor_animation();
                     }
-                    let scene = self.terminal.model.scene();
-                    let geometry = scene.map(|scene| (scene.columns, scene.rows, scene.screen));
+                    let geometry = self
+                        .terminal
+                        .model
+                        .scene()
+                        .map(|scene| (scene.columns, scene.rows, scene.screen));
+                    if let (Some((_, _, before)), Some((_, _, after))) =
+                        (previous_geometry, geometry)
+                        && before != after
+                    {
+                        self.input.reset_scroll();
+                        self.terminal.pending_return_to_live = false;
+                        self.cancel_terminal_scroll();
+                        if self.has_pointer_sequence() {
+                            self.cancel_pointer_sequence();
+                        }
+                    }
                     if geometry != previous_geometry {
                         self.presentation.invalidate();
                     } else if plain_frame {
@@ -6101,7 +6124,7 @@ impl Application {
             && self.terminal.pending_viewport.is_none()
         {
             self.terminal.pending_return_to_live = false;
-            self.send(ClientMessage::ReturnToLive);
+            self.return_to_live();
         }
         // Detach, `Exited`, loss and reconnect end the attachment's images (VEN-C31).
         if self.view_mut(column).model.image_attachment() != image_attachment {
@@ -6933,7 +6956,9 @@ impl Application {
         }
         match result {
             Ok(message) => {
-                self.send(message);
+                if self.send(message) {
+                    self.cancel_terminal_scroll();
+                }
             }
             Err(error) => self.refuse_paste(error),
         }
@@ -7130,6 +7155,11 @@ impl Application {
             self.software_notice = true;
         }
         self.software_notice &= software;
+    }
+
+    fn return_to_live(&mut self) {
+        self.cancel_terminal_scroll();
+        self.send(ClientMessage::ReturnToLive);
     }
 
     fn stop_covered_motion(&mut self) {
@@ -7753,7 +7783,7 @@ impl Application {
                     scrollback_target,
                 ) {
                     if activate {
-                        self.send(ClientMessage::ReturnToLive);
+                        self.return_to_live();
                     } else if button_state == ElementState::Pressed {
                         self.links.pressed = None;
                     }
@@ -8204,7 +8234,7 @@ impl Application {
                     .scrollback_rect(self.workspace_scene().as_deref())
                     .is_some() =>
             {
-                self.send(ClientMessage::ReturnToLive);
+                self.return_to_live();
             }
             AccessibilityTarget::ReturnToLive => {}
             AccessibilityTarget::PaneAction {

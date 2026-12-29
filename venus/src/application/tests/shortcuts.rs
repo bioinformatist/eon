@@ -1878,6 +1878,27 @@ fn a_held_repeat_never_reaches_the_workspace_behind_a_dialog() {
 }
 
 #[test]
+fn unlocked_inbox_dispatches_detach_and_new_window() {
+    let dispatched = [KeyCode::KeyD, KeyCode::KeyN].map(|code| {
+        let mut app = shortcut_application();
+        let snapshot = super::chrome::stack_snapshot(&[&["p1"]]);
+        app.workspace_model
+            .apply(workspace::Response::Snapshot(snapshot));
+        app.new_window_executable = None;
+        app.set_attention_inbox(true);
+        assert!(app.attention_inbox.open);
+        app.input
+            .set_modifiers(ModifiersState::ALT | ModifiersState::SHIFT);
+        for state in [ElementState::Pressed, ElementState::Released] {
+            assert!(shortcut_key(&mut app, code, state, false));
+        }
+        let notice = app.terminal.model.notice().unwrap_or_default();
+        (app.native_requests.exit, notice.contains("new Eon window"))
+    });
+    assert_eq!(dispatched, [(true, false), (false, true)]);
+}
+
+#[test]
 fn input_lock_respects_key_ownership_and_the_focused_surface() {
     use eon_workspace_protocol::v52::{ALT, Response, SHIFT};
 

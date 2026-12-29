@@ -10,6 +10,10 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Detach and New Window work in the unlocked attention inbox, and Home returns
+  to the top even immediately after moving down the list (`eon-9r9zn`).
+- Wheel and touchpad scrolling stops after a paste or a return to live output,
+  and switching terminal screens ends any scroll or selection drag (`eon-q2h5h`).
 - When two callers stop a window at once, an unbound Stop cut off during shutdown now reports success after confirming the window is gone (`eon-g8021`).
 - When this CLI handles a standalone 0.2.1 cleanup refusal, it now names the verified lifetime in the Stop retry or points to the window list (`eon-2ac0t`).
 - `eon agent run` now rejects non-UTF-8 input paths before admission and removes
