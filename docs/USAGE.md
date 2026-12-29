@@ -141,7 +141,9 @@ prints `held: REASON; retrying for up to DURATION` once and repeats its reading
 lines only when they change; at the deadline it exits 75 with
 `REASON; still held after waiting DURATION`. Without `--wait` an admission
 makes one attempt. The popup takes no `--wait`.
-After 0.2.1, no attempt starts at the deadline. If the next retry leaves less than
+In 0.2.1, a waiter makes a final attempt at the deadline before exiting 75
+unless an earlier attempt or full retry sleep already passed it. From the next
+version, no attempt starts at the deadline. If the next retry leaves less than
 10 seconds and more than 10 seconds are left, a waiter looks once more 10
 seconds before the deadline. With the default retry interval, `--wait 30s`
 looks at 0 and 20 seconds, and a wait of 10 seconds or less looks once. Then,
@@ -329,9 +331,9 @@ can still end them, depending on your system. Save your work before you log
 out. On KDE Plasma 6, logging out asks Eon to close, so an idle window quits
 and a busy one normally asks first.
 
-To reconnect, use the window ID in the notice. If the ID is missing or cut
-short, find it with `eon window ls`. Without an ID, `eon window attach`
-can open another window.
+To reconnect, use the window ID from the Linux notice. On macOS, or if the ID
+is missing or cut short, find it with `eon window ls`. Without an ID,
+`eon window attach` can open another window.
 
 ```sh
 eon window attach ID
@@ -659,8 +661,12 @@ terminal is busy or Eon cannot check. It names busy terminals when known.
 Alt+Shift+Q and closing the window (and, on macOS, Command+Q) follow the
 same rule with a prompt in the window that names the busy terminals: Enter
 quits, Esc cancels, and Alt+Shift+D detaches instead; closing again leaves the prompt open. If a quit
-does not finish, an unlocked window shows the Quit shortcut when available.
-After 0.2.1, a locked window shows the exact `eon window stop` command for that
+does not finish in an unlocked window with the default key, it says `Quit did
+not finish; press Alt+Shift+Q to retry.`, or `Option+Shift+Q` on macOS where
+Command+Q detaches. If a popup takes Alt+Shift+Q (Option+Shift+Q on macOS), an
+unlocked window says only `Quit did not finish.` and you retry with `eon quit`.
+A locked window ignores Command+Q. In 0.2.1 it says `Quit did not finish. Retry
+with eon quit.` After 0.2.1 it shows the exact `eon window stop` command for that
 window. Run it in another terminal. The first failed Stop reports what went wrong.
 If cleanup is incomplete, retry with the [command for one run](#stop-terminals) above.
 In 0.2.1 the retry hint can omit `--generation GEN`. After 0.2.1, when that hint
@@ -850,7 +856,7 @@ rest on the selected tab until a terminal attaches there.
 | Alt+Shift+Z | Show the selected pane alone across the tab, or restore the columns; changing the selected pane, tab or layout also restores them |
 | Alt+W | Close the selected pane, stopping its terminal. If no popup survives, closing the final tab's last pane quits the window or closes the session while others remain. A busy popup can keep the tab open |
 | Alt+Shift+W | Close the active tab; closing the final tab quits the window, or closes the session while others remain |
-| Alt+Shift+N | Open an independent Eon window (also the desktop launcher's **New Eon Window** action) |
+| Alt+Shift+N | Open an independent Eon window (also the Linux desktop launcher's **New Eon Window** action) |
 | Alt+Shift+D | Detach: hide the window, keep terminals running |
 | Alt+Shift+Q | Quit this window, stopping its terminals; asks first while one runs something. On macOS, Command+Q does the same |
 | Alt+Z | Show the tab's quick search, or hide it when quick search is shown |
@@ -1703,8 +1709,11 @@ names the invoked build, not a lifetime.
 `terminal`, `run`, `origin_build`, `management_version`, `record_generation`,
 `orbs` and `orbf`. When `state` is not `live` (`incompatible`, `unreachable`,
 or `corrupt`), both `terminals` and `terminal_inventory` are `null` (unknown,
-not empty). A window can be `unreachable` if it refuses inspection while busy
-or takes over a second to reply. Unknown launch facts after recovery are null. They
+not empty). In 0.2.1, a window that times out is `unreachable`
+(`no (not answering)` in the table) and one that refuses inspection while busy
+is `corrupt` (`no (corrupt)`). From the next version, a window is `unreachable`
+if it takes over a second to reply (`no (not answering)`) or refuses inspection
+while busy (`no (busy)`). Unknown launch facts after recovery are null. They
 are not replaced with the current assembly's values. Full in-place Update
 remains planned.
 Full-Eon windows keep those build facts and their optional active launcher
@@ -1853,8 +1862,9 @@ with `stop-unavailable` and never stopped. Run these commands outside the
 selected terminals when you need their final status; stopping their own terminal
 can end the CLI.
 
-If a window times out, `eon window ls` lists it as `unreachable` and exits 0
-if the rest of the listing succeeds. If Eon cannot inspect a namespace, it
+If a window times out, `eon window ls` shows it as `no (not answering)`, or as
+`"state":"unreachable"` with `--json`, and exits 0 if the rest of the listing
+succeeds. If Eon cannot inspect a namespace, it
 still lists the healthy windows, reports the error on stderr and exits 1.
 You can still select an unambiguous healthy target.
 
@@ -2640,8 +2650,8 @@ arguments. A consumer that closes stdout early leaves the checks' exit status in
   silence the warning. Eon's choice is described under
   [Managed tools](CONFIGURATION.md#managed-tools).
 - **A replacement window rejects configuration:** fix `config.toml`. For full
-  Eon, run `eon window attach ID` with the ID from the notice or `eon window ls`
-  (see [shared window IDs](#shared-window-id)). For eonbase, run
+  Eon, run `eon window attach ID` with the ID from the Linux notice or
+  `eon window ls` (see [shared window IDs](#shared-window-id)). For eonbase, run
   `eonbase generations`, then `eonbase attach GENERATION`.
   The existing terminals remain alive.
 - **Graphics fail outside native Wayland or on unproved hardware:** that

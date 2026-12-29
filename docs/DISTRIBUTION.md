@@ -264,12 +264,13 @@ The app launcher looks up the account's login shell in macOS's account
 database and asks it for PATH in login/interactive mode. Only PATH is imported;
 shell startup output and other environment changes are discarded. The launcher
 puts Eon's session commands first, including `hx` in builds with Helix.
-In 0.2.1 the package's `bin` comes before the inherited PATH, so
-`eon update --check` can report `install-unmanaged` for a Nix profile install.
-If it does, run `nix profile upgrade --refresh ENTRY` with your profile
-entry's name. For a profile other than your default, add `--profile PATH`.
-After 0.2.1, the inherited PATH comes before the package's `bin`, so your
-login PATH takes precedence for `eon-hx`.
+In 0.2.1 the package's `bin` comes before the inherited PATH, so the package's
+`eon-hx` runs first in builds with Helix and `eon update --check` can report
+`install-unmanaged` for a Nix profile install. If it does, run
+`nix profile upgrade --refresh ENTRY` with your profile entry's name. For a
+profile other than your default, add `--profile PATH`. From the next version,
+the inherited PATH comes before the package's `bin`, so your login PATH takes
+precedence for `eon-hx`.
 A five-second safety limit prevents a broken startup file from
 blocking launch. Lookup failure, unsupported shells, startup failure and
 timeouts retain the launching environment's PATH.

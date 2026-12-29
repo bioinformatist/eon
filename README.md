@@ -188,8 +188,8 @@ describes the harness.
 | Alt+Shift+D | Detach: hide the window, keep terminals running |
 | Alt+Shift+Q | Quit this window and end its terminals. Closing it or pressing Command+Q on macOS does the same |
 
-Detach whenever you like. To return, use the window ID in the notice.
-If the ID is missing or cut short, find it with `eon window ls`.
+Detach whenever you like. On Linux, the detach notice can give the window ID.
+On macOS, or if the ID is missing or cut short, find it with `eon window ls`.
 Without an ID, `eon window attach` can open another window.
 
 ```sh
@@ -332,8 +332,8 @@ and `init.scm`. The movement grid is the same: `Alt+H/J/K/L` moves focus,
 Anima. `Alt+Shift+H` toggles the sidebar and `Alt+Shift+B` the shortcut hints.
 
 Because Eon owns its terminals, they keep running when you hide the window
-with `Alt+Shift+D`. Run `eon window attach ID` with the ID from the notice or
-`eon window ls` to bring back every tab and pane. If two builds share the ID,
+with `Alt+Shift+D`. Run `eon window attach ID` with the ID from the Linux notice
+or `eon window ls` to bring back every tab and pane. If two builds share the ID,
 [choose the build first](docs/USAGE.md#shared-window-id).
 Settings live in `~/.config/eon/config.toml`, and the command is `eon` where
 Nova had `yzx`. `eon import nova` brings your Nova settings over: it writes
