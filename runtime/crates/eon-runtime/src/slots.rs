@@ -448,6 +448,7 @@ impl Queue {
 pub(super) struct HostPaths {
     pub(super) configuration: PathBuf,
     pub(super) state: PathBuf,
+    synced_marker: std::sync::Mutex<Option<(u64, u64)>>,
 }
 
 impl HostPaths {
@@ -459,6 +460,7 @@ impl HostPaths {
         Self {
             configuration: home.join(".config/eon/slots.toml"),
             state: home.join(".local/state/eon/slots"),
+            synced_marker: Default::default(),
         }
     }
 
@@ -591,8 +593,7 @@ impl HostPaths {
         if publication.is_err() {
             let _ = remove_locked(&path, &lock);
         }
-        let marked =
-            publication?.and_then(|()| mark_initialized(&self.state.join("admission.lock"), &adm));
+        let marked = publication?.and_then(|()| self.mark_initialized(&adm));
         Ok((TicketHandle(seq, lock), marked.err()))
     }
 
@@ -773,9 +774,35 @@ impl HostPaths {
         let adm = self.acquire_admission(create, || {})?;
         let (st, slots) = self.load_state(!create, Some(&adm))?;
         if st.queue.last_sequence > 0 {
-            mark_initialized(&self.state.join("admission.lock"), &adm)?;
+            self.mark_initialized(&adm)?;
         }
         Ok((adm, st, slots))
+    }
+
+    fn mark_initialized(&self, adm: &PrivateLock) -> Result<(), String> {
+        use std::os::unix::fs::MetadataExt;
+        let path = &self.state.join("admission.lock");
+        let meta = adm.metadata().map_err(|e| err(path, e))?;
+        let mut synced = self.synced_marker.lock().unwrap();
+        if meta.len() == 0 {
+            *synced = None;
+        }
+        let id = (meta.dev(), meta.ino());
+        if *synced != Some(id) {
+            revalidate_lock(path, adm)?;
+            if adm.metadata().map_err(|e| err(path, e))?.nlink() > 1 {
+                return Err(err(path, "file has multiple hard links"));
+            }
+            // Failed writeback can leave the byte visible but clean, so rewrite it before syncing.
+            adm.write_all_at(b"1", 0).map_err(|e| err(path, e))?;
+            #[cfg(not(test))]
+            let sync_marker = File::sync_all;
+            #[cfg(test)]
+            let sync_marker = tests::sync_marker;
+            sync_marker(adm).map_err(|e| err(path, e))?;
+            *synced = Some(id);
+        }
+        Ok(())
     }
 
     fn acquire_admission(
@@ -810,11 +837,7 @@ impl HostPaths {
                     res => check_lock(&path, res)?,
                 }
             } else {
-                match private_file::create_io(&path) {
-                    Ok(f) => check_lock(&path, PrivateLock::hold(f, false, until))?,
-                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => open()?,
-                    Err(e) => return Err(err(&path, e)),
-                }
+                lock_file(&path, Access::Create, until)?
             }
         } else {
             open()?
@@ -968,18 +991,6 @@ fn lock_file(path: &Path, access: Access, until: Instant) -> Result<Option<Priva
 fn remove_locked(path: &Path, lock: &PrivateLock) -> Result<(), String> {
     revalidate_lock(path, lock)?;
     fs::remove_file(path).map_err(|e| err(path, e))
-}
-
-fn mark_initialized(path: &Path, adm: &PrivateLock) -> Result<(), String> {
-    use std::io::Write;
-    if adm.metadata().map_err(|e| err(path, e))?.len() == 0 {
-        revalidate_lock(path, adm)?;
-        (&**adm)
-            .write_all(b"1")
-            .and_then(|()| adm.sync_all())
-            .map_err(|e| err(path, e))?;
-    }
-    Ok(())
 }
 
 fn orphan_lock(path: &Path) -> Result<PrivateLock, String> {
@@ -1576,6 +1587,22 @@ max_seconds = 1000";
 
     thread_local! {
         static CREATOR: std::cell::Cell<Option<(File, bool)>> = const { std::cell::Cell::new(None) };
+        static MARKER_SYNCS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn sync_marker(file: &File) -> io::Result<()> {
+        if let Some(n) = MARKER_SYNCS.get() {
+            MARKER_SYNCS.set(Some(n + 1));
+            if n == 0 {
+                let mut byte = [0];
+                file.read_exact_at(&mut byte, 0)?;
+                assert_eq!(&byte, b"1");
+                file.set_len(0)?;
+                file.write_all_at(b"0", 0)?;
+                return Err(io::Error::other("marker sync failed"));
+            }
+        }
+        file.sync_all()
     }
 
     pub(crate) fn finish_creation(path: &Path, held: &fs::Metadata) {
@@ -1768,6 +1795,59 @@ max_seconds = 1000";
             let next = held(&p, &t2, Ok(calm(21_000)));
             assert_eq!(next, Some(HoldReason::GuardHeld), "{fault}");
         }
+    }
+
+    #[test]
+    fn polling_refuses_a_marker_hard_linked_to_the_queue() {
+        let root = TempDir::new();
+        let p = HostPaths::in_test_home(root.join("home"));
+        let _first = enq(&p, "a", 1);
+        let second = enq(&p, "b", 2);
+        let queue = p.state.join("queue.json");
+        let marker = p.state.join("admission.lock");
+        let before = fs::read(&queue).unwrap();
+        fs::remove_file(&marker).unwrap();
+        fs::hard_link(&queue, &marker).unwrap();
+
+        let peer = HostPaths::in_test_home(root.join("home"));
+        let poll = g(&peer, &second, 3, 1);
+        assert_eq!(fs::read(queue).unwrap(), before);
+        assert!(matches!(poll, Err(e) if e.contains("admission.lock")));
+    }
+
+    #[test]
+    fn creator_overwrites_an_unconfirmed_marker_without_appending() {
+        use std::io::Write;
+        let root = TempDir::new();
+        let p = HostPaths::in_test_home(root.join("home"));
+        let adm = p.acquire_admission(true, || {}).unwrap();
+        (&*adm).write_all(b"0").unwrap();
+        p.mark_initialized(&adm).unwrap();
+        assert_eq!(fs::read(p.state.join("admission.lock")).unwrap(), b"1");
+    }
+
+    #[test]
+    fn failed_marker_sync_is_retried_on_the_next_operation() {
+        let root = TempDir::new();
+        let p = HostPaths::in_test_home(root.join("home"));
+        MARKER_SYNCS.set(Some(0));
+        let (t, warning) = p
+            .enqueue(SlotClass::Heavy, "a", 1, private_file::publish_outcome)
+            .unwrap();
+        assert!(warning.unwrap().contains("marker sync failed"));
+        let marker = p.state.join("admission.lock");
+        assert_eq!(fs::read(&marker).unwrap(), b"0");
+        assert_eq!(MARKER_SYNCS.get(), Some(1));
+        let (slot, lock) = grant(&p, &t, 2, 1);
+        assert_eq!(fs::read(marker).unwrap(), b"1");
+        assert_eq!(MARKER_SYNCS.get(), Some(2));
+        rel(&p, t, slot, lock).unwrap();
+        assert_eq!(MARKER_SYNCS.get(), Some(2));
+        let peer = HostPaths::in_test_home(root.join("home"));
+        can(&peer, enq(&peer, "b", 3)).unwrap();
+        assert_eq!(MARKER_SYNCS.get(), Some(3));
+        can(&p, enq(&p, "c", 4)).unwrap();
+        assert_eq!(MARKER_SYNCS.take(), Some(3));
     }
 
     #[test]
