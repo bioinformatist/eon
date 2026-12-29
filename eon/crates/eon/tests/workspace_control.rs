@@ -25826,7 +25826,18 @@ fn scrollback_opens_a_private_snapshot_and_removes_it_when_its_popup_ends() {
 
     // An export that fails or misses the terminal deadline, and a missing
     // editor, show the popup start-failure notice and leave no snapshot.
-    let tab = window.inspect("before-failures").tabs.remove(0);
+    // The label stays "connecting" until the pane's metadata observer gives up
+    // on the fake Orbit, so the comparisons start from a settled label.
+    let tab = poll_until("settled p1 label", Duration::from_secs(10), |remaining| {
+        let reply = poll_control(&window.control(), Action::Inspect, remaining).unwrap();
+        let tab = match decode_response(&reply).unwrap() {
+            Response::Snapshot(mut snapshot) => snapshot.tabs.remove(0),
+            response => panic!("{response:?}"),
+        };
+        let settled = tab.columns[0].panes[0].label != "p1  connecting";
+        settled.then_some(tab).ok_or("p1 stays connecting")
+    })
+    .unwrap();
     // The timed-out read goes last: its late answer holds the lease's slot.
     for (id, reply, editor, code) in [
         ("busy", "busy", None, "popup-start"),
