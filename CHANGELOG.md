@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Terminal failures take priority over earlier action refusals and omitted images, and a fresh “No agent needs attention” answer can appear after a connection loss (eon-64dmq).
+- A New Window error survives scrolling, can reappear after a dropped connection recovers and clears when the focused terminal accepts a key press, paste or mouse button press (eon-uw6qq).
 - Quitting a window that shows no busy terminal now asks Runtime for the latest busy state first, instead of trusting the last update the window had (eon-9wrk2).
 - In Linux archive installations, `eon doctor` now reports when a pane’s shell clears or redirects `TERMINFO_DIRS` and can no longer find the `eon` terminal entry (eon-p1ma2).
 - In Linux archive installations, `eon update` and `eon doctor` now find the installed update route when an older shell remembers the window’s launcher after an upgrade (eon-23fyv).

@@ -481,6 +481,11 @@ fn link_spawn_error(platform: NativePlatform) -> &'static str {
     }
 }
 
+fn new_window_command(path: PathBuf) -> Option<WindowCommand> {
+    path.is_absolute()
+        .then(|| WindowCommand::new(path, std::env::vars_os()))
+}
+
 fn run_new_window(executable: &WindowCommand) -> std::result::Result<(), String> {
     run_window_command(executable, &["window", "new"], "open a new Eon window").map(|_| ())
 }
@@ -596,6 +601,7 @@ enum UserEvent {
     Transport,
     Workspace,
     WindowCommandFailed(String),
+    NewWindowFailed(String),
     /// A disk reading taken off the event-loop thread, not yet rated.
     Disk(Option<DiskUse>),
     Gpu(io::Result<Option<GpuUse>>),
@@ -1847,6 +1853,7 @@ const RESIZE_WORKSPACE: u8 = 8;
 struct Application {
     workspace_socket: Option<PathBuf>,
     new_window_executable: Option<WindowCommand>,
+    new_window_failure: Option<(u64, String)>,
     supervised: bool,
     startup_admission: bool,
     decorations: bool,
@@ -2057,8 +2064,8 @@ impl Application {
                 eon_workspace_protocol::launch::NEW_WINDOW_EXECUTABLE,
             )
             .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .map(|path| WindowCommand::new(path, std::env::vars_os())),
+            .and_then(new_window_command),
+            new_window_failure: None,
             supervised,
             startup_admission,
             decorations,
@@ -2263,13 +2270,13 @@ impl Application {
                 metrics.width,
                 metrics.height,
             ) {
-                if !self.send(message) {
+                if !self.queue_terminal(message) {
                     break;
                 }
             }
         }
         if let Some(message) = request
-            && !self.send(message)
+            && !self.queue_terminal(message)
         {
             self.terminal.terminal_scroll.reset();
         }
@@ -5296,13 +5303,15 @@ impl Application {
         }
     }
 
+    fn new_window_failed(&mut self, detail: impl Into<String>) {
+        let detail = crate::model::bounded(detail.into());
+        self.new_window_failure = Some((crate::model::next_notice_serial(), detail));
+        self.refresh_client_view();
+    }
+
     fn open_new_window(&mut self) {
         let Some(executable) = self.new_window_executable.clone() else {
-            self.terminal.model.set_venus_notice(
-                LocalNoticeSource::Input,
-                "Cannot open a new Eon window: no Eon executable was supplied.",
-            );
-            self.refresh_client_view();
+            self.new_window_failed("Cannot open a new Eon window: no Eon executable was supplied.");
             return;
         };
         let events = self.events.clone();
@@ -5310,15 +5319,11 @@ impl Application {
             .name("venus-new-eon-window".into())
             .spawn(move || {
                 if let Err(failure) = run_new_window(&executable) {
-                    events.send(UserEvent::WindowCommandFailed(failure));
+                    events.send(UserEvent::NewWindowFailed(failure));
                 }
             });
         if let Err(error) = result {
-            self.terminal.model.set_venus_notice(
-                LocalNoticeSource::Input,
-                format!("Cannot start a new Eon window request: {error}"),
-            );
-            self.refresh_client_view();
+            self.new_window_failed(format!("Cannot start a new Eon window request: {error}"));
         }
     }
 
@@ -6197,7 +6202,8 @@ impl Application {
             && self.terminal.pending_viewport.is_none()
         {
             self.terminal.pending_return_to_live = false;
-            self.return_to_live();
+            self.cancel_terminal_scroll();
+            self.queue_terminal(ClientMessage::ReturnToLive);
         }
         // Detach, `Exited`, loss and reconnect end the attachment's images (VEN-C31).
         if self.view_mut(column).model.image_attachment() != image_attachment {
@@ -6652,7 +6658,24 @@ impl Application {
             )
     }
 
+    fn dismiss_window_notices(&mut self) {
+        if self.new_window_failure.take().is_some() || self.software_notice {
+            self.software_notice = false;
+            self.refresh_client_view();
+        }
+    }
+
     fn send(&mut self, message: ClientMessage) -> bool {
+        let deliberate = deliberate_input(&message);
+        let sent = self.queue_terminal(message);
+        if sent && deliberate {
+            self.dismiss_window_notices();
+        }
+        sent
+    }
+
+    // Frame and timer work can send the same messages as fresh input.
+    fn queue_terminal(&mut self, message: ClientMessage) -> bool {
         if matches!(message, ClientMessage::Key(_) | ClientMessage::Paste(_))
             && !self.terminal_text_allowed()
         {
@@ -6718,18 +6741,6 @@ impl Application {
             LocalNoticeSource::Input
         };
         let dismisses_clipboard = dismisses_clipboard_notice(notice_source, &message);
-        // Only deliberate input reads the software-rendering notice: not focus returning after a
-        // resume, pointer motion or release, or a selection cancel.
-        let dismisses_fallback = dismisses_clipboard
-            && !matches!(
-                message,
-                ClientMessage::Focus(_)
-                    | ClientMessage::Mouse(session::MouseEvent {
-                        action: session::MouseAction::Motion | session::MouseAction::Release,
-                        ..
-                    })
-                    | ClientMessage::Selection(SelectionAction::Cancel)
-            );
         if !self.terminal.model.is_attached() {
             bench_trace("input_rejected", "not-attached");
             return false;
@@ -6750,7 +6761,8 @@ impl Application {
         if let Err(error) = transport.send(message) {
             bench_trace("input_rejected", error);
             let detail = error.to_string();
-            let changed = self.terminal.model.notice() != Some(detail.as_str());
+            let changed = self.window_failure().is_some()
+                || self.terminal.model.notice() != Some(detail.as_str());
             self.terminal
                 .model
                 .set_venus_notice(LocalNoticeSource::Queue, detail);
@@ -6778,12 +6790,10 @@ impl Application {
                 .terminal
                 .model
                 .clear_venus_notice(LocalNoticeSource::Clipboard);
-        let fallback_cleared = dismisses_fallback && std::mem::take(&mut self.software_notice);
         let attention_cleared = dismisses_clipboard && self.workspace_model.dismiss_no_attention();
         if self.terminal.model.clear_venus_notice(notice_source)
             || queue_recovered
             || clipboard_cleared
-            || fallback_cleared
             || attention_cleared
         {
             self.refresh_client_view();
@@ -6859,6 +6869,9 @@ impl Application {
             self.send_selection(message);
         } else if queue_deferred_selection(&mut self.terminal.deferred_selection, message.clone()) {
             self.input.commit_selection(&message);
+            if deliberate_input(&message) {
+                self.dismiss_window_notices();
+            }
         } else {
             self.cancel_pointer_sequence();
             self.terminal.model.set_venus_notice(
@@ -6889,7 +6902,7 @@ impl Application {
                 message,
                 ClientMessage::Selection(SelectionAction::Finish { .. })
             );
-            if !self.send(message) {
+            if !self.queue_terminal(message) {
                 self.terminal.deferred_selection.clear();
                 self.input.cancel_selection();
                 if server_gesture {
@@ -7039,7 +7052,7 @@ impl Application {
 
     fn refuse_paste(&mut self, reason: impl std::fmt::Display) {
         let notice = clipboard_paste_notice(reason);
-        let serial = self.workspace_model.notice_serial();
+        let serial = crate::model::next_notice_serial();
         if let Some(close) = &mut self.closing_popup
             && close.deferred_loss
         {
@@ -7081,6 +7094,21 @@ impl Application {
         self.status_for(self.links.unshifted, self.presentation_candidate())
     }
 
+    fn deferred_popup_loss(&self) -> Option<&ClosingPopup> {
+        self.closing_popup
+            .as_ref()
+            .filter(|close| close.deferred_loss)
+    }
+
+    fn window_failure(&self) -> Option<(u64, &str)> {
+        let (serial, text) = self.new_window_failure.as_ref()?;
+        let competing = match self.deferred_popup_loss() {
+            Some(close) => close.paste_refusal.as_ref().map_or(0, |(age, _)| *age),
+            None => self.terminal.model.notice_serial(),
+        };
+        (*serial > competing).then_some((*serial, text))
+    }
+
     fn status_for(&self, unshifted: bool, identity: PresentationIdentity) -> String {
         if let Some(notice) = &self.render_notice {
             return notice.clone();
@@ -7094,17 +7122,16 @@ impl Application {
             Some(notice) => notice.outranks(self.workspace_model.notice_serial()),
             None => link.is_some(),
         };
+        let deferred = self.deferred_popup_loss();
+        let window_failure = self.window_failure();
         if links_available
             && link_first
+            && window_failure.is_none()
             && self.terminal.model.notice().is_none()
             && let Some(status) = self.link_status(link.as_ref())
         {
             return status;
         }
-        let deferred = self
-            .closing_popup
-            .as_ref()
-            .filter(|close| close.deferred_loss);
         let refusal = deferred.and_then(|close| close.paste_refusal.as_ref());
         let paste = refusal
             .map(|(serial, _)| *serial)
@@ -7115,16 +7142,17 @@ impl Application {
         };
         if let Some(notice) = self.workspace_model.notice()
             && self.workspace_model.notice_wins(
-                paste,
-                connection_failure || self.terminal.model.has_failure_notice(),
+                window_failure.map(|(serial, _)| serial).or(paste),
+                connection_failure.then(|| self.terminal.model.notice_serial()),
+                self.terminal.model.has_failure_notice(),
             )
         {
             return notice.to_owned();
         }
         if let Some(notice) = status_notice(
-            self.terminal
-                .model
-                .notice()
+            window_failure
+                .map(|(_, text)| text)
+                .or_else(|| self.terminal.model.notice())
                 .or_else(|| refusal.map(|(_, text)| text.as_str())),
             links_available.then(|| self.links.notice()).flatten(),
         ) {
@@ -7594,8 +7622,10 @@ impl Application {
                 if !ime_reaches_terminal(allowed, &event) {
                     return;
                 }
+                let covered = self.window_failure().is_some();
                 let (message, changed) =
                     native_ime_message(&mut self.input, &mut self.terminal.model, event);
+                let changed = changed || (covered && self.window_failure().is_none());
                 if changed || message.is_some() {
                     self.cancel_terminal_scroll();
                 }
@@ -8125,7 +8155,7 @@ impl Application {
                     ),
                 };
                 for message in self.input.wheel(horizontal, metrics.width, metrics.height) {
-                    if !self.send(message) {
+                    if !self.queue_terminal(message) {
                         break;
                     }
                 }
@@ -8172,6 +8202,7 @@ impl Application {
             UserEvent::LinkCopied(request, serial, success) => {
                 self.link_copied(request, serial, success)
             }
+            UserEvent::NewWindowFailed(detail) => self.new_window_failed(detail),
             UserEvent::WindowCommandFailed(detail) => {
                 self.terminal
                     .model
@@ -8709,6 +8740,17 @@ fn copy_is_ready(selecting: bool, state: ElementState, repeat: bool) -> bool {
 
 fn selection_presentation_is_ready(message: &ClientMessage, current: bool) -> bool {
     current || matches!(message, ClientMessage::Selection(SelectionAction::Copy))
+}
+
+fn deliberate_input(message: &ClientMessage) -> bool {
+    match message {
+        ClientMessage::Key(key) => key.action != session::KeyAction::Release,
+        ClientMessage::Mouse(mouse) => mouse.action == session::MouseAction::Press,
+        ClientMessage::Paste(_)
+        | ClientMessage::ReturnToLive
+        | ClientMessage::Selection(SelectionAction::Begin { .. } | SelectionAction::Copy) => true,
+        _ => false,
+    }
 }
 
 fn dismisses_clipboard_notice(source: LocalNoticeSource, message: &ClientMessage) -> bool {

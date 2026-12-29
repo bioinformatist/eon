@@ -125,10 +125,10 @@ impl Error for ModelError {
 
 #[derive(Debug)]
 enum Notice {
-    Orbit(FailureCode, String),
-    Venus(LocalNoticeSource, String),
+    Orbit(FailureCode, String, u64),
+    Venus(LocalNoticeSource, String, u64),
     Paste(u64, String),
-    Copied(String),
+    Copied(u64, String),
 }
 
 /// Venus path allowed to resolve its own client-visible notice.
@@ -153,6 +153,7 @@ pub struct SessionModel {
     scene: Option<Scene>,
     scroll_preview: Option<ScenePreview>,
     connection: ConnectionState,
+    loss_serial: u64,
     awaiting_current_frame: bool,
     notices: Vec<Notice>,
     attachment: u64,
@@ -270,8 +271,6 @@ pub struct WorkspaceModel {
     /// The serial the shown notice was given, so a newer notice can outrank older client
     /// notices and a client notice can outrank older ones.
     notice_serial: u64,
-    /// The last serial given; every new notice takes the next, so none is reused.
-    last_serial: u64,
     /// The serial given when the current registration error was last set.
     registration_serial: u64,
     /// Whether Eon was last unreachable, or refused every refresh after a failed Stop; a
@@ -457,12 +456,15 @@ impl WorkspaceModel {
         })
     }
 
-    pub(crate) fn notice_wins(&self, paste: Option<u64>, terminal_failure: bool) -> bool {
+    pub(crate) fn notice_wins(&self, paste: Option<u64>, lost: Option<u64>, failed: bool) -> bool {
         match (&self.notice, paste) {
             (Some(WorkspaceNotice::Action(_) | WorkspaceNotice::NoAttention(_)), Some(serial)) => {
                 self.notice_serial > serial
             }
-            (Some(WorkspaceNotice::Action(_)), None) => !terminal_failure,
+            (Some(WorkspaceNotice::Action(_)), None) => lost.is_none() && !failed,
+            (Some(WorkspaceNotice::NoAttention(_)), None) => {
+                !failed && lost.is_none_or(|serial| self.notice_serial > serial)
+            }
             _ => true,
         }
     }
@@ -650,7 +652,7 @@ impl WorkspaceModel {
     /// Mark the current notice as a refused action's answer, so it outranks older client notices.
     pub fn renew_notice(&mut self) -> bool {
         self.notice.is_some() && {
-            self.next_serial();
+            self.notice_serial = next_notice_serial();
             true
         }
     }
@@ -826,15 +828,16 @@ impl WorkspaceModel {
         let fresh = answers_action || self.notice.as_ref() != Some(&notice);
         self.notice = Some(notice);
         if fresh {
-            self.next_serial();
+            self.notice_serial = next_notice_serial();
         }
         fresh
     }
+}
 
-    fn next_serial(&mut self) {
-        self.last_serial += 1;
-        self.notice_serial = self.last_serial;
-    }
+// Window, workspace and terminal notices must be comparable across attachment changes.
+pub(crate) fn next_notice_serial() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Default for SessionModel {
@@ -851,6 +854,7 @@ impl SessionModel {
             scene: None,
             scroll_preview: None,
             connection: ConnectionState::Connecting,
+            loss_serial: 0,
             awaiting_current_frame: true,
             notices: Vec::with_capacity(4),
             attachment: next_attachment(),
@@ -937,28 +941,46 @@ impl SessionModel {
 
     #[must_use]
     pub fn notice(&self) -> Option<&str> {
-        self.notices.last().map(|notice| match notice {
-            Notice::Orbit(_, detail)
-            | Notice::Venus(_, detail)
+        let notice = self.failure_notice().or_else(|| self.notices.last())?;
+        Some(match notice {
+            Notice::Orbit(_, detail, _)
+            | Notice::Venus(_, detail, _)
             | Notice::Paste(_, detail)
-            | Notice::Copied(detail) => detail.as_str(),
+            | Notice::Copied(_, detail) => detail.as_str(),
         })
     }
 
+    fn non_image_notice(&self) -> Option<&Notice> {
+        self.notices
+            .iter()
+            .rfind(|n| !matches!(n, Notice::Venus(LocalNoticeSource::Images, ..)))
+    }
+
     pub(crate) fn paste_serial(&self) -> Option<u64> {
-        // Omitted images may cover a paste refusal, which stays newer than an older workspace notice.
-        let covers = |n: &&Notice| matches!(n, Notice::Venus(LocalNoticeSource::Images, _));
-        match self.notices.iter().rev().find(|n| !covers(n)) {
+        match self.non_image_notice() {
             Some(Notice::Paste(serial, _)) => Some(*serial),
             _ => None,
         }
     }
 
+    fn failure_notice(&self) -> Option<&Notice> {
+        self.non_image_notice()
+            .filter(|n| matches!(n, Notice::Orbit(..) | Notice::Venus(..)))
+    }
+
     pub(crate) fn has_failure_notice(&self) -> bool {
-        match self.notices.last() {
-            Some(Notice::Orbit(..)) => true,
-            Some(Notice::Venus(source, _)) => *source != LocalNoticeSource::Images,
-            _ => false,
+        self.failure_notice().is_some()
+    }
+
+    pub(crate) fn notice_serial(&self) -> u64 {
+        match self.non_image_notice() {
+            Some(
+                Notice::Orbit(_, _, serial)
+                | Notice::Venus(_, _, serial)
+                | Notice::Paste(serial, _)
+                | Notice::Copied(serial, _),
+            ) => self.loss_serial.max(*serial),
+            None => self.loss_serial,
         }
     }
 
@@ -1098,18 +1120,12 @@ impl SessionModel {
                 self.notices.push(Notice::Orbit(
                     failure.code,
                     bounded(format!("Orbit {label}: {}", failure.detail)),
+                    next_notice_serial(),
                 ));
             }
-            ServerMessage::Busy if connecting => {
-                self.connection = ConnectionState::Busy;
-                self.scroll_preview = None;
-                self.notices.clear();
-            }
+            ServerMessage::Busy if connecting => self.end(ConnectionState::Busy),
             ServerMessage::Exited { code } if attached => {
-                self.connection = ConnectionState::Exited { code };
-                self.scroll_preview = None;
-                self.notices.clear();
-                self.resources = Resources::default();
+                self.end(ConnectionState::Exited { code });
             }
             ServerMessage::CopiedText { location, text } if attached => {
                 self.clear_orbit_notice();
@@ -1179,7 +1195,7 @@ impl SessionModel {
         let shown = self
             .notices
             .iter()
-            .any(|notice| matches!(notice, Notice::Venus(LocalNoticeSource::Images, _)));
+            .any(|notice| matches!(notice, Notice::Venus(LocalNoticeSource::Images, ..)));
         if omitted && !shown {
             self.set_venus_notice(LocalNoticeSource::Images, OMITTED_IMAGES);
         } else if !omitted {
@@ -1207,6 +1223,7 @@ impl SessionModel {
             return;
         }
         self.connection = connection;
+        self.loss_serial = next_notice_serial();
         self.scroll_preview = None;
         self.notices.clear();
         self.resources = Resources::default();
@@ -1216,6 +1233,7 @@ impl SessionModel {
         if self.is_terminal() {
             return;
         }
+        self.loss_serial = next_notice_serial();
         self.connection = ConnectionState::Lost {
             detail: bounded(detail.into()),
         };
@@ -1223,7 +1241,7 @@ impl SessionModel {
         self.notices.retain(|notice| {
             matches!(
                 notice,
-                Notice::Orbit(FailureCode::Protocol | FailureCode::Terminal, _)
+                Notice::Orbit(FailureCode::Protocol | FailureCode::Terminal, ..)
             )
         });
         self.resources = Resources::default();
@@ -1234,6 +1252,7 @@ impl SessionModel {
         self.scene_build_ns = 0;
         self.reducer = FrameReducer::default();
         self.connection = ConnectionState::Connecting;
+        self.loss_serial = 0;
         self.awaiting_current_frame = true;
         self.scroll_preview = None;
         self.notices.clear();
@@ -1246,8 +1265,9 @@ impl SessionModel {
             return;
         }
         self.clear_venus_notice(source);
+        let serial = next_notice_serial();
         self.notices
-            .push(Notice::Venus(source, bounded(detail.into())));
+            .push(Notice::Venus(source, bounded(detail.into()), serial));
     }
 
     pub(crate) fn refuse_paste(&mut self, serial: u64, detail: String) {
@@ -1259,14 +1279,15 @@ impl SessionModel {
 
     pub(crate) fn confirm_copy(&mut self, detail: String) {
         self.clear_venus_notice(LocalNoticeSource::Clipboard);
-        self.notices.push(Notice::Copied(bounded(detail)));
+        self.notices
+            .push(Notice::Copied(next_notice_serial(), bounded(detail)));
     }
 
     pub fn clear_venus_notice(&mut self, source: LocalNoticeSource) -> bool {
         let previous_len = self.notices.len();
         self.notices.retain(|notice| match notice {
-            Notice::Venus(owner, _) => *owner != source,
-            Notice::Copied(_) | Notice::Paste(..) => source != LocalNoticeSource::Clipboard,
+            Notice::Venus(owner, ..) => *owner != source,
+            Notice::Copied(..) | Notice::Paste(..) => source != LocalNoticeSource::Clipboard,
             Notice::Orbit(..) => true,
         });
         self.notices.len() != previous_len
@@ -1274,7 +1295,7 @@ impl SessionModel {
 
     fn clear_orbit_notice(&mut self) {
         self.notices
-            .retain(|notice| !matches!(notice, Notice::Orbit(_, _)));
+            .retain(|notice| !matches!(notice, Notice::Orbit(..)));
     }
 }
 
@@ -1321,7 +1342,7 @@ fn next_attachment() -> u64 {
     NEXT_ATTACHMENT.fetch_add(1, Ordering::Relaxed)
 }
 
-fn bounded(mut detail: String) -> String {
+pub(crate) fn bounded(mut detail: String) -> String {
     const MAX_CHARS: usize = 1024;
     if let Some((index, _)) = detail.char_indices().nth(MAX_CHARS) {
         detail.truncate(index);

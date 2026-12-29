@@ -356,6 +356,171 @@ fn peer_quit_fixture() -> (Snapshot, workspace::WindowEntry, WindowMenuAction) {
     (snapshot, window, action)
 }
 
+fn notice_application() -> (Application, mpsc::Receiver<ClientMessage>) {
+    let mut app = shortcut_application();
+    super::install_noop_window(&mut app);
+    let sent =
+        super::chrome::JumpRig::attach_to(&mut app, super::chrome::stack_snapshot(&[&["p1"]]));
+    (app, sent)
+}
+
+#[test]
+fn window_and_clipboard_results_follow_arrival_order() {
+    let (mut app, _sent) = notice_application();
+    app.new_window_failed("window failed");
+    app.terminal.model.confirm_copy("copied".into());
+    assert_eq!(app.status(), "copied");
+    for size in [0, session::MAX_PASTE_BYTES + 1] {
+        app.new_window_failed("window failed");
+        assert_eq!(app.status(), "window failed");
+        assert!(app.begin_paste());
+        let reason = check_clipboard_paste_size(size).unwrap_err();
+        app.finish_paste(Err(reason.clone()));
+        assert_eq!(app.status(), clipboard_paste_notice(reason));
+    }
+    app.workspace_focus = WorkspaceFocus::Tabs;
+    app.new_window_failed("window failed");
+    assert_eq!(app.status(), "window failed");
+    assert!(!app.begin_paste());
+    assert!(app.status().contains("no focused terminal"));
+}
+
+#[test]
+fn repeated_terminal_errors_redraw_over_window_failure() {
+    let redraws = [false, true].map(|ime| {
+        let (mut app, sent) = notice_application();
+        drop(sent);
+        app.window.as_ref().unwrap().native.ime_caret.set(true);
+        app.handle_window_event(WindowEvent::Ime(Ime::Enabled));
+        let fail = |app: &mut Application| {
+            if ime {
+                app.handle_window_event(WindowEvent::Ime(Ime::Commit("\n".into())));
+            } else {
+                assert!(!app.send(ClientMessage::Focus(session::FocusEvent::Lost)));
+            }
+        };
+        fail(&mut app);
+        let error = app.terminal.model.notice().unwrap().to_owned();
+        assert_eq!(error.starts_with("Venus could not encode input"), ime);
+        app.new_window_failed("window failed");
+        assert_eq!(app.status(), "window failed");
+        app.native_requests.redraw = false;
+        fail(&mut app);
+        assert_eq!(app.status(), error);
+        app.native_requests.redraw
+    });
+    assert_eq!(redraws, [true, true]);
+}
+
+#[test]
+fn selection_traffic_keeps_window_failure() {
+    use ElementState::{Pressed, Released};
+    let (mut app, sent) = notice_application();
+    present_terminal(&mut app);
+    let renderer = &app.window.as_ref().unwrap().renderer;
+    let size = surface_size(renderer.size(), renderer.metrics()).unwrap();
+    let button = |input: &InputState, state| {
+        input.selection_button(state, MouseButton::Left, size, Some(1), 1)
+    };
+    app.input.move_pointer(50.0, 50.0).unwrap();
+    let press = button(&app.input, Pressed).unwrap();
+    app.new_window_failed("before press");
+    app.send_or_defer_selection(press.clone(), false);
+    let after_press = app.status();
+    app.new_window_failed("window failed");
+    app.flush_deferred_selection(1);
+    assert_eq!(sent.try_iter().last(), Some(press));
+    app.input.move_pointer(80.0, 50.0).unwrap();
+    assert!(app.send(app.input.selection_motion(size).unwrap()));
+    assert!(app.send(button(&app.input, Released).unwrap()));
+    assert_eq!(app.status(), "window failed");
+    assert_ne!(after_press, "before press");
+}
+
+fn present_terminal(app: &mut Application) {
+    app.presentation
+        .publish(app.presentation.candidate(Some(1)));
+    let window = &app.window.as_ref().unwrap().native;
+    window.drawn.set(1 << rune_host::layout::SELECTED);
+}
+
+#[test]
+fn window_failure_and_workspace_replies_follow_arrival_order() {
+    let replies = ["no-attention", "refused"].map(|code| {
+        let (mut app, _sent) = notice_application();
+        let reply = |detail: &str| {
+            WorkspaceResponse::Failure(workspace::Failure {
+                code: code.into(),
+                detail: detail.into(),
+            })
+        };
+        app.workspace_model.apply(reply("older"));
+        assert!(app.status().ends_with("older"));
+        app.new_window_failed("window failed");
+        assert_eq!(app.status(), "window failed");
+        app.workspace_model.apply(reply("newer"));
+        app.status()
+    });
+    assert_eq!(replies, ["newer", "Eon refused: newer"]);
+}
+
+#[test]
+fn connection_loss_returns_after_window_failure_is_dismissed() {
+    let (mut app, _sent) = notice_application();
+    app.handle_transport(TransportEvent::Lost("drop".into()));
+    app.new_window_failed("window failed");
+    assert_eq!(app.status(), "window failed");
+    app.workspace_model.reject_action("refused");
+    let status = app.status();
+    app.dismiss_window_notices();
+    assert_eq!(app.status(), "Orbit connection lost: drop");
+    assert_eq!(status, "refused");
+}
+
+#[test]
+fn terminal_loss_covers_a_window_failure_until_reconnect() {
+    let (mut app, _sent) = notice_application();
+    app.new_window_failed("window failed");
+    app.handle_transport(TransportEvent::Lost("drop".into()));
+    assert_eq!(app.status(), "Orbit connection lost: drop");
+    app.terminal.model.prepare_reconnect();
+    app.handle_transport(TransportEvent::Server(ServerMessage::Attached));
+    assert_eq!(app.status(), "window failed");
+}
+
+#[test]
+fn an_attention_answer_after_transport_loss_shows_on_a_live_pane() {
+    let (mut app, _sent) = notice_application();
+    app.handle_transport(TransportEvent::Lost("drop".into()));
+    let answer = workspace::Failure {
+        code: "no-attention".into(),
+        detail: "empty".into(),
+    };
+    app.workspace_model
+        .apply(WorkspaceResponse::Failure(answer));
+    assert_eq!(app.status(), "empty");
+}
+
+#[test]
+fn a_selection_tick_keeps_the_window_failure() {
+    let (mut app, sent) = notice_application();
+    app.new_window_failed("window failed");
+    present_terminal(&mut app);
+    let tick = ClientMessage::Selection(SelectionAction::Autoscroll {
+        direction: session::VerticalDirection::Up,
+        position: session::SelectionPosition { x: 1.0, y: 0.0 },
+    });
+    assert!(app.send(tick.clone()));
+    assert!(sent.try_iter().any(|message| message == tick));
+    assert_eq!(app.status(), "window failed");
+}
+
+#[test]
+fn new_window_requires_an_absolute_executable() {
+    assert!(new_window_command("bin/eon".into()).is_none());
+    assert!(new_window_command("/bin/eon".into()).is_some());
+}
+
 #[test]
 fn new_window_shortcut_invokes_the_supplied_eon_command() {
     let shortcut = native_key_shortcut_for(
@@ -378,12 +543,6 @@ fn new_window_shortcut_invokes_the_supplied_eon_command() {
         .any(|row| row.shortcut == "Alt+Shift+N" && row.action == "Open new Eon window")
     );
 
-    let failing = script(
-        "failing",
-        "#!/bin/sh\nprintf '%s|%s' \"$1\" \"$2\" >&2\nexit 7\n",
-    );
-    let error = run_new_window(&native_cmd(&failing)).unwrap_err();
-    assert!(error.contains("window|new"), "{error}");
     let json_failure = script(
         "json-failure",
         "#!/bin/sh\nprintf '%s' '{\"error\":{\"code\":\"stop-failed\",\"detail\":\"the supervisor refused Stop\"}}'\nexit 1\n",
@@ -395,6 +554,63 @@ fn new_window_shortcut_invokes_the_supplied_eon_command() {
     );
     let succeeding = script("succeeding", "#!/bin/sh\nexit 0\n");
     assert_eq!(run_new_window(&native_cmd(&succeeding)), Ok(()));
+}
+
+#[test]
+fn new_window_failure_survives_shortcut_release_until_deliberate_input() {
+    use super::terminal_test_key;
+    use ElementState::{Pressed, Released};
+    use session::{KeyAction, PhysicalKey as OrbitKey};
+
+    let failing = script(
+        "failing",
+        "#!/bin/sh\nprintf '%s|%s' \"$1\" \"$2\" >&2\nexit 7\n",
+    );
+    let (mut app, sent) = notice_application();
+    app.refuse_paste("earlier paste");
+    app.workspace_model.reject_action("older refusal");
+    assert_eq!(app.status(), "older refusal");
+    app.new_window_executable = Some(native_cmd(&failing));
+    let (tx, rx) = mpsc::channel();
+    app.events = EventSink(Arc::new(move |event| tx.send(event).is_ok()));
+    app.input
+        .set_modifiers(ModifiersState::ALT | ModifiersState::SHIFT);
+    let n = || Key::Character("n".into());
+    native_key(&mut app, KeyCode::KeyN, n(), Pressed);
+    let event = rx.recv_timeout(super::PEER_TIMEOUT).unwrap();
+    app.handle_user_event(event, |_, _| {});
+    let error = app.status();
+    assert!(error.contains("window|new"), "{error}");
+    native_key(&mut app, KeyCode::KeyN, n(), Released);
+    assert!(!sent.try_iter().any(|m| matches!(m, ClientMessage::Key(_))));
+    app.input.set_modifiers(ModifiersState::empty());
+    for key in [OrbitKey::SHIFT_LEFT, OrbitKey::ALT_LEFT] {
+        assert!(app.send(terminal_test_key(key, KeyAction::Release, None)));
+        assert_eq!(app.status(), error);
+    }
+    present_terminal(&mut app);
+    let motion = app.input.move_pointer(1.0, 2.0).unwrap();
+    assert!(app.send(motion));
+    assert!(app.send(ClientMessage::Focus(session::FocusEvent::Lost)));
+    assert_eq!(app.status(), error);
+    app.terminal.model.prepare_reconnect();
+    app.handle_transport(TransportEvent::Server(ServerMessage::Attached));
+    assert_eq!(app.status(), error);
+    assert!(app.send(terminal_test_key(OrbitKey::X, KeyAction::Press, None)));
+    assert_eq!(app.status(), "older refusal");
+}
+
+#[test]
+fn new_window_failure_survives_an_offline_terminal_and_attachment() {
+    let mut app = shortcut_application();
+    app.new_window_executable = None;
+    app.terminal.model.mark_lost("offline");
+    app.open_new_window();
+    let error = app.status();
+    assert!(error.contains("new Eon window"), "{error}");
+    app.terminal.model.prepare_reconnect();
+    app.handle_transport(TransportEvent::Server(ServerMessage::Attached));
+    assert_eq!(app.status(), error);
 }
 
 #[test]
@@ -1654,6 +1870,48 @@ fn chrome_paste_reports_no_target() {
 }
 
 #[test]
+fn terminal_failures_surface_after_an_empty_attention_answer() {
+    let (mut app, _sent) = notice_application();
+    app.handle_workspace(WorkspaceEvent::Response(WorkspaceResponse::Failure(
+        workspace::Failure {
+            code: "no-attention".into(),
+            detail: "empty".into(),
+        },
+    )));
+    assert_eq!(app.status(), "empty");
+    app.handle_transport(TransportEvent::InvalidInput("bad".into()));
+    let input = app.status();
+    let id = app.terminal.model.image_attachment().unwrap();
+    rune_host::clipboard_written(
+        &mut app,
+        id,
+        NativeClipboard::Standard,
+        WriteOrigin::Selection,
+        false,
+    );
+    let copy = app.status();
+    app.handle_transport(TransportEvent::Lost("drop".into()));
+    assert_eq!(app.status(), "Orbit connection lost: drop");
+    assert!(input.ends_with("bad"), "{input}");
+    assert!(copy.contains("clipboard"), "{copy}");
+}
+
+#[test]
+fn omitted_images_do_not_restore_a_refused_action_over_failed_input() {
+    use LocalNoticeSource::{Images, Input};
+    let mut app = shortcut_application();
+    app.workspace_model.reject_action("cannot zoom");
+    app.terminal.model.set_venus_notice(Images, "omitted");
+    assert_eq!(app.status(), "cannot zoom");
+    app.terminal.model.confirm_copy("copied".into());
+    assert_eq!(app.status(), "cannot zoom");
+    app.terminal.model.set_venus_notice(Input, "bad input");
+    assert_eq!(app.status(), "bad input");
+    app.terminal.model.set_venus_notice(Images, "omitted");
+    assert_eq!(app.status(), "bad input");
+}
+
+#[test]
 fn workspace_answers_after_chrome_paste_or_terminal_failure() {
     use ElementState::{Pressed, Released};
     use KeyCode::{F6, KeyG, KeyM, KeyZ};
@@ -1841,12 +2099,7 @@ fn a_held_repeat_never_reaches_the_workspace_behind_a_dialog() {
     app.input
         .set_modifiers(ModifiersState::ALT | ModifiersState::SHIFT);
     assert!(shortcut_key(&mut app, KeyCode::KeyN, Pressed, false));
-    assert!(
-        app.terminal
-            .model
-            .notice()
-            .is_some_and(|notice| notice.contains("new Eon window"))
-    );
+    assert!(app.status().contains("new Eon window"));
     assert!(queued.try_recv().is_err());
     assert!(shortcut_key(&mut app, KeyCode::KeyN, Released, false));
     app.input.set_modifiers(ModifiersState::empty());
@@ -1892,8 +2145,8 @@ fn unlocked_inbox_dispatches_detach_and_new_window() {
         for state in [ElementState::Pressed, ElementState::Released] {
             assert!(shortcut_key(&mut app, code, state, false));
         }
-        let notice = app.terminal.model.notice().unwrap_or_default();
-        (app.native_requests.exit, notice.contains("new Eon window"))
+        let status = app.status();
+        (app.native_requests.exit, status.contains("new Eon window"))
     });
     assert_eq!(dispatched, [(true, false), (false, true)]);
 }
@@ -2206,6 +2459,15 @@ fn popup_shortcut_dispatches_once_after_close_before_repaint() {
     assert!(misses.is_empty(), "{misses:?}");
 }
 
+fn native_key(app: &mut Application, code: KeyCode, logical: Key, state: ElementState) {
+    let key = ShortcutKey {
+        physical_key: PhysicalKey::Code(code),
+        state,
+        repeat: false,
+    };
+    app.handle_native_key(key, &logical, KeyLocation::Standard, None, logical.clone());
+}
+
 #[test]
 fn keycap_hint_dismisses_on_resolved_escape_and_preserves_key_pairing() {
     use ElementState::{Pressed, Released};
@@ -2230,14 +2492,7 @@ fn keycap_hint_dismisses_on_resolved_escape_and_preserves_key_pairing() {
         assert!(app.hint_popup.popup(Some(0)));
         app.window.as_ref().unwrap().native.redraw.set(false);
     };
-    let send = |app: &mut Application, code: K, logical: Key, state: ElementState| {
-        let key = ShortcutKey {
-            physical_key: PhysicalKey::Code(code),
-            state,
-            repeat: false,
-        };
-        app.handle_native_key(key, &logical, KeyLocation::Standard, None, logical.clone());
-    };
+    let send = native_key;
     let unresolved = Key::Unidentified(NativeKey::Unidentified);
     let pair = |key| [(key, KeyAction::Press), (key, KeyAction::Release)];
 

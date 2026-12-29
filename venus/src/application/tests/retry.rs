@@ -9,6 +9,85 @@ fn fail(code: FailureCode, detail: &str) -> ServerMessage {
 }
 
 #[test]
+fn automatic_scroll_keeps_window_failure() {
+    use ClientMessage::{PreviewVertical, ScrollVertical};
+    use TransportEvent::Server;
+    use winit::event::{DeviceId, TouchPhase};
+    let mut app = test_app(&["orbit.sock"], None);
+    install_noop_window(&mut app);
+    let state = app.window.as_ref().unwrap();
+    let layout = rune_host::layout::Layout::project(&state.renderer, 1.0, None, true, None);
+    state.native.bind(layout);
+    state.native.drawn.set(1 << rune_host::layout::SELECTED);
+    let sent = Transport::capture_next();
+    app.start_orbit("orbit.sock".into());
+    app.handle_transport(Server(ServerMessage::Attached));
+    let frame = text_frame("test", "x", (4, 3));
+    let outcome = session::PreviewOutcome::Viewport {
+        cols: 4,
+        edge_reached: false,
+        rows: frame.rows.clone(),
+    };
+    app.handle_transport(Server(ServerMessage::Frame(Box::new(frame))));
+    app.presentation
+        .publish(app.presentation.candidate(Some(1)));
+    app.cursor = PhysicalPosition::new(10.0, 10.0);
+    let wheel = |delta| WindowEvent::MouseWheel {
+        device_id: DeviceId::dummy(),
+        delta,
+        phase: TouchPhase::Moved,
+    };
+    let notices = |app: &Application| (app.status() == "window failed", app.software_notice);
+    app.new_window_failed("window failed");
+    app.software_notice = true;
+    app.handle_window_event(wheel(MouseScrollDelta::LineDelta(0.0, 1.0)));
+    let last = || sent.try_iter().last();
+    assert!(matches!(last(), Some(PreviewVertical { .. })));
+    let initial = notices(&app);
+    app.software_notice = true;
+    app.new_window_failed("window failed");
+    let scroll = &mut app.terminal.terminal_scroll;
+    scroll.frame_arrived(Instant::now());
+    let retry = scroll.preview_retry_at().unwrap();
+    app.advance_deadlines(retry);
+    assert!(matches!(last(), Some(PreviewVertical { .. })));
+    let preview = app.status();
+    let reply = session::VerticalPreview {
+        frame_revision: 1,
+        direction: session::VerticalDirection::Up,
+        outcome,
+    };
+    app.handle_transport(Server(ServerMessage::VerticalPreview(reply)));
+    app.drive_terminal_scroll();
+    assert!(matches!(last(), Some(ScrollVertical { .. })));
+    assert_eq!(preview, "window failed");
+    assert_eq!(app.status(), "window failed");
+    assert!(app.software_notice);
+
+    // macOS can deliver momentum while Orbit still owes the scroll response.
+    app.new_window_failed("window failed");
+    let pixels = PhysicalPosition::new(0.0, 2.0);
+    app.handle_window_event(wheel(MouseScrollDelta::PixelDelta(pixels)));
+    assert_eq!(last(), None);
+    let momentum = notices(&app);
+    app.new_window_failed("window failed");
+    app.software_notice = true;
+    app.handle_window_event(wheel(MouseScrollDelta::LineDelta(1.0, 0.0)));
+    assert!(matches!(
+        last(),
+        Some(ClientMessage::Mouse(session::MouseEvent {
+            button: Some(session::MouseButton::Six),
+            ..
+        }))
+    ));
+    let horizontal = notices(&app);
+    let key = terminal_test_key(session::PhysicalKey::X, session::KeyAction::Press, None);
+    assert!(app.send(key));
+    assert_eq!(notices(&app), (false, false));
+    assert_eq!([initial, momentum, horizontal], [(true, true); 3]);
+}
+
+#[test]
 fn superseded_preview_preserves_the_current_gesture_without_a_notice() {
     let mut app = test_app(&["orbit.sock"], None);
     app.handle_transport(TransportEvent::Server(ServerMessage::Attached));
@@ -548,6 +627,43 @@ fn visible_pane_role_swaps_preserve_endpoint_pin_and_retry_state() {
     assert_eq!(column.model.notice(), Some("Orbit protocol failure: bad"));
     app.set_orbit_attachment(Some(p2), false);
     assert_eq!(app.terminal.endpoint_identity, None);
+}
+
+#[test]
+fn deferred_popup_loss_keeps_the_window_error_until_a_close_fails() {
+    let base = busy_window_snapshot(b"/p1".to_vec());
+    let mut shown = base.clone();
+    show_test_popup(&mut shown);
+    let dismiss = heading_request(&shown, HeadingAction::HidePopup).unwrap();
+    for (accepted, paste) in [(false, false), (true, false), (true, true)] {
+        let mut app = test_app(&["--workspace", "eon.sock"], Some("stdin-focus-v2"));
+        let (ws, _rx) = WorkspaceTransport::capture();
+        app.workspace_transport = Some(ws);
+        install_noop_window(&mut app);
+        let _popup = chrome::JumpRig::attach_to(&mut app, shown.clone());
+        app.new_window_failed("window failed");
+        let ticket = app.queue_workspace_ticket(dismiss.clone()).unwrap();
+        app.handle_transport(TransportEvent::RetryableLoss(EOF.into()));
+        assert_eq!(app.status(), "window failed");
+        if paste {
+            app.refuse_paste("empty");
+            assert_eq!(app.status(), clipboard_paste_notice("empty"));
+            app.new_window_failed("window failed");
+            assert_eq!(app.status(), "window failed");
+        }
+        app.handle_workspace(WorkspaceEvent::Answered {
+            ticket,
+            accepted,
+            delivered: accepted,
+            popup: None,
+        });
+        if accepted {
+            let _pane = chrome::JumpRig::attach_to(&mut app, base.clone());
+            assert_eq!(app.status(), "window failed");
+        } else {
+            assert_eq!(app.status(), format!("Orbit connection lost: {EOF}"));
+        }
+    }
 }
 
 #[test]
