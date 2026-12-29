@@ -261,6 +261,10 @@ pub(super) fn launch_current(
         };
         if let Some(directory) = &options.directory {
             workspace::validate_initial_directory(directory)?;
+            // A missing root rules out both a running window and recovery (EON-C18).
+            if root.is_relative() && matches!(root.try_exists(), Ok(false)) {
+                sessions::validate_terminal_directory(&root, directory)?;
+            }
         }
         let build = current_generation(inputs)?;
         if !namespace.ancestors_exist()? {
@@ -1478,6 +1482,9 @@ fn supervise(
         Instant::now() + SESSION_CLEANUP_TIMEOUT,
     )?;
     let fresh_session = sessions.is_empty() && !recovered_pair;
+    if fresh_session {
+        sessions::validate_terminal_directory(root, &launch_directory)?;
+    }
     if fresh_session
         && mode == LaunchMode::Workspace
         && child.first().map_or(settings.uses_packaged_nu, |name| {

@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- When a relative `EON_RUNTIME_DIR` prevents a terminal from starting in another directory, Eon now shows its value and asks for an absolute path (eon-8xhg1).
 - Stop now waits for a recovered terminal’s host to exit before reporting success (eon-630hg).
 - For archives from `Yazelix/eon`, `eon update` explains the move to `eonterm/eon` and recommends reinstalling a verified stable release into the same prefix (`eon-51byn`).
 - For archive installs, `eon update` reports a missing target without blaming the archive’s origin, identifies interruptions at confirmation and keeps competing updates out until it reads the result (`eon-hh1ui`).

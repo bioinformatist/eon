@@ -2923,6 +2923,17 @@ fn retire_exited_start(
     cleanup_record(&claim.path, object)
 }
 
+pub(super) fn validate_terminal_directory(runtime: &Path, directory: &Path) -> Result<(), String> {
+    if runtime.is_relative() && !super::workspace::same_directory(directory, Path::new(".")) {
+        let root = std::env::var_os("EON_RUNTIME_DIR")
+            .map_or_else(|| "unset".to_owned(), |value| format!("{value:?}"));
+        return Err(format!(
+            "EON_RUNTIME_DIR must be an absolute path to start a terminal in another directory (currently {root})"
+        ));
+    }
+    Ok(())
+}
+
 #[expect(clippy::too_many_arguments, reason = "launch and endpoint inputs")]
 fn orbit_command(
     inputs: &Inputs,
@@ -2937,6 +2948,7 @@ fn orbit_command(
     tab: Option<&str>,
     log: Option<&DiagnosticLog>,
 ) -> Result<Command, String> {
+    validate_terminal_directory(socket, directory)?;
     let mut orbit_command = Command::new(&inputs.orbit);
     let [foreground, background] = inputs.defaults.terminal_default_colors;
     let hex = |[red, green, blue]: [u8; 3]| format!("{red:02x}{green:02x}{blue:02x}");

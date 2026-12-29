@@ -855,11 +855,12 @@ fn new_window_management_socket(root: &Path, generation: &str) -> PathBuf {
 }
 
 pub(super) fn new_window(inputs: &Inputs, options: &LaunchOptions) -> Result<i32, String> {
+    let base = base_runtime_directory("eon");
     if let Some(directory) = &options.directory {
         validate_initial_directory(directory)?;
+        super::sessions::validate_terminal_directory(&base, directory)?;
     }
     let generation = current_generation(inputs)?;
-    let base = base_runtime_directory("eon");
     prepare_runtime(&base)?;
     let parent = windows_root(&base);
     prepare_runtime(&parent)?;

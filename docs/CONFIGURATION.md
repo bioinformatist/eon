@@ -1811,10 +1811,14 @@ See
 [Keybinding clashes](USAGE.md#keybinding-clashes) for common clashes and
 app-side workarounds.
 
-Set `EON_CONFIG_HOME` to select another configuration root and `EON_RUNTIME_DIR`
-to select another runtime root; the layout under it is INTERNAL. Relative
-`EON_CONFIG_HOME` values resolve once against the launch directory. Eon
-otherwise uses the standard XDG locations and private per-user fallbacks.
+Set `EON_CONFIG_HOME` to select another configuration root. Eon resolves
+a relative value against the launch directory. To select another
+runtime root, set `EON_RUNTIME_DIR` to an absolute path. The layout under it
+is INTERNAL. Each command interprets a relative `EON_RUNTIME_DIR` from its
+current directory. With a relative runtime root, Eon cannot start a terminal
+in another directory.
+
+Eon otherwise uses the standard XDG locations and private per-user fallbacks.
 If `eon window new` refuses because the socket path is too long, choose a
 shorter `EON_RUNTIME_DIR`.
 

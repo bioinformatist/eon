@@ -3784,6 +3784,9 @@ fn managed_orbit_helper() {
 
     let management_path = artifact_path(&presentation, ".management");
     let record_path = artifact_path(&presentation, ".record");
+    if let Some(log) = std::env::var_os("EON_TEST_ORBIT_STARTED") {
+        fs::write(log, std::process::id().to_string()).unwrap();
+    }
     for path in [&presentation, &management_path] {
         assert_socket_path(path);
     }
@@ -9625,6 +9628,136 @@ fn relative_configuration_root_is_resolved_once() {
         assert!(config.is_dir());
     }
     fs::remove_dir_all(root).unwrap();
+}
+
+fn relative_runtime_command(window: &PairWindow, args: &[&str]) -> Command {
+    let mut command = window.command_with_arguments(args);
+    command
+        .current_dir(&window.root)
+        .env("EON_RUNTIME_DIR", "runtime")
+        .env("EON_TEST_ORBIT_STARTED", window.root.join("orbit.pid"));
+    command
+}
+
+fn assert_relative_runtime_refusal(output: &Output) {
+    assert!(!output.status.success(), "{output:?}");
+    let error = String::from_utf8_lossy(&output.stderr);
+    let message = "EON_RUNTIME_DIR must be an absolute path";
+    assert!(error.contains(message), "{error}");
+    assert!(error.contains("\"runtime\""), "{error}");
+}
+
+#[test]
+fn relative_runtime_root_refuses_another_directory_before_spawn() {
+    let window = PairWindow::new();
+    for args in [
+        &["run", "--dir"][..],
+        &["--dir"],
+        &["window", "new", "--dir"],
+    ] {
+        let mut launch = relative_runtime_command(&window, args);
+        assert_relative_runtime_refusal(&bounded_output(launch.arg(&window.launch)));
+        assert!(!window.root.join("orbit.pid").exists());
+        assert!(!window.venus_pid.exists());
+        assert!(!window.runtime.exists());
+    }
+    let listed = window.eon(&["window", "ls", "--json"]);
+    assert!(listed.status.success(), "{listed:?}");
+    let list: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert!(list["windows"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn relative_runtime_root_without_a_session_checks_the_directory_before_spawn() {
+    let window = PairWindow::new();
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&window.runtime)
+        .unwrap();
+    let mut launch = relative_runtime_command(&window, &["--dir"]);
+    assert_relative_runtime_refusal(&bounded_output(launch.arg(&window.launch)));
+    assert!(!window.root.join("orbit.pid").exists());
+    assert!(!window.venus_pid.exists());
+
+    let mut retry = relative_runtime_command(&window, &["--dir"]);
+    retry.arg(&window.root);
+    let versions = window.eon(&["versions"]);
+    let build = stdout(&versions).split_whitespace().nth(2).unwrap();
+    let mut supervisor = window.start(retry);
+    let runtime = generation_runtime_for_build(&window.runtime, build);
+    wait_for_ready(&runtime.join("eon.sock"));
+    window.stop_generation(&mut supervisor);
+}
+
+#[test]
+fn relative_runtime_root_recovers_live_terminals_before_refusing_the_extra_tab() {
+    let window = PairWindow::new();
+    let mut launch = relative_runtime_command(&window, &["--dir"]);
+    launch.arg(&window.root);
+    let mut first = window.start_ready(launch);
+    let mut pane = relative_runtime_command(&window, &["pane", "create"]);
+    let created = bounded_output(&mut pane);
+    assert!(created.status.success(), "{created:?}");
+    let generation = window.generation();
+    let identities = || {
+        [
+            live_identity(&generation.join("orbit.sock")),
+            live_identity(&generation.join("terminal-2.sock")),
+        ]
+    };
+    let before = identities();
+    window.crash(&mut first);
+
+    let stderr = window.root.join("relaunch.stderr");
+    let mut relaunch = relative_runtime_command(&window, &["--dir"]);
+    relaunch
+        .arg(&window.launch)
+        .stderr(fs::File::create(&stderr).unwrap());
+    let mut replacement = window.start(relaunch);
+    let notes = wait_for_lines(&stderr, 1);
+    assert!(
+        notes[0].contains("Cannot open launch --dir tab at"),
+        "{notes:?}"
+    );
+    assert!(
+        notes[0].contains("EON_RUNTIME_DIR must be an absolute path"),
+        "{notes:?}"
+    );
+    wait_for_ready(&window.control());
+    let recovered = window.inspect("recovered-relative");
+    assert_eq!(recovered.tabs.len(), 1);
+    assert_eq!(snapshot_sessions(&recovered), ["terminal-1", "terminal-2"]);
+    assert_eq!(identities(), before);
+    window.stop_generation(&mut replacement);
+}
+
+#[test]
+fn relative_runtime_root_allows_same_directory_and_refuses_a_tab_elsewhere() {
+    let window = PairWindow::new();
+    let alias = window.root.join("alias");
+    symlink(&window.root, &alias).unwrap();
+    let mut launch = relative_runtime_command(&window, &["run", "--dir"]);
+    launch.arg(&alias);
+    let mut supervisor = window.start_ready(launch);
+    let orbit = window.root.join("orbit.pid");
+    let pid = fs::read_to_string(&orbit).unwrap();
+    let mut query = relative_runtime_command(&window, &["session", "--json"]);
+    let listed = query.stdout(Stdio::piped()).output().unwrap();
+    assert!(listed.status.success(), "{listed:?}");
+    let session: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(session["tabs"][0]["directory"], alias.to_str().unwrap());
+    let mut relaunch = relative_runtime_command(&window, &["--dir"]);
+    let refused = bounded_output(relaunch.arg(&window.launch));
+    assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+    let error = String::from_utf8_lossy(&refused.stderr);
+    assert!(error.contains("eon tab create --dir"), "{error}");
+    assert!(error.contains("eon window new --dir"), "{error}");
+    let mut tab = relative_runtime_command(&window, &["tab", "create", "--dir"]);
+    assert_relative_runtime_refusal(&bounded_output(tab.arg(&window.launch)));
+    assert_eq!(fs::read_to_string(orbit).unwrap(), pid);
+    assert!(process::exists(pid.parse().unwrap()));
+    assert_eq!(window.inspect("after-refusal").tabs.len(), 1);
+    window.stop_generation(&mut supervisor);
 }
 
 #[test]
