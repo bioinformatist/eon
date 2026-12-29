@@ -765,11 +765,7 @@ fn native_settings_reach_rune_once_per_change() {
         position: PhysicalPosition::new(f64::from(x), f64::from(y)),
     };
     let mods = |s: ModifiersState| WindowEvent::ModifiersChanged(s.into());
-    let open = if cfg!(target_os = "macos") {
-        ModifiersState::SUPER
-    } else {
-        ModifiersState::CONTROL
-    };
+    let open = open_link_modifiers();
 
     // First draw sets Default once; repeats over plain text send 0 extra requests.
     send_event(&mut h, &mut cursors, RedrawRequested);
@@ -861,11 +857,7 @@ fn rune_host_pointer_cursor_follows_links_chrome_and_leave() {
         position: PhysicalPosition::new(f64::from(x), f64::from(y)),
     };
     let mods = |s: ModifiersState| WindowEvent::ModifiersChanged(s.into());
-    let open = if cfg!(target_os = "macos") {
-        ModifiersState::SUPER
-    } else {
-        ModifiersState::CONTROL
-    };
+    let open = open_link_modifiers();
     assert_eq!(send(&mut h, RedrawRequested), (false, Some(Arrow)));
     assert_eq!(send(&mut h, at(p, p)).1, None);
     assert_eq!(send(&mut h, mods(open)).1, Some(Pointer));
@@ -956,12 +948,7 @@ fn notice_covering_a_link_keeps_hover_and_open_working() {
         !rect.contains(point.0, point.1),
         "notice {rect:?} must move off link point {point:?}"
     );
-    let open = if cfg!(target_os = "macos") {
-        ModifiersState::SUPER
-    } else {
-        ModifiersState::CONTROL
-    };
-    send(&mut h, ModifiersChanged(open.into()));
+    send(&mut h, ModifiersChanged(open_link_modifiers().into()));
     for state in [ElementState::Pressed, ElementState::Released] {
         send(
             &mut h,
@@ -972,10 +959,7 @@ fn notice_covering_a_link_keeps_hover_and_open_working() {
             },
         );
     }
-    assert_eq!(
-        h.app.links.notice(),
-        Some("Only HTTP and HTTPS links can be opened. Copy other targets explicitly.")
-    );
+    assert_eq!(h.app.links.notice(), Some(OPEN_REFUSED));
 }
 
 #[test]
@@ -1008,13 +992,8 @@ fn a_busy_pane_title_change_keeps_the_hovered_link_and_its_held_click() {
             f64::from(viewport.top + m.padding + m.height * 0.5),
         ),
     };
-    let open = if cfg!(target_os = "macos") {
-        ModifiersState::SUPER
-    } else {
-        ModifiersState::CONTROL
-    };
     send(&mut h, moved);
-    let hand = send(&mut h, ModifiersChanged(open.into()));
+    let hand = send(&mut h, ModifiersChanged(open_link_modifiers().into()));
     assert_eq!(hand, Some(CursorIcon::Pointer));
     // A program's title names its pane and its busy terminal in one snapshot.
     let retitle = |h: &mut Host, title: &str| {
@@ -1035,10 +1014,197 @@ fn a_busy_pane_title_change_keeps_the_hovered_link_and_its_held_click() {
     left(&mut h, ElementState::Pressed);
     retitle(&mut h, "p1  Held");
     left(&mut h, ElementState::Released);
+    assert_eq!(h.app.links.notice(), Some(OPEN_REFUSED));
+}
+
+const OPEN_REFUSED: &str =
+    "Only HTTP and HTTPS links can be opened. Copy other targets explicitly.";
+
+fn open_link_modifiers() -> ModifiersState {
+    if cfg!(target_os = "macos") {
+        ModifiersState::SUPER
+    } else {
+        ModifiersState::CONTROL
+    }
+}
+
+fn hovered_link(rows: u64) -> (Host, Box<orbit_protocol::Frame>) {
+    let mut h = host(&["orbit.sock"], "stdin-ready-focus-v2", || {});
+    h.apply_geometry(NATIVE);
+    on_focus(&mut h, true, &mut Tx::default());
+    let mut frame = moved_frame(&h, 1, 1);
+    frame.scroll_position.history_rows = 20;
+    frame.scroll_position.rows_from_live = rows;
+    frame.rows[0].cells[0].hyperlink = "mailto:link@example.invalid".into();
+    frame.rows[0].cells[2].hyperlink = "mailto:second@example.invalid".into();
+    for cell in frame.rows.iter_mut().flat_map(|row| &mut row.cells) {
+        cell.style.selected = false;
+    }
+    for msg in [ServerMessage::Attached, ServerMessage::Frame(frame.clone())] {
+        h.app.terminal.model.apply(msg).unwrap();
+    }
+    let id = prepare(&mut h);
+    present(&mut h, id);
+    h.app.native_requests.redraw = false;
+    move_to_link(&mut h, 0.0);
+    assert!(h.app.native_requests.redraw);
+    h.app.input.set_modifiers(open_link_modifiers());
+    frame.revision += 1;
+    (h, frame)
+}
+
+fn move_to_link(h: &mut Host, column: f32) {
+    let m = h.app.window.as_ref().unwrap().renderer.metrics();
+    let p = m.padding + 1.0;
+    h.window_event(WindowEvent::CursorMoved {
+        device_id: DeviceId::dummy(),
+        position: PhysicalPosition::new(f64::from(p + column * m.width), f64::from(p)),
+    });
+}
+
+#[test]
+fn output_before_highlight_keeps_only_the_same_link_press() {
+    for changed in [true, false] {
+        let (mut h, mut frame) = hovered_link(0);
+        left(&mut h, ElementState::Pressed);
+        if changed {
+            frame.rows[0].cells[0].hyperlink = "mailto:other@example.invalid".into();
+        }
+        h.app
+            .handle_transport(TransportEvent::Server(ServerMessage::Frame(frame)));
+        left(&mut h, ElementState::Released);
+        assert_eq!(h.app.links.notice(), (!changed).then_some(OPEN_REFUSED));
+    }
+}
+
+fn assert_link_copy(h: &mut Host, expected: &[&str]) {
+    let window = h.rune_window().unwrap();
+    window.clipboard_writes.set(MAX_CLIPBOARD_WRITES);
+    if !cfg!(target_os = "macos") {
+        let modifiers = ModifiersState::CONTROL | ModifiersState::SHIFT;
+        h.app.input.set_modifiers(modifiers);
+    }
+    let key = PhysicalKey::Code(KeyCode::KeyC);
+    let handled = h.app.handle_link_copy(key, ElementState::Pressed, false);
+    h.app.handle_link_copy(key, ElementState::Released, false);
     assert_eq!(
-        h.app.links.notice(),
-        Some("Only HTTP and HTTPS links can be opened. Copy other targets explicitly.")
+        h.rune_window().unwrap().link_copies.take().as_slice(),
+        expected
     );
+    assert_eq!(handled, !expected.is_empty());
+    h.app.input.set_modifiers(open_link_modifiers());
+}
+
+#[test]
+fn a_changed_link_retires_the_press_even_if_restored_in_one_drain() {
+    let (mut h, mut restored) = hovered_link(0);
+    let _sent = Transport::capture_next();
+    h.app.start_orbit("unused-orbit.sock".into());
+    left(&mut h, ElementState::Pressed);
+    let mut changed = restored.clone();
+    changed.rows[0].cells[0].hyperlink = "mailto:other@example.invalid".into();
+    restored.revision += 1;
+    // Retirement keeps the transport from coalescing the two frames.
+    let mut batch = fixture_messages(4);
+    assert!(matches!(batch.pop(), Some(ServerMessage::Frame(_))));
+    batch.push(ServerMessage::Frame(changed));
+    batch.push(ServerMessage::ResourceRetire { resource: 1 });
+    batch.push(ServerMessage::Frame(restored));
+    deliver(&mut h, batch);
+    let id = prepare(&mut h);
+    assert_eq!(id.revision, Some(3));
+    present(&mut h, id);
+    left(&mut h, ElementState::Released);
+    assert_eq!(h.app.links.notice(), None);
+}
+
+#[test]
+fn moving_back_to_the_painted_link_before_repaint_keeps_it_actionable() {
+    let (mut h, frame) = hovered_link(0);
+    let id = prepare(&mut h);
+    present(&mut h, id);
+    move_to_link(&mut h, 2.0);
+    assert_eq!(h.app.links.focus.as_ref().unwrap().column, 2);
+    h.app
+        .handle_transport(TransportEvent::Server(ServerMessage::Frame(frame)));
+    move_to_link(&mut h, 0.0);
+    left(&mut h, ElementState::Pressed);
+    left(&mut h, ElementState::Released);
+    assert_eq!(h.app.links.notice(), Some(OPEN_REFUSED));
+}
+
+#[test]
+fn release_over_another_presented_link_keeps_that_link_for_copy() {
+    let (mut h, frame) = hovered_link(0);
+    left(&mut h, ElementState::Pressed);
+    move_to_link(&mut h, 2.0);
+    left(&mut h, ElementState::Released);
+    assert_eq!(h.app.links.focus.as_ref().unwrap().column, 2);
+    assert_eq!(h.app.links.notice(), None);
+    let id = prepare(&mut h);
+    present(&mut h, id);
+    h.app
+        .handle_transport(TransportEvent::Server(ServerMessage::Frame(frame)));
+    assert_link_copy(&mut h, &["mailto:second@example.invalid"]);
+}
+
+#[test]
+fn keyboard_copy_requires_the_painted_link_under_the_pointer() {
+    let a = &["mailto:link@example.invalid"][..];
+    for (press, pointer, output, expected) in [
+        (Some(0.0), 2.0, false, &[][..]),
+        (Some(2.0), 0.0, true, a),
+        (None, 0.0, true, a),
+    ] {
+        let (mut h, frame) = hovered_link(0);
+        if press.is_none() {
+            assert_link_copy(&mut h, &[]);
+        }
+        let id = prepare(&mut h);
+        present(&mut h, id);
+        assert_eq!(h.app.links.shown.as_ref().unwrap().column, 0);
+        if let Some(column) = press {
+            move_to_link(&mut h, column);
+            left(&mut h, ElementState::Pressed);
+            assert!(matches!(h.app.links.pressed, Some(LinkPress::Live(_))));
+            move_to_link(&mut h, pointer);
+        } else {
+            assert_link_copy(&mut h, a);
+        }
+        if output {
+            h.app
+                .handle_transport(TransportEvent::Server(ServerMessage::Frame(frame)));
+        }
+        assert_link_copy(&mut h, expected);
+        if press.is_some() {
+            left(&mut h, ElementState::Released);
+            assert_eq!(h.app.links.notice(), None);
+        }
+    }
+}
+
+#[test]
+fn return_to_live_keeps_the_presented_geometry_for_workspace_clicks() {
+    let (mut h, mut frame) = hovered_link(20);
+    frame.scroll_position.rows_from_live = 0;
+    h.app
+        .handle_transport(TransportEvent::Server(ServerMessage::Frame(frame)));
+    assert!(h.app.presentation.has_presented_geometry());
+}
+
+#[test]
+fn return_to_live_retires_a_held_link_press() {
+    let (mut h, mut frame) = hovered_link(20);
+    let id = prepare(&mut h);
+    present(&mut h, id);
+    left(&mut h, ElementState::Pressed);
+    frame.scroll_position.rows_from_live = 0;
+    h.app
+        .handle_transport(TransportEvent::Server(ServerMessage::Frame(frame)));
+    let id = prepare(&mut h);
+    present(&mut h, id);
+    left(&mut h, ElementState::Released);
+    assert_eq!(h.app.links.notice(), None);
 }
 
 #[test]

@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Links still open or copy when output leaves them unchanged, and returning to live output cancels a held link click (`eon-o0g4i`).
 - Project limits now recognize processes whose names contain invalid UTF-8, so a stale record cannot block launches after a PID is reused (eon-2kp5z).
 - Agent limits now count running programs after an executable update and no longer treat an empty account variable as the working directory (eon-h7o4r).
 - Agent slots and project limits now recognize surviving threads after a

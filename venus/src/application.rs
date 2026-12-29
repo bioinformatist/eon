@@ -241,11 +241,15 @@ impl PresentationState {
     /// A painted dialog or viewport scroll: the tree painted before it stays until a frame lands.
     fn transition(&mut self) {
         self.content_changed();
+        self.retire_links();
+        self.presented = None;
+    }
+
+    fn retire_links(&mut self) {
         self.epoch = self
             .epoch
             .checked_add(1)
             .expect("presentation epoch exhausted");
-        self.presented = None;
     }
 
     fn withdraw(&mut self) {
@@ -365,6 +369,8 @@ struct LinkInteraction {
     focus: Option<LinkFocus>,
     /// The target highlighted in the last presented frame.
     shown: Option<LinkFocus>,
+    /// The last pointer target verified against a current presentation.
+    hit: Option<LinkFocus>,
     unshifted: bool,
     pointer_inside: bool,
     pressed: Option<LinkPress>,
@@ -741,6 +747,8 @@ struct RuneWindow {
     ime_caret: Cell<bool>,
 
     clipboard_writes: Cell<usize>,
+    #[cfg(test)]
+    link_copies: RefCell<Vec<String>>,
 
     dialog_font: RefCell<Option<crate::rune_candidate::dialog::Font>>,
 
@@ -5856,6 +5864,7 @@ impl Application {
                     self.terminal.retry_suppressed = true;
                 }
                 let awaiting_frame = self.terminal.model.awaiting_current_frame();
+                let was_scrolled_back = self.terminal.scrolled_back();
                 let previous_geometry = self
                     .terminal
                     .model
@@ -5972,16 +5981,18 @@ impl Application {
                     if awaiting_frame && let Some(state) = &mut self.window {
                         state.renderer.attach_cursor_animation();
                     }
-                    let geometry = self
-                        .terminal
-                        .model
-                        .scene()
-                        .map(|scene| (scene.columns, scene.rows, scene.screen));
+                    let scene = self.terminal.model.scene();
+                    let geometry = scene.map(|scene| (scene.columns, scene.rows, scene.screen));
                     if geometry != previous_geometry {
                         self.presentation.invalidate();
                     } else if plain_frame {
                         // Output dirties the renderer, not the last presented input geometry.
                         self.presentation.content_changed();
+                        if was_scrolled_back && !self.terminal.scrolled_back() {
+                            self.presentation.retire_links();
+                        }
+                        // A later frame in the same drain can restore a lost target before refresh.
+                        self.retain_link_targets(true);
                     } else {
                         // A viewport scroll keeps the painted tree until its frame lands.
                         self.presentation.transition();
@@ -6082,6 +6093,25 @@ impl Application {
         }
     }
 
+    fn retain_link_targets(&mut self, visible: bool) {
+        let scene = self.terminal.model.scene().filter(|_| visible);
+        let valid = |target: &LinkFocus| {
+            scene.is_some_and(|scene| {
+                target
+                    .find(scene, self.presentation.epoch, self.detect_local_hosts)
+                    .is_some()
+            })
+        };
+        self.links.focus = self.links.focus.take().filter(valid);
+        self.links.shown = self.links.shown.take().filter(valid);
+        self.links.hit = self.links.hit.take().filter(valid);
+        if let Some(LinkPress::Live(target)) = &self.links.pressed
+            && !valid(target)
+        {
+            self.links.pressed = Some(LinkPress::Retired);
+        }
+    }
+
     fn link_scene(&self, identity: PresentationIdentity) -> Option<&Scene> {
         (self.link_surface_available(self.links.unshifted)
             && self.presentation.is_current(identity))
@@ -6124,21 +6154,11 @@ impl Application {
         focus.find(scene, self.presentation.epoch, self.detect_local_hosts)
     }
 
-    /// Whether a target the latest scene holds is on screen: that scene is presented, or the
-    /// presented frame highlighted the target.
+    /// The latest scene is presented or the target survived output since it was shown.
     fn presented(&self, target: &LinkFocus, identity: PresentationIdentity) -> bool {
-        self.links.shown.as_ref() == Some(target) || self.link_scene(identity).is_some()
-    }
-
-    /// The focused target, while presented and still in the latest scene.
-    fn current_link(&self) -> Option<Hyperlink<'_>> {
-        let focus = self.links.focus.as_ref()?;
-        if !self.link_surface_available(self.links.unshifted) {
-            return None;
-        }
-        let identity = self.presentation_candidate();
-        self.visible_link(self.links.unshifted, identity)
-            .filter(|_| self.presented(focus, identity))
+        self.links.shown.as_ref() == Some(target)
+            || self.links.hit.as_ref() == Some(target)
+            || self.link_scene(identity).is_some()
     }
 
     fn link_viewport(&self) -> Option<(SceneRect, SceneRect)> {
@@ -6204,10 +6224,17 @@ impl Application {
         if self.links.focus == focus {
             return false;
         }
-        self.links.focus = focus;
+        self.set_link_focus(focus);
         self.links.notice = None;
         self.links.notice_generation = self.links.notice_generation.wrapping_add(1);
         true
+    }
+
+    fn set_link_focus(&mut self, focus: Option<LinkFocus>) {
+        if focus.is_some() && self.link_scene(self.presentation_candidate()).is_some() {
+            self.links.hit.clone_from(&focus);
+        }
+        self.links.focus = focus;
     }
 
     fn inspect_pointer_link(&mut self) {
@@ -6241,24 +6268,23 @@ impl Application {
             .model
             .scene()
             .is_some_and(Scene::has_selected_content);
-        let recognized = shortcut_is_ready(state, repeat)
+        let target = if shortcut_is_ready(state, repeat)
             && link_copy_shortcut(key, modifiers, self.popup_entries(), selected, true)
-            && self.current_link().is_some();
+        {
+            self.pointer_link(self.links.unshifted)
+                .filter(|link| self.links.shown.as_ref() == Some(link))
+        } else {
+            None
+        };
+        let recognized = target.is_some();
         if !self.input.consumes_shortcut(key, state, repeat, recognized) {
             return false;
         }
-        if shortcut_is_ready(state, repeat) {
-            self.activate_link(true);
+        if let Some(target) = target {
+            self.activate_uri(target.uri, true);
             self.refresh_client_view();
         }
         true
-    }
-
-    fn activate_link(&mut self, copy: bool) {
-        let Some(uri) = self.current_link().map(|link| link.uri.into_owned()) else {
-            return;
-        };
-        self.activate_uri(uri, copy);
     }
 
     fn activate_accessible_link(&mut self, row: u16, column: u16, copy: bool) {
@@ -6285,6 +6311,8 @@ impl Application {
                     let request = self.links.notice_generation.wrapping_add(1);
                     self.links.notice_generation = request;
                     if self.window.as_ref().is_some_and(|window| {
+                        #[cfg(test)]
+                        window.native.link_copies.borrow_mut().push(uri.clone());
                         window
                             .native
                             .copy_link(self.events.clone(), uri, request, serial)
@@ -6340,12 +6368,13 @@ impl Application {
             && let Some(pressed) = self.links.pressed.take()
         {
             let released = self.pointer_link(self.links.unshifted);
-            let activate = opens_link
-                && matches!(&pressed, LinkPress::Live(target)
-                    if released.as_ref() == Some(target) && self.presented(target, identity));
-            self.links.focus = released;
-            if activate {
-                self.activate_link(false);
+            self.set_link_focus(released);
+            if opens_link
+                && let LinkPress::Live(target) = pressed
+                && self.links.focus.as_ref() == Some(&target)
+                && self.presented(&target, identity)
+            {
+                self.activate_uri(target.uri, false);
             } else {
                 self.links.notice = None;
                 self.links.notice_generation = self.links.notice_generation.wrapping_add(1);
@@ -6360,7 +6389,7 @@ impl Application {
                     .pointer_link(self.links.unshifted)
                     .filter(|focus| self.presented(focus, identity))
             {
-                self.links.focus = Some(focus.clone());
+                self.set_link_focus(Some(focus.clone()));
                 self.links.pressed = Some(LinkPress::Live(focus));
                 self.refresh_client_view();
                 return true;
@@ -6430,24 +6459,11 @@ impl Application {
         }
         let workspace = self.workspace_scene();
         let candidate = self.presentation_candidate();
-        if !self.link_surface_available(self.links.unshifted) {
+        let available = self.link_surface_available(self.links.unshifted);
+        if !available {
             self.links.pressed = None;
         }
-        if self.links.focus.is_some()
-            && self.visible_link(self.links.unshifted, candidate).is_none()
-        {
-            self.links.focus = None;
-        }
-        if let Some(LinkPress::Live(target)) = &self.links.pressed
-            && self
-                .visible_link_scene(self.links.unshifted, candidate)
-                .and_then(|scene| {
-                    target.find(scene, self.presentation.epoch, self.detect_local_hosts)
-                })
-                .is_none()
-        {
-            self.links.pressed = Some(LinkPress::Retired);
-        }
+        self.retain_link_targets(available && candidate.revision.is_some());
         let scrollback_rect = self.scrollback_rect(workspace.as_deref());
         let ime_allowed = self.terminal_ime_allowed();
         if !ime_allowed || self.input_locked() || self.window.is_none() {
