@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- After the last round, `eon-bench gate` removes generated corpora and Mesa shader caches from successful suites only, so failed or interrupted suites keep their inputs (eon-9hlej).
 - Paste now explains why it cannot paste when keyboard focus is on the tabs or pane bar (`eon-9ddg9`).
 - Venus now explains a refused paste while a popup is closing (`eon-11wr7`).
 - You can now copy selected text even when a program has filled its clipboard write queue (`eon-8ph8p`).

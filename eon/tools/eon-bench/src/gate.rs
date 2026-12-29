@@ -18,6 +18,7 @@ use crate::{
 
 #[cfg(test)]
 mod checks;
+mod cleanup;
 mod power;
 mod preflight;
 
@@ -232,13 +233,8 @@ fn cells(snapshot: &Value) -> Result<BTreeMap<String, CellMetrics>> {
     let orbit = crate::corpus::CORPORA.iter().flat_map(|corpus| {
         ["detached", "attached"].map(|mode| format!("orbit/{}/orbit-{mode}/eon-orbit", corpus.id))
     });
-    let terminals = std::iter::once("cat64".to_owned())
-        .chain(
-            crate::kitten::BENCHMARKS
-                .iter()
-                .map(|n| format!("kitten-{n}")),
-        )
-        .map(|workload| format!("terminals/{workload}/render-enabled-completion/eon"));
+    let terminals =
+        workloads().map(|workload| format!("terminals/{workload}/render-enabled-completion/eon"));
     let expected: BTreeSet<_> = orbit.chain(terminals).collect();
     if let Some(key) = result.keys().find(|key| !expected.contains(*key)) {
         return Err(format!("unexpected gate cell {key}"));
@@ -247,6 +243,11 @@ fn cells(snapshot: &Value) -> Result<BTreeMap<String, CellMetrics>> {
         return Err(format!("missing gate cell {key}"));
     }
     Ok(result)
+}
+
+fn workloads() -> impl Iterator<Item = String> {
+    std::iter::once("cat64".to_owned())
+        .chain(crate::kitten::BENCHMARKS.map(|n| format!("kitten-{n}")))
 }
 
 fn adapter_conditions(adapter: &Value) -> Result<Value> {
@@ -516,14 +517,27 @@ pub fn run(options: &Options) -> Result {
     if let Some(parent) = options.out.parent() {
         fs::create_dir_all(parent).map_err(error)?;
     }
-    fs::create_dir(&options.out).map_err(|e| format!("{}: {e}", options.out.display()))?;
+    cleanup::with_output(&options.out, &mut std::io::stderr(), |output| {
+        measure(options, baseline, &cpus, &max_load, output)
+    })
+}
+
+fn measure(
+    options: &Options,
+    baseline: Option<Value>,
+    cpus: &str,
+    max_load: &str,
+    output: &mut cleanup::Output<'_>,
+) -> Result {
     let exe = std::env::current_exe().map_err(error)?;
-    let current_conditions = preflight::conditions(options, &cpus, &max_load, &exe)?;
+    let current_conditions = output.launch("preflight-adapter", || {
+        preflight::conditions(options, cpus, max_load, &exe)
+    })?;
     if let Some(b) = &baseline {
         check_conditions(&current_conditions, field(b, "conditions")?)?;
     }
     let machine_id = machine()?;
-    let run_round = |round: u64| -> Result<Value> {
+    let mut run_round = |round: u64| -> Result<Value> {
         let (results, ac_power) = power::measure(
             Path::new("/sys/class/power_supply"),
             &options.out.join(format!("run-{round}-power.json")),
@@ -531,20 +545,21 @@ pub fn run(options: &Options) -> Result {
             || {
                 let mut results = Vec::new();
                 for suite in ["orbit", "terminals"] {
-                    let out = options.out.join(format!("run-{round}-{suite}"));
+                    let name = format!("run-{round}-{suite}");
+                    let out = options.out.join(&name);
                     let mut command = Command::new(&exe);
                     command
                         .env_remove("EON_BENCH_TRACE")
                         .env_remove("EON_BENCH_TRACE_BLOCKING");
                     command.arg(suite).arg("--out").arg(&out).args([
                         "--samples",
-                        "10",
+                        &SAMPLES.to_string(),
                         "--warmups",
-                        "2",
+                        &WARMUPS.to_string(),
                         "--cpus",
-                        &cpus,
+                        cpus,
                         "--max-load",
-                        &max_load,
+                        max_load,
                     ]);
                     if suite == "orbit" {
                         if let Some(orbit) = &options.orbit {
@@ -573,18 +588,21 @@ pub fn run(options: &Options) -> Result {
                         "eon-bench gate: run {round} {suite}; log {}",
                         options.out.display()
                     );
-                    let status = eon_process::die_with_parent(&mut command)
-                        .stdin(Stdio::null())
-                        .stdout(log)
-                        .stderr(log2)
-                        .status()
-                        .map_err(error)?;
-                    if !status.success() {
-                        return Err(format!(
-                            "run {round} {suite}: {status}; see {}",
-                            options.out.display()
-                        ));
-                    }
+                    output.launch(&name, || {
+                        let status = eon_process::die_with_parent(&mut command)
+                            .stdin(Stdio::null())
+                            .stdout(log)
+                            .stderr(log2)
+                            .status()
+                            .map_err(error)?;
+                        if !status.success() {
+                            return Err(format!(
+                                "run {round} {suite}: {status}; see {}",
+                                options.out.display()
+                            ));
+                        }
+                        Ok(())
+                    })?;
                     results.push(read(&out.join("result.json"))?);
                 }
                 Ok(results)
@@ -690,6 +708,193 @@ mod tests {
             }
         }
         s
+    }
+
+    #[test]
+    fn cleanup_follows_last_round_and_preserves_evidence() {
+        let out = std::env::temp_dir().join(format!("gate-rounds-{}", std::process::id()));
+        let vt = out.join("run-1-orbit/corpus/ascii.vt");
+        let cache = out.join("run-1-terminals/00-cat64-eon/home/.cache/mesa_shader_cache");
+        let saved = out.join("run-2.json");
+        let second = out.join("run-2-orbit/corpus/ascii.vt");
+        let base = cells(&snap(&[])).unwrap();
+        cleanup::with_output(&out, &mut Vec::new(), |output| {
+            let outcome = evaluate_gate(&base, |round| {
+                output.launch(&format!("run-{round}-orbit"), || {
+                    let input = if round == 1 { &vt } else { &second };
+                    fs::create_dir(input.parent().unwrap()).unwrap();
+                    fs::write(input, b"input").map_err(error)
+                })?;
+                if round == 1 {
+                    output.launch("run-1-terminals", || {
+                        fs::create_dir_all(cache.join("ab")).unwrap();
+                        fs::write(cache.join("ab/shader"), b"compiled").map_err(error)
+                    })?;
+                    let key = "orbit/ascii/orbit-detached/eon-orbit";
+                    return Ok(snap(&[(key, 1.30, 1.30, 1.0)]));
+                }
+                assert!(vt.exists() && cache.join("ab/shader").exists());
+                let clean = snap(&[]);
+                fs::write(&saved, clean.to_pretty()).unwrap();
+                Ok(clean)
+            })?;
+            assert_eq!((outcome.runs.len(), outcome.failure()), (2, None));
+            Ok(())
+        })
+        .unwrap();
+        let remaining = (vt.exists(), cache.exists());
+        let round_two_removed = !second.exists();
+        let compared = evaluate_gate(&base, |_| read(&saved)).unwrap();
+        assert!(compared.early_stop() && compared.failure().is_none());
+        fs::remove_dir_all(out).unwrap();
+        assert_eq!(remaining, (false, false));
+        assert!(round_two_removed);
+    }
+
+    #[test]
+    fn cleanup_keeps_evidence_on_recording_and_partial_runs() {
+        let root = std::env::temp_dir().join(format!("gate-partial-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        for (case, result) in [
+            ("preflight", Err("adapter failed".to_owned())),
+            ("record", Ok(())),
+            ("interrupt", Err("interrupted".to_owned())),
+            ("regression", Err("regression".to_owned())),
+        ] {
+            let out = root.join(case);
+            let cache = "home/.cache/mesa_shader_cache";
+            let preflight = out.join("preflight-adapter").join(cache);
+            let suite = out.join("run-1-terminals");
+            let adapter = suite.join("adapter").join(cache);
+            let last = suite.join("11-kitten-long_escape_codes-eon").join(cache);
+            let vt = suite.join("corpus/cat64.vt");
+            let unregistered = out.join("run-2-orbit/corpus/ascii.vt");
+            let keep = [
+                "corpus/SHA256SUMS",
+                "corpus/other.vt",
+                "run.log",
+                "final.png",
+                "sample.json",
+                "result.json",
+                "kitten-ascii.vt",
+                "corpus/ascii.vt",
+            ];
+            let mut errors = Vec::new();
+            let actual = cleanup::with_output(&out, &mut errors, |output| {
+                fs::create_dir_all(unregistered.parent().unwrap()).unwrap();
+                fs::write(&unregistered, b"untouched").unwrap();
+                output.launch("preflight-adapter", || {
+                    if case != "record" {
+                        fs::create_dir_all(&preflight).unwrap();
+                    }
+                    if case == "preflight" {
+                        result.clone()
+                    } else {
+                        Ok(())
+                    }
+                })?;
+                output.launch("run-1-terminals", || {
+                    fs::create_dir_all(suite.join("corpus")).unwrap();
+                    fs::write(&vt, b"generated").unwrap();
+                    for file in keep {
+                        fs::write(suite.join(file), b"evidence").unwrap();
+                    }
+                    if case != "record" {
+                        fs::create_dir_all(&adapter).unwrap();
+                        fs::create_dir_all(&last).unwrap();
+                    }
+                    if case == "interrupt" {
+                        result.clone()
+                    } else {
+                        Ok(())
+                    }
+                })?;
+                result.clone()
+            });
+            assert_eq!(actual, result);
+            let notice = String::from_utf8(errors).unwrap();
+            assert_eq!(notice.lines().count(), 1);
+            assert!(notice.contains(out.to_str().unwrap()));
+            assert!(unregistered.exists());
+            assert_eq!(preflight.exists(), case == "preflight");
+            for input in [adapter, last, vt] {
+                assert_eq!(input.exists(), case == "interrupt");
+            }
+            if case != "preflight" {
+                for file in keep {
+                    assert_eq!(fs::read(suite.join(file)).unwrap(), b"evidence");
+                }
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cleanup_refuses_links_and_reports_leftovers_without_changing_status() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!("gate-links-{}", std::process::id()));
+        let external = root.join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&external).unwrap();
+        let sentinel = external.join("ascii.vt");
+        fs::write(&sentinel, b"outside").unwrap();
+        for result in [Ok(()), Err("suite failed".to_owned())] {
+            let out = root.join(if result.is_ok() { "pass" } else { "fail" });
+            let corpus = out.join("run-1-orbit/corpus");
+            let cache = out.join("preflight-adapter/home/.cache/mesa_shader_cache");
+            let leaf = out.join("run-1-terminals/corpus/cat64.vt");
+            let adapter = out.join("run-1-terminals/adapter/home/.cache/mesa_shader_cache");
+            let inside = adapter.join("ab/link");
+            let mut errors = Vec::new();
+            let actual = cleanup::with_output(&out, &mut errors, |output| {
+                output.launch("preflight-adapter", || {
+                    fs::create_dir_all(cache.parent().unwrap()).unwrap();
+                    symlink(&external, &cache).map_err(error)
+                })?;
+                output.launch("run-1-orbit", || symlink(&external, &corpus).map_err(error))?;
+                output.launch("run-1-terminals", || {
+                    fs::create_dir_all(inside.parent().unwrap()).unwrap();
+                    symlink(&external, &inside).unwrap();
+                    fs::create_dir_all(leaf.parent().unwrap()).unwrap();
+                    symlink(&sentinel, &leaf).map_err(error)
+                })?;
+                result.clone()
+            });
+            assert_eq!(actual, result);
+            let errors = String::from_utf8(errors).unwrap();
+            assert!(inside.is_symlink() && errors.contains(adapter.to_str().unwrap()));
+            for link in [corpus, cache, leaf] {
+                assert!(link.is_symlink() && errors.contains(link.to_str().unwrap()));
+            }
+            assert_eq!(fs::read(&sentinel).unwrap(), b"outside");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn existing_suite_paths_stay_under_a_search_and_write_only_parent() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("gate-owned-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let out = root.join("out");
+        let first = out.join("run-1-orbit/corpus/ascii.vt");
+        let caller = out.join("run-1-terminals/corpus/cat64.vt");
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o300)).unwrap();
+        let result = cleanup::with_output(&out, &mut Vec::new(), |output| {
+            fs::create_dir_all(first.parent().unwrap()).unwrap();
+            fs::write(&first, b"keep").unwrap();
+            assert!(output.launch::<()>("run-1-orbit", || panic!()).is_err());
+            output.launch("run-1-terminals", || {
+                fs::create_dir_all(caller.parent().unwrap()).unwrap();
+                fs::write(&caller, b"keep").unwrap();
+                fs::create_dir(out.join("run-1-terminals")).map_err(error)
+            })
+        });
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(result.is_err());
+        assert!(cleanup::with_output(&out, &mut Vec::new(), |_| panic!()).is_err());
+        assert!(first.exists() && caller.exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

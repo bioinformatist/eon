@@ -971,7 +971,11 @@ required `ac_power.start`/`end` maps of Mains supply names to online booleans,
 source tree and artifact identities, and the raw evidence location. Schema-1
 baselines are rejected with an upgrade message naming `--record-baseline`. Raw
 samples remain in each suite's `result.json`; statistics are recomputed from
-them. Untimed preflight checks the baseline destination or its cell keys, single
+them. After the last round, the gate removes generated `corpus/*.vt` files
+and Mesa shader caches from successful suites. Failed or interrupted suites
+keep their inputs. The gate keeps `SHA256SUMS` so you can regenerate the
+inputs with `eon-bench corpus` and check them against the recorded hashes.
+Untimed preflight checks the baseline destination or its cell keys, single
 hybrid PMU homogeneity and `perf_event_open` self-probe, and machine/tool/adapter
 conditions (including the Vulkan ICD and Sway identity from the isolated adapter
 probe). Comparisons retain each run's candidate build/tool artifacts and write
