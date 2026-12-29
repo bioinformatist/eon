@@ -297,7 +297,8 @@ driver when `/dev/nvidiactl` and a host NVIDIA ICD manifest are present.
 An explicit Nix-store override in `VK_DRIVER_FILES`, `VK_ICD_FILENAMES` or
 `VK_ADD_DRIVER_FILES` preserves the requested driver selection. On NixOS
 (`/run/opengl-driver` or `/etc/NIXOS` present), Venus uses the existing
-Nix driver setup.
+Nix driver setup. Outside those exceptions, a computer without NVIDIA uses
+only the packaged Mesa drivers and ignores the host's `VK_DRIVER_FILES`.
 
 The launcher copies the NVIDIA graphics libraries into
 `${XDG_CACHE_HOME:-$HOME/.cache}/eon/nvidia-icd/`, which must be owned by the

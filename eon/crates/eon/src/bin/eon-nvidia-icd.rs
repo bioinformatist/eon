@@ -36,6 +36,7 @@ mod linux {
         "libnvidia-tileiras",
         "libnvidia-ptxjitcompiler",
     ];
+    #[cfg_attr(test, derive(Default))]
     struct Stager {
         host: PathBuf,
         runpath: String,
@@ -44,6 +45,7 @@ mod linux {
         readelf: PathBuf,
     }
 
+    #[cfg_attr(test, derive(Default))]
     struct Sources {
         manifest: Value,
         files: BTreeMap<String, PathBuf>,
@@ -664,6 +666,43 @@ mod linux {
             }
         }
 
+        fn diagnose_cache(
+            &self,
+            root: &Path,
+            key: &str,
+            sources: &Sources,
+            committed: bool,
+        ) -> Result<()> {
+            let writable = |path: &Path| {
+                rustix::fs::access(path, rustix::fs::Access::WRITE_OK)
+                    .map_err(|_| "cache_create_failed")
+            };
+            let state = if committed {
+                // A new lease needs directory write access even when the lock exists.
+                writable(root)?;
+                Ok(())
+            } else {
+                let parent = root
+                    .ancestors()
+                    .find(|path| path.exists())
+                    .ok_or("unsafe_cache_dir")?;
+                writable(parent)?;
+                self.validate(sources)?;
+                if let Some(reason) = recorded_failure(root, key) {
+                    return Err(reason);
+                }
+                Err("cache_not_staged")
+            };
+            // Opening for append can copy up a lower-layer lock on OverlayFS.
+            let lock = root.join("lock");
+            match fs::symlink_metadata(&lock) {
+                Ok(meta) if meta.is_file() => writable(&lock)?,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                _ => return Err("cache_create_failed"),
+            }
+            state
+        }
+
         fn stage(
             &self,
             manifest: &Path,
@@ -676,29 +715,12 @@ mod linux {
             let key = self.key(sources, driver)?;
             let target = root.join(&key);
             if !prepare {
-                if self.committed(&target, sources)? {
-                    if self.driver().as_deref() != Some(driver) {
-                        return Err("driver_changed");
-                    }
-                    // Opening for append can copy up a lower-layer lock on OverlayFS.
-                    let lock = root.join("lock");
-                    let path = match fs::symlink_metadata(&lock) {
-                        Ok(meta) if meta.is_file() => &lock,
-                        Err(error) if error.kind() == io::ErrorKind::NotFound => &root,
-                        _ => return Err("cache_create_failed"),
-                    };
-                    rustix::fs::access(path, rustix::fs::Access::WRITE_OK)
-                        .map_err(|_| "cache_create_failed")?;
-                    return Ok(target);
+                let committed = self.committed(&target, sources)?;
+                if committed && self.driver().as_deref() != Some(driver) {
+                    return Err("driver_changed");
                 }
-                let parent = root
-                    .ancestors()
-                    .find(|path| path.exists())
-                    .ok_or("unsafe_cache_dir")?;
-                rustix::fs::access(parent, rustix::fs::Access::WRITE_OK)
-                    .map_err(|_| "cache_create_failed")?;
-                self.validate(sources)?;
-                return Err(recorded_failure(&root, &key).unwrap_or("cache_not_staged"));
+                self.diagnose_cache(&root, &key, sources, committed)?;
+                return Ok(target);
             }
             if !matches!(self.committed(&target, sources), Ok(true)) {
                 if recorded_failure(&root, &key) == Some("patchelf_failed") {
@@ -850,6 +872,38 @@ mod linux {
         fn drop(&mut self) {
             let _ = fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[cfg(test)]
+    fn diagnose(root: &Path, committed: bool) -> Result<()> {
+        Stager::default().diagnose_cache(root, "key", &Sources::default(), committed)
+    }
+
+    #[test]
+    fn cold_cache_reports_unusable_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("cache");
+        private_dir(&root).unwrap();
+        fs::create_dir(root.join("lock")).unwrap();
+        assert_eq!(diagnose(&root, false), Err("cache_create_failed"));
+    }
+
+    #[test]
+    fn committed_cache_needs_writable_directory_for_lease() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        fs::write(root.join("lock"), "").unwrap();
+        fs::set_permissions(root, fs::Permissions::from_mode(0o500)).unwrap();
+        rustix::fs::access(root.join("lock"), rustix::fs::Access::WRITE_OK).unwrap();
+        let writable = rustix::fs::access(root, rustix::fs::Access::WRITE_OK).is_ok();
+        let result = diagnose(root, true);
+        fs::set_permissions(root, fs::Permissions::from_mode(0o700)).unwrap();
+        if writable {
+            eprintln!("Skipping lease assertion: WRITE_OK succeeded on a 0500 directory");
+            return;
+        }
+        assert_eq!(result, Err("cache_create_failed"));
     }
 
     pub fn main() {

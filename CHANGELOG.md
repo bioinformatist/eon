@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon doctor` now reports an unusable NVIDIA cache lock even before staging
+  and checks that the cache directory is writable for a new lease (eon-fcxs6).
 - Eon now waits longer between Google quota checks when `agy` exits with an
   error after reporting spent turns or tokens (eon-z4zel).
 - On Linux, a later detach reconnects after a stalled Unix bus or `ibus` setup,
