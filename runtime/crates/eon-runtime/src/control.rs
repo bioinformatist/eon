@@ -71,6 +71,7 @@ pub(super) struct EndpointFailure {
     /// Whether the whole request was written before the failure, so the
     /// supervisor may have carried it out.
     pub(super) dispatched: bool,
+    pub(super) cut: bool,
 }
 
 impl EndpointFailure {
@@ -81,6 +82,7 @@ impl EndpointFailure {
             busy_refusal: false,
             protocol: None,
             dispatched: false,
+            cut: false,
         }
     }
 
@@ -376,6 +378,26 @@ fn send_prepared_action(
     })
 }
 
+// v0.2.1's bare Stop would also stop any newer lifetime of this window.
+pub(super) fn cleanup_retry(detail: &mut String, verified: Option<(&str, &str)>) {
+    let Some(window) = detail
+        .strip_prefix("window cleanup is incomplete; retry `eon window stop ")
+        .and_then(|s| s.strip_suffix('`'))
+        .filter(|id| {
+            id.strip_prefix("w-")
+                .is_some_and(super::windows::valid_window_id)
+        })
+    else {
+        return;
+    };
+    *detail = if let Some((id, generation)) = verified.filter(|(id, _)| *id == window) {
+        let retry = super::windows::stop_command(Some(id), generation);
+        format!("window cleanup is incomplete; retry `{retry}`")
+    } else {
+        "window cleanup is incomplete; use id and generation from the same row of `eon window ls --json`".into()
+    };
+}
+
 fn read_response(
     mut source: impl Source,
     lifecycle: bool,
@@ -383,15 +405,14 @@ fn read_response(
     mut now: impl FnMut() -> Instant,
 ) -> Result<ControlResponse, EndpointFailure> {
     let mut response = vec![0; HEADER_BYTES];
-    read_exact_before(&mut source, &mut response, deadline, &mut now)
-        .map_err(|error| io_endpoint_failure(error, "cannot read Eon action result"))?;
+    read_header(&mut source, &mut response, deadline, &mut now)?;
     let length = declared_response_len(&response).map_err(protocol_endpoint_failure)?;
     response.resize(length, 0);
     let header_at = now();
     let deadline = deadline.min(header_at + REPLY_DEADLINE);
     let (mut stalled, mut idle) = (false, Duration::ZERO);
     let body = &mut response[HEADER_BYTES..];
-    read_timed(&mut source, body, deadline, header_at, now, |gap| {
+    read_timed(&mut source, body, deadline, header_at, now, |gap, _| {
         stalled |= gap >= CLIENT_IO_TIMEOUT;
         idle += gap;
     })
@@ -402,15 +423,21 @@ fn read_response(
         if k == ErrorKind::TimedOut || (eof && late) {
             EndpointFailure::new(EndpointFailureKind::Unreachable, "reply timed out")
         } else {
-            io_endpoint_failure(err, "cannot read Eon action result")
+            io_endpoint_failure(err, "cannot read Eon action result", false)
         }
     })?;
-    if lifecycle {
+    let mut reply = if lifecycle {
         decode_lifecycle_response(&response).map(ControlResponse::Lifecycle)
     } else {
         decode_response(&response).map(ControlResponse::Workspace)
     }
-    .map_err(protocol_endpoint_failure)
+    .map_err(protocol_endpoint_failure)?;
+    if let ControlResponse::Workspace(Response::Failure(f))
+    | ControlResponse::Lifecycle(LifecycleResponse::Failure(f)) = &mut reply
+    {
+        cleanup_retry(&mut f.detail, None);
+    }
+    Ok(reply)
 }
 
 /// Sends the Reserved Stop of `generation` on `stream` (EON-C11). The reply's
@@ -435,7 +462,7 @@ fn send_stop_until(
     })?;
     write_until(&mut stream, &request, deadline)?;
     let mut reply = vec![0; stop::HEADER_BYTES];
-    read_until(&mut stream, &mut reply, deadline)?;
+    read_header(&mut stream, &mut reply, deadline, Instant::now)?;
     let invalid = |error: stop::Error| {
         EndpointFailure::new(
             EndpointFailureKind::Corrupt,
@@ -462,7 +489,9 @@ fn send_stop_until(
     }
     let length = stop::reply_len(&reply).map_err(invalid)?;
     reply.resize(length, 0);
-    read_until(&mut stream, &mut reply[stop::HEADER_BYTES..], deadline)?;
+    let body = &mut reply[stop::HEADER_BYTES..];
+    read_exact_before(&mut stream, body, deadline, Instant::now)
+        .map_err(|e| io_endpoint_failure(e, "cannot read Eon action result", false))?;
     stop::decode_reply(&reply).map_err(invalid)
 }
 
@@ -473,29 +502,32 @@ fn write_until(
 ) -> Result<(), EndpointFailure> {
     while !bytes.is_empty() {
         bound_io(stream, stream.set_write_timeout(Some(time_left(deadline)?)))
-            .map_err(|error| io_endpoint_failure(error, "cannot bound Eon action"))?;
+            .map_err(|error| io_endpoint_failure(error, "cannot bound Eon action", true))?;
         match stream.write(bytes) {
             Ok(0) => {
                 return Err(io_endpoint_failure(
                     std::io::ErrorKind::WriteZero.into(),
                     "cannot send Eon action",
+                    true,
                 ));
             }
             Ok(written) => bytes = &bytes[written..],
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(io_endpoint_failure(error, "cannot send Eon action")),
+            Err(error) => return Err(io_endpoint_failure(error, "cannot send Eon action", true)),
         }
     }
     Ok(())
 }
 
-fn read_until(
+fn read_header(
     source: &mut impl Source,
     bytes: &mut [u8],
     deadline: Instant,
+    mut now: impl FnMut() -> Instant,
 ) -> Result<(), EndpointFailure> {
-    read_exact_before(source, bytes, deadline, Instant::now)
-        .map_err(|error| io_endpoint_failure(error, "cannot read Eon action result"))
+    let mut empty = true;
+    read_timed(source, bytes, deadline, now(), now, |_, n| empty = n == 0)
+        .map_err(|error| io_endpoint_failure(error, "cannot read Eon action result", empty))
 }
 
 fn time_left(deadline: Instant) -> Result<Duration, EndpointFailure> {
@@ -510,7 +542,11 @@ fn time_left(deadline: Instant) -> Result<Duration, EndpointFailure> {
         })
 }
 
-fn io_endpoint_failure(error: std::io::Error, context: &str) -> EndpointFailure {
+fn io_endpoint_failure(
+    error: std::io::Error,
+    context: &str,
+    before_reply: bool,
+) -> EndpointFailure {
     let kind = if matches!(
         error.kind(),
         std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
@@ -519,7 +555,11 @@ fn io_endpoint_failure(error: std::io::Error, context: &str) -> EndpointFailure 
     } else {
         EndpointFailureKind::Corrupt
     };
-    EndpointFailure::new(kind, format!("{context}: {error}"))
+    use std::io::ErrorKind::{BrokenPipe, ConnectionReset, UnexpectedEof};
+    EndpointFailure {
+        cut: before_reply && matches!(error.kind(), ConnectionReset | UnexpectedEof | BrokenPipe),
+        ..EndpointFailure::new(kind, format!("{context}: {error}"))
+    }
 }
 
 fn protocol_endpoint_failure(error: ProtocolError) -> EndpointFailure {
@@ -1471,7 +1511,7 @@ pub(crate) fn read_exact_before(
     deadline: Instant,
     mut now: impl FnMut() -> Instant,
 ) -> std::io::Result<()> {
-    read_timed(source, buffer, deadline, now(), now, |_| {})
+    read_timed(source, buffer, deadline, now(), now, |_, _| {})
 }
 
 fn read_timed(
@@ -1480,12 +1520,12 @@ fn read_timed(
     deadline: Instant,
     mut last: Instant,
     mut now: impl FnMut() -> Instant,
-    mut between_reads: impl FnMut(Duration),
+    mut between_reads: impl FnMut(Duration, usize),
 ) -> std::io::Result<()> {
     let mut filled = 0;
     while filled < buffer.len() {
         let start = now();
-        between_reads(start - last);
+        between_reads(start - last, filled);
         let left = deadline.saturating_duration_since(start);
         if left.is_zero() {
             return Err(ErrorKind::TimedOut.into());
@@ -1941,6 +1981,60 @@ pub(super) mod tests {
     impl<F: FnMut(&mut [u8], Duration) -> io::Result<usize>> Source for Reader<F> {
         fn read_within(&mut self, buf: &mut [u8], t: Duration) -> io::Result<usize> {
             (self.0)(buf, t)
+        }
+    }
+
+    #[test]
+    fn stop_cuts_require_an_empty_reply() {
+        use eon_workspace_protocol::stop;
+        let id = "g1-11111111111111111111111111111111";
+        let reply = stop::encode_reply(&stop::Reply::Stopped {
+            generation: id.into(),
+            terminals: vec![],
+        })
+        .unwrap();
+        for n in [0, 1, stop::HEADER_BYTES, reply.len() - 1] {
+            let (stream, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(&reply[..n]).unwrap();
+            peer.shutdown(std::net::Shutdown::Write).unwrap();
+            let error = super::send_stop_on(stream, id).unwrap_err();
+            assert_eq!(error.cut, n == 0, "{n} bytes");
+        }
+    }
+
+    #[test]
+    fn old_cleanup_retry_needs_a_verified_lifetime() {
+        let old = "window cleanup is incomplete; retry `eon window stop w-01234567`";
+        for detail in [
+            old,
+            &format!("{old} later"),
+            &old.replace('7', "x"),
+            &old.replace('7', "7 --generation g1-0123456789abcdef0123456789abcdef"),
+        ] {
+            for lifecycle in [false, true] {
+                let failure = super::failure("unavailable", detail);
+                let bytes = if lifecycle {
+                    super::encode_lifecycle_response(&LR::Failure(failure))
+                } else {
+                    super::encode_response(&Response::Failure(failure))
+                }
+                .unwrap();
+                let mut bytes = bytes.as_slice();
+                let src = Reader(|buf: &mut [u8], _| bytes.read(buf));
+                let now = Instant::now();
+                let response = read_response(src, lifecycle, now + REPLY_DEADLINE, || now).unwrap();
+                let f = match response {
+                    CR::Lifecycle(LR::Failure(f)) | CR::Workspace(Response::Failure(f)) => f,
+                    _ => panic!(),
+                };
+                assert_eq!(f.code, "unavailable");
+                if detail == old {
+                    assert!(!f.detail.contains("window stop"), "{f:?}");
+                    assert!(f.detail.contains("eon window ls --json"));
+                } else {
+                    assert_eq!(f.detail, detail);
+                }
+            }
         }
     }
 

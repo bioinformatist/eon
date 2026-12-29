@@ -19741,6 +19741,334 @@ impl Drop for GenerationStopFixture {
 }
 
 #[test]
+fn soak_stop_remembers_an_incompatible_supervisor() {
+    stop_during_removal("w-default", "incompatible");
+    stop_during_removal("w-01234567", "incompatible");
+}
+
+#[test]
+fn soak_bulk_stop_uses_each_inspection_after_removal() {
+    for selector in ["all", "previous"] {
+        for state in ["live", "incompatible", "corrupt", "cut"] {
+            stop_during_removal(selector, state);
+        }
+    }
+}
+
+fn stop_during_removal(selector: &str, state: &str) {
+    let single = selector.starts_with("w-");
+    let default = selector == "w-default";
+    let f = GenerationStopFixture::new(&[], &[GEN_STOP_B]);
+    let root = if default {
+        f.root.join("r")
+    } else {
+        f.window_dir()
+    };
+    let listener = generation_listener(&root, GEN_STOP_A);
+    record_window_identity(&root, GEN_STOP_A, OTHER_BUILD, OTHER_BUILD, None);
+    let (stop, listener, mut probe) = stop_at_probe(&f, selector, listener, single);
+    drop(listener);
+    fs::remove_dir_all(generation_parent(&root).join(GEN_STOP_A)).unwrap();
+    if state != "cut" {
+        let bad = state == "corrupt";
+        let id = if bad { GEN_STOP_B } else { GEN_STOP_A };
+        let info = LifecycleResponse::Runtime(previous_runtime(id));
+        let mut reply = encode_lifecycle_response(&info).unwrap();
+        if state == "incompatible" {
+            reply[4..6].copy_from_slice(&(VERSION - 1).to_le_bytes());
+        }
+        probe.write_all(&reply).unwrap();
+    }
+    drop(probe);
+    let out = stop.wait_with_output().unwrap();
+    let windows = collection(&out, "windows");
+    let results = windows[0]["results"].as_array().unwrap();
+    assert_eq!(out.status.success(), state != "corrupt", "{state} {out:?}");
+    if !default {
+        assert_eq!(*f.stops.lock().unwrap(), [GEN_STOP_B]);
+        let last = results.last().unwrap();
+        assert_eq!(last["stopped"]["generation"], GEN_STOP_B);
+    }
+    match state {
+        "cut" => assert_eq!(results.len(), 1),
+        "corrupt" => assert_eq!(results[0]["error"]["code"], "unknown-generation"),
+        _ => assert_eq!(results[0]["stopped"]["generation"], GEN_STOP_A),
+    }
+}
+
+#[test]
+fn soak_previous_excludes_a_cut_current_build() {
+    let f = GenerationStopFixture::new(&[], &[]);
+    let root = f.window_dir();
+    let versions = f.run(&["versions"]);
+    let current = stdout(&versions).split_whitespace().nth(2).unwrap();
+    let listener = generation_listener(&root, GEN_STOP_A);
+    record_window_identity(&root, GEN_STOP_A, OTHER_BUILD, current, None);
+    let (stop, listener, probe) = stop_at_probe(&f, "previous", listener, false);
+    drop((listener, probe));
+    let out = stop.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(collection(&out, "windows"), serde_json::json!([]));
+}
+
+#[test]
+fn soak_default_stop_keeps_the_cut_build_when_its_directory_vanishes() {
+    let f = GenerationStopFixture::new(&[], &[]);
+    let root = f.root.join("r");
+    let versions = f.run(&["versions"]);
+    let current = stdout(&versions).split_whitespace().nth(2).unwrap();
+    let a = generation_listener(&root, GEN_STOP_A);
+    let b = generation_listener(&root, GEN_STOP_B);
+    record_window_identity(&root, GEN_STOP_A, OTHER_BUILD, current, None);
+    record_window_identity(&root, GEN_STOP_B, OTHER_BUILD, OTHER_BUILD, None);
+    let (stop, a, probe) = stop_at_probe(&f, "w-default", a, false);
+    drop((a, probe));
+    // A's inspection finished. Hold B's reply until A's identity has gone.
+    let (mut sibling, _) = b.accept().unwrap();
+    read_request(&mut sibling);
+    fs::remove_dir_all(generation_parent(&root).join(GEN_STOP_A)).unwrap();
+    let info = LifecycleResponse::Runtime(previous_runtime(GEN_STOP_B));
+    sibling
+        .write_all(&encode_lifecycle_response(&info).unwrap())
+        .unwrap();
+    drop(sibling);
+    let out = stop.wait_with_output().unwrap();
+    b.set_nonblocking(true).unwrap();
+    assert_eq!(b.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    drop(b);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        collection(&out, "windows")[0]["results"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn soak_independent_stop_reports_a_vanished_lifetime_and_stops_its_sibling() {
+    let f = GenerationStopFixture::new(&[], &[GEN_STOP_B]);
+    let root = f.window_dir();
+    let a = generation_listener(&root, GEN_STOP_A);
+    let (stop, a, mut probe) = stop_at_probe(&f, "w-01234567", a, true);
+    drop(a);
+    fs::remove_dir_all(generation_parent(&root).join(GEN_STOP_A)).unwrap();
+    answer_stop_probe(&mut probe);
+    drop(probe);
+    let out = stop.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let windows = collection(&out, "windows");
+    let results = windows[0]["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{windows}");
+    for id in [GEN_STOP_A, GEN_STOP_B] {
+        assert!(
+            results.iter().any(|r| r["stopped"]["generation"] == id),
+            "{windows}"
+        );
+    }
+    assert_eq!(*f.stops.lock().unwrap(), [GEN_STOP_B]);
+}
+
+#[test]
+fn soak_preferred_default_cut_keeps_older_sibling() {
+    let f = GenerationStopFixture::new(&[GEN_STOP_B], &[]);
+    let root = f.root.join("r");
+    let versions = f.run(&["versions"]);
+    let current = stdout(&versions).split_whitespace().nth(2).unwrap();
+    let listener = generation_listener(&root, GEN_STOP_A);
+    record_window_identity(&root, GEN_STOP_A, OTHER_BUILD, current, None);
+    let (stop, listener, probe) = stop_at_probe(&f, "w-default", listener, false);
+    drop(listener);
+    fs::remove_file(generation_parent(&root).join(GEN_STOP_A).join("eon.sock")).unwrap();
+    drop(probe);
+    let out = stop.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(f.stops.lock().unwrap().is_empty());
+    assert_eq!(
+        collection(&out, "windows")[0]["results"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
+fn soak_independent_live_cut_still_stops_sibling() {
+    let f = GenerationStopFixture::new(&[], &[GEN_STOP_B]);
+    let listener = generation_listener(&f.window_dir(), GEN_STOP_A);
+    let (stop, listener, probe) = stop_at_probe(&f, "w-01234567", listener, true);
+    drop(probe);
+    let out = stop.wait_with_output().unwrap();
+    drop(listener);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let windows = collection(&out, "windows");
+    let results = windows[0]["results"].as_array().unwrap();
+    assert_eq!(results.len(), 2, "{windows}");
+    assert!(results.iter().any(|r| r["error"]["code"] == "stop-failed"));
+    assert!(
+        results
+            .iter()
+            .any(|r| r["stopped"]["generation"] == GEN_STOP_B)
+    );
+    assert_eq!(*f.stops.lock().unwrap(), [GEN_STOP_B]);
+}
+
+#[test]
+fn soak_stop_after_running_check_survives_unlink() {
+    let f = GenerationStopFixture::new(&[], &[]);
+    let root = f.root.join("r");
+    let listener = generation_listener(&root, GEN_STOP_A);
+    let (stop, listener, mut probe) = stop_at_probe(&f, "w-default", listener, true);
+    // The successful running check reaches the client only after listener teardown.
+    drop(listener);
+    fs::remove_file(generation_parent(&root).join(GEN_STOP_A).join("eon.sock")).unwrap();
+    answer_stop_probe(&mut probe);
+    drop(probe);
+    let out = stop.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let windows = collection(&out, "windows");
+    assert_eq!(
+        windows[0]["results"][0]["stopped"]["generation"],
+        GEN_STOP_A
+    );
+}
+
+fn answer_stop_probe(probe: &mut UnixStream) {
+    let info = LifecycleResponse::Runtime(previous_runtime(GEN_STOP_A));
+    probe
+        .write_all(&encode_lifecycle_response(&info).unwrap())
+        .unwrap();
+}
+
+fn stop_at_probe(
+    f: &GenerationStopFixture,
+    window: &str,
+    listener: UnixListener,
+    after_listing: bool,
+) -> (Child, UnixListener, UnixStream) {
+    let (ready, pending) = std::sync::mpsc::sync_channel(0);
+    let peer = thread::spawn(move || {
+        let inspect = || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let request = decode_request(&read_request(&mut stream)).unwrap();
+            assert!(matches!(
+                request.action,
+                ProtocolAction::Workspace(Action::InspectRuntime | Action::InspectPresentation)
+            ));
+            stream
+        };
+        if after_listing {
+            answer_stop_probe(&mut inspect());
+        }
+        let stream = inspect();
+        ready.send((listener, stream)).unwrap();
+    });
+    let stop = f
+        .command()
+        .args(["window", "stop", window, "--json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (listener, probe) = pending.recv_timeout(CONTROL_TIMEOUT).unwrap();
+    peer.join().unwrap();
+    (stop, listener, probe)
+}
+
+#[test]
+fn soak_stop_selection_confirms_a_cut() {
+    let mut results = Vec::new();
+    for window in ["w-default", "w-01234567"] {
+        let f = GenerationStopFixture::new(&[], &[]);
+        let default = window == "w-default";
+        let root = if default {
+            f.root.join("r")
+        } else {
+            f.window_dir()
+        };
+        let listener = generation_listener(&root, GEN_STOP_A);
+        let server = thread::spawn(move || {
+            if !default {
+                // The full ID still looks up its display label before the Stop inventory.
+                let (mut s, _) = listener.accept().unwrap();
+                read_request(&mut s);
+                let info = LifecycleResponse::Runtime(previous_runtime(GEN_STOP_A));
+                s.write_all(&encode_lifecycle_response(&info).unwrap())
+                    .unwrap();
+            }
+            let (mut client, _) = listener.accept().unwrap();
+            read_request(&mut client);
+            drop(listener);
+            let dir = generation_parent(&root).join(GEN_STOP_A);
+            fs::remove_file(dir.join("eon.sock")).unwrap();
+            fs::remove_dir(dir).unwrap();
+            drop(client);
+        });
+        let out = f.run(&["window", "stop", window, "--json"]);
+        server.join().unwrap();
+        results.push(out);
+    }
+    assert!(
+        results.iter().all(|out| out.status.success()),
+        "{results:?}"
+    );
+}
+
+#[test]
+fn soak_old_retry_diagnostics_with_a_running_sibling() {
+    let mut f = GenerationStopFixture::new(&[], &[GEN_STOP_B]);
+    let w = f.window_dir();
+    let versions = f.run(&["versions"]);
+    let mut info = previous_runtime(GEN_STOP_A);
+    info.active_build = stdout(&versions).split_whitespace().nth(2).unwrap().into();
+    let listener = generation_listener(&w, GEN_STOP_A);
+    record_window_identity(&w, GEN_STOP_A, OTHER_BUILD, &info.active_build, None);
+    f.servers.push(thread::spawn(move || {
+        loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            let bytes = read_request(&mut stream);
+            if stop::is_reserved(&bytes) {
+                let reply = stop::Reply::Stopped {
+                    generation: GEN_STOP_A.into(),
+                    terminals: vec![],
+                };
+                stream
+                    .write_all(&stop::encode_reply(&reply).unwrap())
+                    .unwrap();
+                break;
+            }
+            let refusal = ProtocolFailure {
+                code: "unavailable".into(),
+                detail: "window cleanup is incomplete; retry `eon window stop w-01234567`".into(),
+            };
+            let response = match decode_request(&bytes).unwrap().action {
+                ProtocolAction::Workspace(Action::InspectRuntime | Action::InspectPresentation) => {
+                    encode_lifecycle_response(&LifecycleResponse::Runtime(info.clone()))
+                }
+                ProtocolAction::Workspace(Action::ReloadPresentation { .. }) => {
+                    encode_lifecycle_response(&LifecycleResponse::Failure(refusal))
+                }
+                ProtocolAction::Subscribe { .. } => {
+                    encode_subscription_message(&SubscriptionMessage::Failure(refusal))
+                }
+                _ => encode_response(&Response::Failure(refusal)),
+            };
+            stream.write_all(&response.unwrap()).unwrap();
+        }
+    }));
+    for args in [
+        &["--window", "w-01234567", "session", "ls", "--json"][..],
+        &["window", "reload", "w-01234567", "--json"],
+        &["--window", "w-01234567", "events", "--json"],
+    ] {
+        let out = f.run(args);
+        assert!(!out.status.success(), "{out:?}");
+        let text = stdout(&out);
+        assert!(
+            text.contains("window cleanup is incomplete") && text.contains("eon window ls --json"),
+            "{out:?}"
+        );
+        assert!(!text.contains("window stop"), "{out:?}");
+    }
+}
+
+#[test]
 fn old_cleanup_retry_stops_only_the_refusing_lifetime() {
     let old = "window cleanup is incomplete; retry `eon window stop w-01234567`";
     let exact = format!(
@@ -20908,6 +21236,7 @@ fn a_window_that_ends_before_its_stop_is_named_as_a_window() {
     let id = format!("g1-{:032x}", 5);
     let listener = generation_listener(&windows.join("abcd3000"), &id);
     let generation = windows.join("abcd3000").join("generations").join(&id);
+    let expected = id.clone();
     // It answers the listing's inspection and is gone before the Stop.
     let server = thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
@@ -20930,16 +21259,10 @@ fn a_window_that_ends_before_its_stop_is_named_as_a_window() {
         .output()
         .unwrap();
     server.join().unwrap();
-    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
     let results = collection(&output, "windows");
     assert_eq!(results[0]["window"], "w-abcd3000", "{results}");
-    assert_eq!(
-        results[0]["results"][0]["error"],
-        serde_json::json!({
-            "code": "unknown-generation",
-            "detail": "window w-abcd3000 was not found"
-        })
-    );
+    assert_eq!(results[0]["results"][0]["stopped"]["generation"], expected);
     fs::remove_dir_all(root).unwrap();
 }
 

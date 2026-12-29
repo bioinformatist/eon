@@ -663,10 +663,13 @@ does not finish, an unlocked window shows the Quit shortcut when available.
 After 0.2.1, a locked window shows the exact `eon window stop` command for that
 window. Run it in another terminal. The first failed Stop reports what went wrong.
 If cleanup is incomplete, retry with the [command for one run](#stop-terminals) above.
-In 0.2.1 the retry hint can omit `--generation GEN`. After 0.2.1,
-`eon window attach` and `eon window ls --json` add it when they see that
-hint for an independent window. An older build can still omit it when it
-takes over during attach or answers a different command.
+In 0.2.1 the retry hint can omit `--generation GEN`. After 0.2.1, when that hint
+is the entire error message for an independent window, `eon` adds
+`--generation GEN` if it verified that lifetime. Otherwise it points to
+`eon window ls --json`. A retry appended to a column-close error or printed by an
+older launcher after it takes over during attach can still omit `--generation`.
+If an independent window's Stop lacks `--generation`, copy `id` and `generation`
+from one row of `eon window ls --json` and run `eon window stop ID --generation GEN`.
 A terminal started for an explicit command, such as `pane create -- COMMAND`,
 counts as running. Files and Git count as idle. An Agent popup counts as
 idle when a fresh Orbit report says its agent is idle, or when a fresh

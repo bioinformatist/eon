@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- When two callers stop a window at once, an unbound Stop cut off during shutdown now reports success after confirming the window is gone (`eon-g8021`).
+- When this CLI handles a standalone 0.2.1 cleanup refusal, it now names the verified lifetime in the Stop retry or points to the window list (`eon-2ac0t`).
 - `eon agent run` now rejects non-UTF-8 input paths before admission and removes
   the new run folder if startup fails before the program starts (eon-6g8tq).
 - `eon agent run` now tracks nested workers, tries a hard stop even after a clock jump,

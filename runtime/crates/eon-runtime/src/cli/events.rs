@@ -545,7 +545,12 @@ fn read_message(
             Err(error) => return Err(error),
         }
     }
-    wire::decode_subscription_message(&bytes).map_err(|error| invalid(&error.to_string()))
+    let mut message =
+        wire::decode_subscription_message(&bytes).map_err(|error| invalid(&error.to_string()))?;
+    if let wire::SubscriptionMessage::Failure(f) = &mut message {
+        endpoint::cleanup_retry(&mut f.detail, None);
+    }
+    Ok(message)
 }
 
 /// One subscription message as its consumer takes it; a gap's snapshot comes as `Snapshot`.
@@ -1826,6 +1831,20 @@ pub(super) mod tests {
         assert_eq!(received.lines().count(), 2, "{received}");
         assert!(received.ends_with("\"reason\":\"too-slow\"}\n"));
     }
+    #[test]
+    fn subscription_refusal_withholds_unbound_cleanup_retry() {
+        let old = "window cleanup is incomplete; retry `eon window stop w-01234567`";
+        let bytes =
+            wire::encode_subscription_message(&M::Failure(failure("unavailable", old))).unwrap();
+        let (mut reader, mut writer) = std::os::unix::net::UnixStream::pair().unwrap();
+        writer.write_all(&bytes).unwrap();
+        let M::Failure(f) = read_message(&mut reader, &Output::default(), None).unwrap() else {
+            panic!()
+        };
+        assert!(!f.detail.contains("window stop"), "{f:?}");
+        assert!(f.detail.contains("eon window ls --json"));
+    }
+
     #[test]
     fn a_reader_that_stops_writing_and_then_closes_ends_the_stream() {
         use std::io::Read;

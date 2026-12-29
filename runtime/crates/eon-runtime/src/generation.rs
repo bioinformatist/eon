@@ -1,9 +1,9 @@
 use super::cli::{Inputs, prompt_text};
 use super::control::{
-    CONTROL_TIMEOUT, EndpointFailure, EndpointFailureKind, Error, Format, connect_control, failure,
-    probe_generation_runtime, probe_generation_runtime_from, probe_generation_runtime_until,
-    remove_stale_socket, report_failure, send_stop_on, socket_identity, socket_identity_from,
-    stdout_intact, write_stdout,
+    CONTROL_TIMEOUT, EndpointFailure, EndpointFailureKind, Error, Format, cleanup_retry,
+    connect_control, failure, probe_generation_runtime, probe_generation_runtime_from,
+    probe_generation_runtime_until, remove_stale_socket, report_failure, send_stop_on,
+    socket_identity, socket_identity_from, stdout_intact, write_stdout,
 };
 use super::running::Fingerprint;
 use super::supervisor::{
@@ -488,6 +488,9 @@ struct KnownTerminals {
 
 #[derive(Debug)]
 pub(super) struct GenerationRecord {
+    pub(super) cut: bool,
+    // A live reply alone does not establish the committed build. None means unreadable.
+    committed: Option<bool>,
     pub(super) id: String,
     pub(super) mode: Option<LaunchMode>,
     created_build: Option<String>,
@@ -537,6 +540,7 @@ impl GenerationRecord {
     }
 
     fn mark_corrupt(&mut self, reason: String) {
+        self.cut = false;
         self.state = "corrupt";
         self.mode = None;
         self.attach = Availability {
@@ -549,6 +553,17 @@ impl GenerationRecord {
 
     fn running_window(&self) -> bool {
         self.state != "dead" && self.mode != Some(LaunchMode::Terminal)
+    }
+
+    pub(super) fn seen_live(&self) -> bool {
+        matches!(self.state, "live" | "incompatible")
+    }
+
+    pub(super) fn ended_after_cut(&self) -> Result<bool, String> {
+        if self.cut && !confirmed_gone(&self.runtime) {
+            return Err(self.detail.clone());
+        }
+        Ok(self.cut)
     }
 
     pub(super) fn unclassified_stop(&self, namespace: Namespace<'_>, subject: &str) -> Failure {
@@ -596,6 +611,7 @@ impl GenerationRecord {
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct InventoryInspection {
+    pub(super) unbound_stop: bool,
     pub(super) deadline: Option<Instant>,
     short_probes: bool,
 }
@@ -605,6 +621,7 @@ impl InventoryInspection {
         Self {
             deadline,
             short_probes: true,
+            unbound_stop: false,
         }
     }
 
@@ -934,14 +951,8 @@ fn inspect_generation(
             ),
         ),
         Ok(mut info) => {
-            // v0.2.1 sends a retry that would stop every lifetime in this window.
-            if !info.attach.available
-                && let Some(window) = window
-                && info.attach.reason
-                    == format!("window cleanup is incomplete; retry `eon window stop {window}`")
-            {
-                let retry = super::windows::stop_command(Some(window), id);
-                info.attach.reason = format!("window cleanup is incomplete; retry `{retry}`");
+            if !info.attach.available {
+                cleanup_retry(&mut info.attach.reason, window.map(|w| (w, id)));
             }
             let other_build =
                 cleanup && info.component_report != current_components && info.attach.available;
@@ -955,6 +966,8 @@ fn inspect_generation(
                 };
             }
             GenerationRecord {
+                cut: false,
+                committed: None,
                 id: id.into(),
                 mode: info.name.is_some().then_some(LaunchMode::Workspace),
                 created_build: Some(info.created_build),
@@ -1022,6 +1035,7 @@ fn inspect_generation(
             ),
         };
     }
+    record.committed = identity.as_ref().ok().map(Option::is_some);
     match identity {
         Ok(Some(identity)) => {
             if record.state == "live"
@@ -1081,6 +1095,8 @@ fn failed_generation(
         EndpointFailureKind::Unreachable | EndpointFailureKind::Starting => "unreachable",
     };
     GenerationRecord {
+        cut: error.cut,
+        committed: None,
         id: id.into(),
         mode: None,
         created_build: None,
@@ -1390,7 +1406,15 @@ pub(super) fn attach_generation(
         return Err(format!("cannot run {}: {error}", eon.display()).into());
     }
     let (mode, supervisor) = probe_supervisor(inputs, &record.runtime.join("eon.sock"), target)
-        .map_err(|error| error.detail)?;
+        .map_err(|mut error| {
+            if error.kind == EndpointFailureKind::Starting {
+                cleanup_retry(
+                    &mut error.detail,
+                    namespace.window_id().as_deref().map(|w| (w, target)),
+                );
+            }
+            error.detail
+        })?;
     present_at(inputs, &record.runtime, target, mode, supervisor).map_err(Error::from)
 }
 
@@ -1401,14 +1425,20 @@ pub(super) fn generation_running(
     namespace: Namespace<'_>,
     target: &str,
 ) -> Result<bool, String> {
-    Ok(inspect_selected_generation(
-        inputs,
-        namespace,
-        &current_generation(inputs)?,
-        target,
-        true,
-    )?
-    .is_some_and(|record| record.running_window()))
+    Ok(check_running(inputs, namespace, target, false)?.is_some())
+}
+
+pub(super) fn check_running(
+    inputs: &Inputs,
+    namespace: Namespace<'_>,
+    target: &str,
+    unbound: bool,
+) -> Result<Option<GenerationRecord>, String> {
+    let current = current_generation(inputs)?;
+    match inspect_selected_generation(inputs, namespace, &current, target, true)? {
+        Some(r) if unbound && r.ended_after_cut()? => Ok(None),
+        r => Ok(r.filter(GenerationRecord::running_window)),
+    }
 }
 
 /// The generations of the window at `root` whose supervisor has not ended,
@@ -1505,6 +1535,19 @@ pub(super) fn active_build(runtime: &Path) -> Result<Option<String>, String> {
     Ok(Identity::read(runtime)?.map(|identity| identity.active_build))
 }
 
+pub(super) fn preferred_stop<'a>(current: &str, live: &'a [GenerationRecord]) -> Option<&'a str> {
+    let mut candidates = Vec::new();
+    for r in live {
+        let build = if valid_generation(&r.id) && r.committed? {
+            r.active_build.as_deref()?
+        } else {
+            ""
+        };
+        candidates.push((r.id.as_str(), build));
+    }
+    preferred_generation(current, &candidates)
+}
+
 fn preferred_generation<'a>(current: &str, candidates: &[(&'a str, &str)]) -> Option<&'a str> {
     let active: Vec<_> = candidates
         .iter()
@@ -1548,6 +1591,7 @@ pub(super) enum Ask<'a> {
     Stop,
     /// Always, naming the window by its ID (EON-C23) and its terminals.
     StopWindow(&'a str),
+    BoundStopWindow(&'a str),
     /// Only while a terminal other than `caller`, the terminal running the
     /// command, is busy (EON-C11), naming the window: "this window" when
     /// `this_window`, else its name, else `window`, its ID.
@@ -1563,7 +1607,9 @@ impl Ask<'_> {
     fn subject(&self, target: &str, format: Format) -> String {
         let (kind, name) = match self {
             Self::Stop => ("generation", target),
-            Self::StopWindow(window) | Self::Quit { window, .. } => ("window", *window),
+            Self::StopWindow(window)
+            | Self::BoundStopWindow(window)
+            | Self::Quit { window, .. } => ("window", *window),
         };
         if format == Format::Human {
             format!("{kind} {}", prompt_text(name))
@@ -1627,6 +1673,21 @@ fn quit_question(
     Some((question, format!("cancelled; {window} keeps running\n")))
 }
 
+fn confirmed_gone(runtime: &Path) -> bool {
+    if private_directory_exists(runtime, "generation runtime directory").is_err() {
+        return false;
+    }
+    let mut entries = match fs::read_dir(runtime) {
+        Ok(entries) => entries,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    entries.all(|entry| {
+        let Ok(entry) = entry else { return false };
+        let name = entry.file_name();
+        !name.as_bytes().starts_with(b"orbit.") && !name.as_bytes().starts_with(b"terminal-")
+    }) && matches!(socket_identity(&runtime.join("eon.sock")), Ok(None))
+}
+
 pub(super) fn stop_generation(
     inputs: &Inputs,
     namespace: Namespace<'_>,
@@ -1635,14 +1696,50 @@ pub(super) fn stop_generation(
     ask: &Ask,
     implicit: bool,
 ) -> Result<i32, String> {
+    stop_checked(inputs, namespace, target, json, ask, implicit, false)
+}
+
+pub(super) fn stop_checked(
+    inputs: &Inputs,
+    namespace: Namespace<'_>,
+    target: &str,
+    json: impl Into<Format>,
+    ask: &Ask,
+    implicit: bool,
+    seen_live: bool,
+) -> Result<i32, String> {
     let json = json.into();
     let current = current_generation(inputs)?;
     let subject = ask.subject(target, json);
     let runtime = namespace.lifetime(target)?;
     let control = runtime.join("eon.sock");
     let observed_supervisor = socket_identity(&control);
-    let Some(record) = inspect_selected_generation(inputs, namespace, &current, target, true)?
-        .filter(|record| matches!(ask, Ask::Stop) || record.mode != Some(LaunchMode::Terminal))
+    #[cfg(test)]
+    if let Some(listener) = tests::CLOSE_AFTER_OBSERVATION.take() {
+        drop(listener);
+        fs::remove_dir(&runtime).unwrap();
+    }
+    // Cleanup could erase a refused socket and make a crash look like a simultaneous Stop.
+    let unbound = matches!(ask, Ask::StopWindow(_));
+    let gone = || unbound && observed_supervisor.is_ok() && confirmed_gone(&runtime);
+    let record = inspect_selected_generation(inputs, namespace, &current, target, !unbound)?;
+    let observed = seen_live || matches!(observed_supervisor, Ok(Some(_)));
+    let ended = record
+        .as_ref()
+        .map_or(observed, |r| r.cut || r.state == "dead" && observed);
+    let changed = "supervisor endpoint changed while stop was being validated";
+    if ended && unbound {
+        if gone() {
+            return report_stopped(target, &[], json, &subject);
+        }
+        let reason = record.map_or_else(|| changed.into(), |r| r.detail);
+        return report_failure(
+            &failure("stop-failed", format!("{subject}: {reason}")),
+            json,
+        );
+    }
+    let Some(record) =
+        record.filter(|r| matches!(ask, Ask::Stop) || r.mode != Some(LaunchMode::Terminal))
     else {
         return report_failure(
             &failure("unknown-generation", format!("{subject} was not found")),
@@ -1661,26 +1758,19 @@ pub(super) fn stop_generation(
             json,
         );
     }
-    let supervisor = match observed_supervisor {
-        Ok(Some(supervisor))
-            if socket_identity(&control).is_ok_and(|current| current == Some(supervisor)) =>
-        {
-            supervisor
+    let supervisor = match (&observed_supervisor, socket_identity(&control)) {
+        (Ok(Some(before)), Ok(Some(now))) if *before == now => *before,
+        (Ok(Some(_)), Ok(None)) if record.seen_live() && gone() => {
+            return report_stopped(target, &[], json, &subject);
         }
-        _ => {
-            return report_failure(
-                &failure(
-                    "stop-failed",
-                    "supervisor endpoint changed while stop was being validated",
-                ),
-                json,
-            );
-        }
+        _ => return report_failure(&failure("stop-failed", changed), json),
     };
     let question = match (ask, record.terminal_ids()) {
         _ if json != Format::Human => None,
         (_, None) => Some(unknown_terminals_question(&record, ask)),
-        (Ask::Stop | Ask::StopWindow(_), Some(sessions)) => Some(stop_question(&subject, sessions)),
+        (Ask::Stop | Ask::StopWindow(_) | Ask::BoundStopWindow(_), Some(sessions)) => {
+            Some(stop_question(&subject, sessions))
+        }
         (
             Ask::Quit {
                 caller,
@@ -1713,16 +1803,25 @@ pub(super) fn stop_generation(
     }
     let stream = match connect_control(&control) {
         Ok(stream) => stream,
+        Err(e) if e.kind == EndpointFailureKind::Dead && record.seen_live() && gone() => {
+            return report_stopped(target, &[], json, &subject);
+        }
         Err(error) => return report_failure(&failure("stop-failed", error.detail), json),
     };
-    if !socket_identity(&control).is_ok_and(|current| current == Some(supervisor)) {
-        return report_failure(
-            &failure(
-                "stop-failed",
-                "supervisor endpoint changed before stop could be sent",
-            ),
-            json,
-        );
+    #[cfg(test)]
+    tests::CLOSE_AFTER_CONNECT.with(|listener| drop(listener.take()));
+    match socket_identity(&control) {
+        Ok(Some(id)) if id == supervisor => {}
+        Ok(None) if gone() => return report_stopped(target, &[], json, &subject),
+        _ => {
+            return report_failure(
+                &failure(
+                    "stop-failed",
+                    "supervisor endpoint changed before stop could be sent",
+                ),
+                json,
+            );
+        }
     }
     match send_stop_on(stream, target) {
         Ok(stop::Reply::Stopped {
@@ -1739,6 +1838,7 @@ pub(super) fn stop_generation(
             ),
             json,
         ),
+        Err(error) if error.cut && gone() => report_stopped(target, &[], json, &subject),
         Err(error) => report_failure(&failure("stop-failed", error.detail), json),
     }
 }
@@ -1770,7 +1870,7 @@ fn unknown_terminals_question(record: &GenerationRecord, ask: &Ask) -> (String, 
     };
     let subject = ask.subject(&record.id, Format::Human);
     match ask {
-        Ask::Stop | Ask::StopWindow(_) => (
+        Ask::Stop | Ask::StopWindow(_) | Ask::BoundStopWindow(_) => (
             format!("Stop {subject}? {unknown}"),
             format!("cancelled; no Stop sent for {subject}\n"),
         ),
@@ -1855,11 +1955,20 @@ pub(super) fn stop_generations(
     let mut separator = "";
     let mut status = 0;
     for record in records {
+        let ended = record.ended_after_cut();
+        if matches!(ended, Ok(true)) {
+            continue;
+        }
         if json == Format::Item {
             write_stdout(separator)?;
             separator = ",";
         }
-        let result = match stop_generation(inputs, namespace, &record.id, json, ask, implicit) {
+        let seen_live = record.seen_live();
+        let result = match ended.and_then(|_| {
+            stop_checked(
+                inputs, namespace, &record.id, json, ask, implicit, seen_live,
+            )
+        }) {
             Ok(code) => code,
             Err(error) => report_failure(
                 &failure(
@@ -2505,6 +2614,192 @@ pub(crate) mod tests {
             super::window_json(&record, "1a2b", "default", true, false),
             window("null", "")
         );
+    }
+
+    thread_local! {
+        pub(super) static CLOSE_AFTER_OBSERVATION: std::cell::Cell<Option<crate::control::ControlListener>> = const { std::cell::Cell::new(None) };
+        pub(super) static CLOSE_AFTER_CONNECT: std::cell::Cell<Option<crate::control::ControlListener>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn stop_window(base: &Path, id: &str) -> i32 {
+        let inputs = crate::fixtures::inputs();
+        let ns = Namespace::standalone(base);
+        let ask = super::Ask::StopWindow("w-default");
+        super::stop_generation(&inputs, ns, id, true, &ask, true).unwrap()
+    }
+
+    #[test]
+    fn observed_socket_counts_when_the_directory_then_vanishes() {
+        let base = TempDir::private();
+        let id = "g1-11111111111111111111111111111111";
+        let path = private_generation_dir(&base, id).join("eon.sock");
+        CLOSE_AFTER_OBSERVATION.set(Some(crate::control::ControlListener::bind(&path).unwrap()));
+        assert_eq!(stop_window(&base, id), 0);
+    }
+
+    #[test]
+    fn unseen_generation_is_not_a_completed_window_stop() {
+        let base = TempDir::private();
+        let id = "g1-11111111111111111111111111111111";
+        assert_eq!(stop_window(&base, id), 3);
+    }
+
+    #[test]
+    fn stop_identity_loss_requires_disappearance() {
+        let id = "g1-11111111111111111111111111111111";
+        let base = TempDir::private();
+        let path = private_generation_dir(&base, id).join("eon.sock");
+        let listener = crate::control::ControlListener::bind(&path).unwrap();
+        let probe = listener.0.listener().try_clone().unwrap();
+        probe.set_nonblocking(false).unwrap();
+        CLOSE_AFTER_CONNECT.set(Some(listener));
+        let reply = fixture_runtime_reply(id, ((id, id), Some("peer"), false, true, false));
+        let server = thread::spawn(move || drop(serve_replies(probe, &[&reply])));
+        let code = stop_window(&base, id);
+        server.join().unwrap();
+        assert_eq!(code, 0);
+    }
+
+    #[test]
+    fn a_crashed_supervisor_does_not_confirm_stop() {
+        use crate::control::{Incoming, read_client};
+        use std::io::Write;
+        let id = "g1-11111111111111111111111111111111";
+        let cases = ["before", "question", "orbit.sock.record", "terminal-2.sock"];
+        let codes = cases.map(|case| {
+            let base = TempDir::private();
+            let dir = private_generation_dir(&base, id);
+            let listener = bind_private_socket(&dir.join("eon.sock"));
+            let server = (case != "before").then_some(listener).map(|listener| {
+                let reply = fixture_runtime_reply(id, ((id, id), Some("peer"), true, true, false));
+                thread::spawn(move || {
+                    let mut probe = read_client(listener.accept().unwrap().0).unwrap();
+                    let listener = (case != "question").then_some(listener);
+                    probe.stream.write_all(&reply).unwrap();
+                    drop(probe);
+                    if let Some(listener) = listener {
+                        let stop = read_client(listener.accept().unwrap().0).unwrap();
+                        assert!(matches!(stop.incoming, Ok(Incoming::Stop(_))));
+                        fs::write(dir.join(case), b"").unwrap();
+                        fs::remove_file(dir.join("eon.sock")).unwrap();
+                    }
+                })
+            });
+            let code = stop_window(&base, id);
+            if let Some(server) = server {
+                server.join().unwrap();
+            }
+            code
+        });
+        assert_eq!(codes, [1; 4], "{cases:?}");
+    }
+
+    #[test]
+    fn two_window_stops_require_confirmed_disappearance() {
+        use crate::control::{ControlListener, Dispatched, Incoming};
+        use eon_workspace_protocol::stop;
+        use rustix::event::{PollFd, PollFlags, poll};
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let id = "g1-11111111111111111111111111111111";
+        for case in ["live", "replaced", "bound", "gone"] {
+            let base = TempDir::private();
+            let path = private_generation_dir(&base, id).join("eon.sock");
+            let listener = ControlListener::bind(&path).unwrap();
+            let mut first = UnixStream::connect(&path).unwrap();
+            first.write_all(&stop::encode_request(id).unwrap()).unwrap();
+            let (accepted, gap) = std::sync::mpsc::sync_channel(0);
+            let server = thread::spawn(move || {
+                let shutdown = listener
+                    .accept(|request, _| {
+                        assert_eq!(request, Incoming::Stop(id.into()));
+                        let reply = stop::Reply::Stopped {
+                            generation: id.into(),
+                            terminals: vec![],
+                        };
+                        Dispatched::Stop(reply, true)
+                    })
+                    .unwrap();
+                accepted.send(()).unwrap();
+                let socket = listener.0.listener();
+                poll(&mut [PollFd::new(socket, PollFlags::IN)], None).unwrap();
+                // Close the queued connection with the listener only in the shutdown case.
+                let held = if matches!(case, "gone" | "bound") {
+                    drop(listener);
+                    None
+                } else {
+                    let (client, _) = socket.accept().unwrap();
+                    let live = if case == "replaced" {
+                        drop(listener);
+                        ControlListener::bind(&path).unwrap()
+                    } else {
+                        listener
+                    };
+                    drop(client);
+                    Some(live)
+                };
+                assert!(shutdown.finish_shutdown());
+                held
+            });
+            gap.recv().unwrap();
+            let inputs = crate::fixtures::inputs();
+            let ns = Namespace::standalone(&base);
+            let ask = if case == "bound" {
+                super::Ask::BoundStopWindow("w-default")
+            } else {
+                super::Ask::StopWindow("w-default")
+            };
+            let code = super::stop_generation(&inputs, ns, id, true, &ask, true).unwrap();
+            let _held = server.join().unwrap();
+            let mut reply = Vec::new();
+            first.read_to_end(&mut reply).unwrap();
+            assert!(matches!(
+                stop::decode_reply(&reply),
+                Ok(stop::Reply::Stopped { .. })
+            ));
+            assert_eq!(code == 0, case == "gone", "{case}");
+        }
+    }
+
+    #[test]
+    fn later_attach_refusal_retries_only_the_probed_lifetime() {
+        use eon_workspace_protocol::v52::{
+            LifecycleResponse::Runtime, decode_lifecycle_response, encode_lifecycle_response,
+        };
+        let inputs = crate::fixtures::inputs();
+        let base = TempDir::private();
+        let root = base.join("w/01234567");
+        let parent = root.join("g");
+        let a = "g1-11111111111111111111111111111111";
+        let b = "g1-22222222222222222222222222222222";
+        use std::os::unix::fs::DirBuilderExt;
+        let mut dirs = fs::DirBuilder::new();
+        dirs.recursive(true).mode(0o700);
+        for id in [a, b] {
+            dirs.create(parent.join(id)).unwrap();
+        }
+        let listener = bind_private_socket(&parent.join(a).join("eon.sock"));
+        let _sibling = bind_private_socket(&parent.join(b).join("eon.sock"));
+        let bytes = fixture_runtime_reply(a, ((a, a), Some("peer"), false, true, false));
+        let Runtime(mut info) = decode_lifecycle_response(&bytes).unwrap() else {
+            panic!()
+        };
+        info.component_report = inputs.component_report().unwrap().into();
+        let first = encode_lifecycle_response(&Runtime(info.clone())).unwrap();
+        info.attach.available = false;
+        info.attach.reason =
+            "window cleanup is incomplete; retry `eon window stop w-01234567`".into();
+        let second = encode_lifecycle_response(&Runtime(info)).unwrap();
+        let server = thread::spawn(move || serve_replies(listener, &[&first, &second]));
+        let ns = Namespace {
+            base: &base,
+            root: &root,
+        };
+        let err = super::attach_generation(&inputs, ns, Some(a), None).unwrap_err();
+        let retry = format!("w-01234567 --generation {a}`");
+        assert!(err.message.ends_with(&retry), "{err:?}");
+        server.join().unwrap();
     }
 
     #[test]

@@ -188,15 +188,22 @@ fn check_default_alias(base: &Path) -> Result<(), Failure> {
     })
 }
 
-fn preferred_default(
+fn preferred_default<'a>(
     namespace: Namespace<'_>,
     current: &str,
-    records: &[GenerationRecord],
-) -> Option<String> {
-    let ids: Vec<_> = records.iter().map(|record| record.id.clone()).collect();
-    let id = preferred_window_generation(namespace, current, &ids).ok()??;
-    let record = records.iter().find(|record| record.id == id)?;
-    (valid_generation(id) && record.state != "corrupt").then(|| id.to_owned())
+    records: &'a [GenerationRecord],
+    unbound: bool,
+) -> Option<&'a GenerationRecord> {
+    let ids;
+    let id = if unbound {
+        super::generation::preferred_stop(current, records)?
+    } else {
+        ids = records.iter().map(|r| r.id.clone()).collect::<Vec<_>>();
+        preferred_window_generation(namespace, current, &ids).ok()??
+    };
+    records
+        .iter()
+        .find(|record| record.id == id && valid_generation(id))
 }
 
 /// Every running window, as `running_windows` orders it, with each
@@ -214,8 +221,9 @@ fn window_listing(
     let mut preferred = None;
     match running_generations_until(inputs, default, remove_dead, inspection) {
         Ok(records) => {
-            preferred = preferred_default(default, &current, &records)
-                .filter(|_| check_default_alias(base).is_ok());
+            preferred = preferred_default(default, &current, &records, false)
+                .filter(|r| r.state != "corrupt" && check_default_alias(base).is_ok())
+                .map(|r| r.id.clone());
             windows.extend(records.into_iter().map(|record| {
                 (
                     default_namespace_id(&record.id, preferred.as_deref().unwrap_or("")),
@@ -598,14 +606,14 @@ fn default_generation(
     if records.is_empty() {
         return Ok(current);
     }
-    if let Some(preferred) = preferred_default(default, &current, &records) {
-        if let Some(record) = records
-            .iter()
-            .find(|record| record.id == preferred && record.busy_refusal)
-        {
-            return Err(unavailable(record.detail.clone()));
+    if let Some(preferred) = preferred_default(default, &current, &records, inspection.unbound_stop)
+        && (preferred.state != "corrupt"
+            || inspection.unbound_stop && preferred.ended_after_cut().map_err(unavailable)?)
+    {
+        if preferred.busy_refusal {
+            return Err(unavailable(preferred.detail.clone()));
         }
-        return Ok(preferred);
+        return Ok(preferred.id.clone());
     }
     if let Some(damaged) = records.iter().find(|record| !valid_generation(&record.id)) {
         return Err(damaged_window(DEFAULT_WINDOW, &damaged.id));
@@ -1102,7 +1110,8 @@ pub(super) fn stop_window(
     let argument = window_id_argument(argument)?;
     let requested = generation.map(generation_argument).transpose()?;
     let base = base_runtime_directory("eon");
-    let inspection = InventoryInspection::workspace(None);
+    let mut inspection = InventoryInspection::workspace(None);
+    inspection.unbound_stop = requested.is_none();
     let (window, shown) = match select_window(inputs, &base, argument, inspection) {
         Ok(selected) => selected,
         Err(error) if argument == DEFAULT_WINDOW && error.code == "supervisor-unavailable" => {
@@ -1143,7 +1152,11 @@ pub(super) fn stop_window(
     };
     // Scripts keep full IDs; people read the IDs `eon window ls` shows.
     let label: &str = if json { &id } else { &shown };
-    let ask = Ask::StopWindow(label);
+    let ask = if requested.is_none() {
+        Ask::StopWindow(label)
+    } else {
+        Ask::BoundStopWindow(label)
+    };
     let implicit = argument == DEFAULT_WINDOW;
     let stop = || -> Result<i32, String> {
         let namespace = Namespace {
@@ -1157,21 +1170,25 @@ pub(super) fn stop_window(
         // place. Run safety and inventory checks before reporting a generation
         // mismatch (EON-C23). An unbound window that has ended stops nothing; a
         // generation-bound request refuses when that lifetime is not running.
-        let running = generation_running(inputs, namespace, generation)? && !mismatched;
+        let running =
+            super::generation::check_running(inputs, namespace, generation, requested.is_none())?
+                .filter(|_| !mismatched);
         if json {
             write_stdout("[")?;
         }
         let json = Format::item(json);
-        let status = if running {
-            stop_generation(inputs, namespace, generation, json, &ask, implicit).or_else(
-                |error| {
-                    let error = stdout_intact(error)?;
-                    report_failure(
-                        &failure("stop-failed", format!("window {label}: {error}")),
-                        json,
-                    )
-                },
-            )?
+        let status = if let Some(record) = running {
+            let seen_live = record.seen_live();
+            super::generation::stop_checked(
+                inputs, namespace, generation, json, &ask, implicit, seen_live,
+            )
+            .or_else(|error| {
+                let error = stdout_intact(error)?;
+                report_failure(
+                    &failure("stop-failed", format!("window {label}: {error}")),
+                    json,
+                )
+            })?
         } else if let Some(requested) = requested {
             report_failure(
                 &failure(
@@ -1318,7 +1335,9 @@ pub(super) fn stop_windows(inputs: &Inputs, bulk: Bulk, json: bool) -> Result<i3
     for found in window_listing(inputs, &base, true, Default::default())? {
         match found {
             Ok(window) => {
-                if bulk == Bulk::Previous && window.record.mode.is_some() && window.record.current()
+                if bulk == Bulk::Previous
+                    && window.record.current()
+                    && (window.record.mode.is_some() || window.record.cut)
                 {
                     continue;
                 }
@@ -1407,20 +1426,31 @@ pub(super) fn stop_windows(inputs: &Inputs, bulk: Bulk, json: bool) -> Result<i3
             )?],
             Ok(records) => {
                 let mut codes = Vec::new();
-                for (position, record) in records.iter().enumerate() {
-                    if json && position != 0 {
+                for record in records {
+                    let ended = if bulk == Bulk::Quit {
+                        Ok(false)
+                    } else {
+                        record.ended_after_cut()
+                    };
+                    if matches!(ended, Ok(true)) {
+                        continue;
+                    }
+                    if json && !codes.is_empty() {
                         write_stdout(",")?;
                     }
                     codes.push(match damaged_entry(record) {
                         Some(damaged) => report_failure(&damaged, item)?,
-                        None => match stop_generation(
-                            inputs,
-                            Namespace { base: &base, root },
-                            &record.id,
-                            item,
-                            &ask,
-                            true,
-                        ) {
+                        None => match ended.and_then(|_| {
+                            super::generation::stop_checked(
+                                inputs,
+                                Namespace { base: &base, root },
+                                &record.id,
+                                item,
+                                &ask,
+                                true,
+                                bulk != Bulk::Quit && record.seen_live(),
+                            )
+                        }) {
                             Ok(code) => code,
                             Err(error) => report_failure(
                                 &failure(
