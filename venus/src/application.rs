@@ -310,12 +310,20 @@ fn link_hint_for(
     }
 }
 
-/// What the window says while Eon refuses refreshes after a failed Stop: Quit retries it.
-fn stop_incomplete_notice(entries: &[PopupEntry], input_locked: bool) -> String {
-    if input_locked {
-        return "Quit did not finish. Retry with eon quit.".into();
+fn stop_incomplete_notice(snapshot: Option<&Snapshot>) -> String {
+    if let Some(snapshot) = snapshot.filter(|s| s.input_locked) {
+        // After a reload the old supervisor may omit --generation from its hint.
+        let generation = &snapshot.generation;
+        let command = match &snapshot.running {
+            Some(running) => match &running.this.window {
+                Some(id) => format!("eon window stop {id} --generation {generation}"),
+                None => format!("eon window stop {}", running.this.id()),
+            },
+            None => format!("eonbase stop {generation}"),
+        };
+        return format!("Quit did not finish. Retry with {command}.");
     }
-    match quit_retry_chord(entries) {
+    match quit_retry_chord(snapshot.map_or(&[], |s| &s.entries)) {
         Some(chord) => format!("Quit did not finish; press {chord} to retry."),
         None => "Quit did not finish.".into(),
     }
@@ -4842,12 +4850,7 @@ impl Application {
             WorkspaceEvent::Response(eon_workspace_protocol::v52::Response::Failure(failure))
                 if failure.code == "stop-incomplete" =>
             {
-                let notice = stop_incomplete_notice(
-                    self.workspace_model
-                        .snapshot()
-                        .map_or(&[], |snapshot| &snapshot.entries),
-                    self.input_locked(),
-                );
+                let notice = stop_incomplete_notice(self.workspace_model.snapshot());
                 (self.workspace_model.stop_incomplete(notice), false)
             }
             WorkspaceEvent::Response(response) => self.workspace_model.apply_at(response, now),
@@ -6973,7 +6976,18 @@ impl Application {
         {
             return status;
         }
-        if let Some(notice) = self.workspace_model.notice() {
+        let defer_loss = self
+            .closing_popup
+            .as_ref()
+            .is_some_and(|close| close.deferred_loss);
+        let connection_failure = match self.terminal.model.connection() {
+            ConnectionState::Lost { .. } | ConnectionState::Replaced { .. } => !defer_loss,
+            _ => self.terminal.model.is_terminal(),
+        };
+        if let Some(notice) = self.workspace_model.notice()
+            && (!self.workspace_model.notice_is_refusal()
+                || (!self.terminal.model.has_failure_notice() && !connection_failure))
+        {
             return notice.to_owned();
         }
         if let Some(notice) = status_notice(
@@ -6993,10 +7007,6 @@ impl Application {
         {
             return format!("Connecting to Eon window at {}", socket.display());
         }
-        let defer_loss = self
-            .closing_popup
-            .as_ref()
-            .is_some_and(|close| close.deferred_loss);
         match self.terminal.model.connection() {
             ConnectionState::Connecting | ConnectionState::Attached
                 if self.workspace_model.snapshot().is_some() =>

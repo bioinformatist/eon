@@ -127,6 +127,7 @@ impl Error for ModelError {
 enum Notice {
     Orbit(FailureCode, String),
     Venus(LocalNoticeSource, String),
+    Copied(String),
 }
 
 /// Venus path allowed to resolve its own client-visible notice.
@@ -283,6 +284,7 @@ pub struct WorkspaceModel {
 #[derive(Debug, PartialEq, Eq)]
 enum WorkspaceNotice {
     Action(String),
+    StopIncomplete(String),
     /// Eon's answer to a queue jump with no agent needing attention (EON-C31).
     NoAttention(String),
     Unavailable(String),
@@ -447,10 +449,15 @@ impl WorkspaceModel {
     pub fn notice(&self) -> Option<&str> {
         self.notice.as_ref().map(|notice| match notice {
             WorkspaceNotice::Action(text)
+            | WorkspaceNotice::StopIncomplete(text)
             | WorkspaceNotice::NoAttention(text)
             | WorkspaceNotice::Unavailable(text) => text.as_str(),
             WorkspaceNotice::Slow { .. } => SLOW_NOTICE,
         })
+    }
+
+    pub(crate) fn notice_is_refusal(&self) -> bool {
+        matches!(self.notice, Some(WorkspaceNotice::Action(_)))
     }
 
     /// Apply a response and report `(view changed, workspace changed)`; untimed snapshots never
@@ -502,7 +509,7 @@ impl WorkspaceModel {
                             || hidden_needs_input(current) != hidden_needs_input(&snapshot)
                     });
                 let kept = |notice: &WorkspaceNotice, keep_reg: bool| match notice {
-                    WorkspaceNotice::Action(t) => {
+                    WorkspaceNotice::Action(t) | WorkspaceNotice::StopIncomplete(t) => {
                         let cur = registration.as_deref() == Some(t.as_str());
                         (cur || previous_registration.as_deref() != Some(t.as_str()))
                             && (!workspace_changed || (keep_reg && cur))
@@ -668,7 +675,7 @@ impl WorkspaceModel {
     /// how to retry.
     pub fn stop_incomplete(&mut self, notice: String) -> bool {
         self.unavailable = true;
-        self.set_notice(WorkspaceNotice::Action(bounded(notice)), false)
+        self.set_notice(WorkspaceNotice::StopIncomplete(bounded(notice)), false)
     }
 
     /// Mark Eon unavailable; `answers_action` when the failure itself answers a user action.
@@ -924,8 +931,18 @@ impl SessionModel {
     #[must_use]
     pub fn notice(&self) -> Option<&str> {
         self.notices.last().map(|notice| match notice {
-            Notice::Orbit(_, detail) | Notice::Venus(_, detail) => detail.as_str(),
+            Notice::Orbit(_, detail) | Notice::Venus(_, detail) | Notice::Copied(detail) => {
+                detail.as_str()
+            }
         })
+    }
+
+    pub(crate) fn has_failure_notice(&self) -> bool {
+        match self.notices.last() {
+            Some(Notice::Orbit(..)) => true,
+            Some(Notice::Venus(source, _)) => *source != LocalNoticeSource::Images,
+            _ => false,
+        }
     }
 
     #[must_use]
@@ -1216,10 +1233,18 @@ impl SessionModel {
             .push(Notice::Venus(source, bounded(detail.into())));
     }
 
+    pub(crate) fn confirm_copy(&mut self, detail: String) {
+        self.clear_venus_notice(LocalNoticeSource::Clipboard);
+        self.notices.push(Notice::Copied(bounded(detail)));
+    }
+
     pub fn clear_venus_notice(&mut self, source: LocalNoticeSource) -> bool {
         let previous_len = self.notices.len();
-        self.notices
-            .retain(|notice| !matches!(notice, Notice::Venus(owner, _) if *owner == source));
+        self.notices.retain(|notice| match notice {
+            Notice::Venus(owner, _) => *owner != source,
+            Notice::Copied(_) => source != LocalNoticeSource::Clipboard,
+            Notice::Orbit(..) => true,
+        });
         self.notices.len() != previous_len
     }
 

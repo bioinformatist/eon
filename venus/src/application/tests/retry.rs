@@ -610,9 +610,9 @@ fn deliberate_popup_close_defers_orbit_loss_without_hiding_failures() {
             (&dismiss, vec![answer(0, true, None), PopupClosed(1)], ""),
             (&dismiss, vec![PopupClosed(1), answer(9, false, None)], ""),
             (&dismiss, vec![kept], &lost),
-            (&dismiss, rejection, "Eon refused: busy"),
+            (&dismiss, rejection, &lost),
             (&dismiss, dropped, "queue full"),
-            (&dismiss, late, "Eon refused: busy"),
+            (&dismiss, late, &lost),
             (&dismiss, vec![answer(0, false, None)], &lost),
             (&dismiss, vec![PopupClosed(1), overflow()], &lost),
         ] {

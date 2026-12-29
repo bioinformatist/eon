@@ -659,9 +659,10 @@ terminal is busy or Eon cannot check. It names busy terminals when known.
 Alt+Shift+Q and closing the window (and, on macOS, Command+Q) follow the
 same rule with a prompt in the window that names the busy terminals: Enter
 quits, Esc cancels, and Alt+Shift+D detaches instead; closing again leaves the prompt open. If a quit
-does not finish, the window says `Quit did not finish; press Alt+Shift+Q to
-retry.` The first failed Stop reports what went wrong. If cleanup is
-incomplete, retry with the [command for one run](#stop-terminals) above.
+does not finish, an unlocked window shows the Quit shortcut when available.
+After 0.2.1, a locked window shows the exact `eon window stop` command for that
+window. Run it in another terminal. The first failed Stop reports what went wrong.
+If cleanup is incomplete, retry with the [command for one run](#stop-terminals) above.
 In 0.2.1 the retry hint can omit `--generation GEN`. After 0.2.1,
 `eon window attach` and `eon window ls --json` add it when they see that
 hint for an independent window. An older build can still omit it when it

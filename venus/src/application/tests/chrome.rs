@@ -317,10 +317,11 @@ fn close_prompt_asks_for_a_final_close() {
     // popup takes that key.
     #[cfg(target_os = "linux")]
     assert_eq!(
-        stop_incomplete_notice(&[], false),
+        stop_incomplete_notice(Some(&quit_snapshot())),
         "Quit did not finish; press Alt+Shift+Q to retry."
     );
-    let agent = [PopupEntry {
+    let mut snapshot = quit_snapshot();
+    snapshot.entries = vec![PopupEntry {
         id: "agent".into(),
         label: "Agent".into(),
         shortcut: PopupKey::Bound(Shortcut {
@@ -329,7 +330,7 @@ fn close_prompt_asks_for_a_final_close() {
         }),
     }];
     assert_eq!(
-        stop_incomplete_notice(&agent, false),
+        stop_incomplete_notice(Some(&snapshot)),
         "Quit did not finish."
     );
 }
@@ -1940,6 +1941,44 @@ fn quit_progress_follows_workspace_events() {
     eonbase.running = None;
     assert_eq!(quit.begin(Some(&eonbase)), None);
     assert_eq!(quit, QuitProgress::Idle);
+}
+
+#[test]
+fn locked_stop_incomplete_names_the_window() {
+    use eon_workspace_protocol::v52::Failure;
+
+    let window = Some("w-0000002a");
+    let legacy = "eon window stop w-0000002a";
+    let exact = format!("{legacy} --generation {GENERATION_G7}");
+    let default = format!("eon window stop w-{GENERATION_G7}");
+    for (window, supplied, expected) in [
+        (window, legacy, &exact), // v0.2.1 supervisor after a Venus reload
+        (window, exact.as_str(), &exact),
+        (None, default.as_str(), &default),
+    ] {
+        let args = crate::launch::launch_arguments(["--workspace".into(), "eon.sock".into()], None)
+            .unwrap();
+        let mut app = Application::new(args, EventSink(Arc::new(|_| true)));
+        let mut snapshot = quit_snapshot();
+        snapshot.input_locked = true;
+        snapshot.generation = GENERATION_G7.into();
+        snapshot.running.as_mut().unwrap().this.window = window.map(String::from);
+        app.handle_workspace(WorkspaceEvent::Response(Response::Snapshot(snapshot)));
+        app.handle_workspace(WorkspaceEvent::Response(Response::Failure(Failure {
+            code: "stop-incomplete".into(),
+            detail: format!("window cleanup is incomplete; retry `{supplied}`"),
+        })));
+        let retry = format!("Quit did not finish. Retry with {expected}.");
+        assert_eq!(app.status(), retry);
+        app.terminal.model.mark_lost("drop");
+        assert_eq!(app.status(), retry);
+        let mut same = app.workspace_model.snapshot().unwrap().clone();
+        app.workspace_model.apply(Response::Snapshot(same.clone()));
+        assert_eq!(app.status(), retry);
+        same.geometry.side_margin += 1.0;
+        app.workspace_model.apply(Response::Snapshot(same));
+        assert_eq!(app.workspace_model.notice(), None);
+    }
 }
 
 #[test]

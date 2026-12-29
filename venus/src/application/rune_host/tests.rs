@@ -9243,6 +9243,133 @@ fn slow_notice_wiring_holds_through_answer_and_clears_after_hold() {
 }
 
 #[test]
+fn terminal_failures_outrank_workspace_notice() {
+    use TransportEvent::{InvalidInput, Lost, Server};
+    use eon_workspace_protocol::v52::Failure;
+
+    let paste = clipboard_paste_notice("The native clipboard contains no text");
+    let invalid = Some(InvalidInput("bad".into()));
+    let busy = format!("Orbit connection lost: {MANAGED_BUSY_RETRY_DETAIL}");
+    let mut mismatches = Vec::new();
+    for (event, expected) in [
+        (None, paste.as_str()),
+        (Some(Lost("drop".into())), "Orbit connection lost: drop"),
+        (Some(Server(ServerMessage::Busy)), busy.as_str()),
+        (invalid, "Venus could not encode input: bad"),
+    ] {
+        let mut host = host(&["--workspace", "eon.sock"], "stdin-focus-v2", || {});
+        host.apply_geometry(NATIVE);
+        on_focus(&mut host, true, &mut Tx::default());
+        let _peer = Transport::capture_next();
+        let snap = busy_window_snapshot(b"p1.sock".to_vec());
+        host.app.handle_workspace(snapshot_event(snap));
+        let mut rt = rune::Runtime::new(host, view, (960.0, 600.0), rune::Env::new(true, 1.0));
+        let mut reader = A11yConsumer::activate(&mut rt);
+        let app = &mut rt.state.app;
+        let refused = matches!(event, Some(Server(ServerMessage::Busy)));
+        if !refused {
+            app.handle_transport(Server(ServerMessage::Attached));
+        }
+        app.handle_workspace(WorkspaceEvent::Response(Response::Failure(Failure {
+            code: "zoom-refused".into(),
+            detail: "cannot zoom".into(),
+        })));
+        let mut check = |rt: &mut rune::Runtime<Host>, want: &str| {
+            let id = prepare(&mut rt.state);
+            present(&mut rt.state, id);
+            reader.redraw(rt);
+            let nodes = rt.accessibility_tree().nodes;
+            let alert = nodes
+                .iter()
+                .any(|(_, n)| n.role() == accesskit::Role::Alert && n.label() == Some(want));
+            let painted = rt.state.frames.painted.borrow();
+            let shown = &painted.as_ref().unwrap().status;
+            if shown != want || !alert {
+                mismatches.push((want.to_owned(), shown.clone(), alert));
+            }
+        };
+        if let Some(event) = event {
+            app.handle_transport(event);
+            check(&mut rt, expected);
+            if refused {
+                let app = &mut rt.state.app;
+                let due = app.terminal.orbit_retry.deadline.unwrap();
+                let _retry = Transport::capture_next();
+                app.retry_orbit(due);
+                app.handle_transport(Server(ServerMessage::Attached));
+                check(&mut rt, "Eon zoom-refused: cannot zoom");
+            }
+        } else {
+            assert!(app.begin_paste());
+            app.finish_paste(paste_result(Outcome::Empty));
+            check(&mut rt, expected);
+            let model = &mut rt.state.app.terminal.model;
+            assert!(model.clear_venus_notice(LocalNoticeSource::Clipboard));
+            check(&mut rt, "Eon zoom-refused: cannot zoom");
+
+            let app = &mut rt.state.app;
+            app.handle_workspace(link_down());
+            app.toggle_zoom();
+            assert!(app.workspace_model.unavailable());
+            assert_eq!(app.status(), "Nothing to zoom: this tab has one pane.");
+            app.handle_transport(Lost("offline".into()));
+            check(&mut rt, "Orbit connection lost: offline");
+        }
+    }
+    assert!(mismatches.is_empty(), "{mismatches:?}");
+}
+
+#[test]
+fn a_zoom_refusal_outranks_copy_success_and_omitted_images_but_not_a_failed_write() {
+    use eon_workspace_protocol::v52::Failure;
+
+    let mut host = busy_host(|| {});
+    let app = &mut host.app;
+    app.terminal.model.apply(ServerMessage::Attached).unwrap();
+    let attachment = app.terminal.model.image_attachment().unwrap();
+    clipboard_written(app, attachment, NativeClipboard::Standard, true);
+    assert_eq!(app.status(), "Text copied to the native clipboard.");
+    app.handle_workspace(WorkspaceEvent::Response(Response::Failure(Failure {
+        code: "zoom-refused".into(),
+        detail: "cannot zoom".into(),
+    })));
+    assert_eq!(app.status(), "Eon zoom-refused: cannot zoom");
+    clipboard_written(app, attachment, NativeClipboard::Standard, false);
+    assert!(app.status().contains("Native clipboard write failed"));
+
+    let mut host = busy_host(|| {});
+    host.apply_geometry(NATIVE);
+    on_focus(&mut host, true, &mut Tx::default());
+    host.app.initial_scale_pending = false;
+    let win = host.app.window.as_ref().unwrap();
+    let size = surface_size(win.grid_screen().unwrap(), win.renderer.metrics()).unwrap();
+    for mut msg in grid_fixture(0, size) {
+        if let ServerMessage::Frame(frame) = &mut msg {
+            frame.graphics = Some(orbit_protocol::Graphics {
+                cell_width: 10,
+                cell_height: 20,
+                placements_omitted: true,
+                placements: vec![],
+            });
+        }
+        host.app.terminal.model.apply(msg).unwrap();
+    }
+    assert!(host.app.status().starts_with("Some images are not shown"));
+    let mut rt = rune::Runtime::new(host, view, (960.0, 600.0), rune::Env::new(true, 1.0));
+    let mut reader = A11yConsumer::activate(&mut rt);
+    rt.state.app.toggle_zoom();
+    let id = prepare(&mut rt.state);
+    present(&mut rt.state, id);
+    reader.redraw(&mut rt);
+    let want = "Nothing to zoom: this tab has one pane.";
+    let painted = rt.state.frames.painted.borrow();
+    assert_eq!(painted.as_ref().unwrap().status, want);
+    assert!(
+        reader.any(|n| n.role() == accesskit::Role::Alert && n.label().as_deref() == Some(want))
+    );
+}
+
+#[test]
 fn standalone_startup_admits_ui_font_in_rune_and_falls_back_on_rejection() {
     let ui_dir = std::env::var_os("EON_VENUS_UI_FONT_DIR").expect("EON_VENUS_UI_FONT_DIR");
     let settings = crate::FontSettings {

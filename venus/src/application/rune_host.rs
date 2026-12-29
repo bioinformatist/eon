@@ -165,8 +165,12 @@ pub(super) fn clipboard_written(
     {
         let result = success.then_some(()).ok_or("Native clipboard write failed");
         let notice = clipboard_notice(target, result);
-        view.model
-            .set_venus_notice(LocalNoticeSource::Clipboard, notice);
+        if success {
+            view.model.confirm_copy(notice);
+        } else {
+            view.model
+                .set_venus_notice(LocalNoticeSource::Clipboard, notice);
+        }
         app.refresh_client_view();
     }
 }

@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- After a failed Quit, a locked window shows the exact command to stop that window (`eon-b731d`).
+- Paste, connection, attachment and input errors now appear and are announced even while an older workspace refusal remains (`eon-jd49k`).
 - When a relative `EON_RUNTIME_DIR` prevents a terminal from starting in another directory, Eon now shows its value and asks for an absolute path (eon-8xhg1).
 - Stop now waits for a recovered terminal’s host to exit before reporting success (eon-630hg).
 - For archives from `Yazelix/eon`, `eon update` explains the move to `eonterm/eon` and recommends reinstalling a verified stable release into the same prefix (`eon-51byn`).
