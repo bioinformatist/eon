@@ -629,6 +629,169 @@ fn startup_writes_ready_with_an_unanswered_display_cache() {
     assert!(host.startup_width.get().is_none());
 }
 
+fn queued_initial_resize(quit: impl Fn() + Send + Sync + 'static) -> (Host, Geometry) {
+    let mut host = host(&["orbit.sock"], "stdin-ready-focus-v2", quit);
+    host.app.columns = Some(1);
+    let scale = 1.25;
+    let renderer = &host.app.window.as_ref().unwrap().renderer;
+    let metrics = renderer.metrics_at_scale(scale);
+    let width = (metrics.width + 2.0 * metrics.padding) as u32;
+    let first = Geometry {
+        size: (width - 1, 750),
+        scale,
+        has_output: true,
+    };
+    let mut requested = None;
+    host.apply_geometry_with(first, |_, size| {
+        requested = Some(size);
+        Ok(())
+    });
+    let (w, h) = requested.unwrap();
+    let size = winit::dpi::LogicalSize::new(w, h).to_physical::<u32>(scale);
+    assert_eq!(size.width, width);
+    let size = size.into();
+    (host, Geometry { size, ..first })
+}
+
+#[test]
+fn initial_admission_waits_for_the_queued_scale_correction() {
+    let (mut host, corrected) = queued_initial_resize(|| {});
+    let (mut reader, mut writer) = UnixStream::pair().unwrap();
+    reader.set_nonblocking(true).unwrap();
+    let mut ready = [0; 8];
+    host.app.admit_initial_scale(true, &mut writer).unwrap();
+    assert!(host.app.initial_scale_pending);
+    assert!(host.app.terminal.transport.is_none());
+    let empty = reader.read(&mut ready).unwrap_err();
+    assert_eq!(empty.kind(), io::ErrorKind::WouldBlock);
+
+    let sent = Transport::capture_next();
+    host.apply_geometry(corrected);
+    for _ in 0..2 {
+        host.app.admit_initial_scale(true, &mut writer).unwrap();
+    }
+    let metrics = host.app.window.as_ref().unwrap().renderer.metrics();
+    let screen = host.app.terminal_size().unwrap();
+    assert_eq!(screen, PhysicalSize::from(corrected.size));
+    assert_eq!(surface_size(screen, metrics).unwrap().cols, 1);
+    assert!(!host.app.initial_scale_pending);
+    assert!(host.app.terminal.transport.is_some());
+    assert_eq!(sent.try_recv().unwrap_err(), mpsc::TryRecvError::Empty);
+    reader.read_exact(&mut ready).unwrap();
+    assert_eq!(&ready, b"ready-v1");
+    let empty = reader.read(&mut ready).unwrap_err();
+    assert_eq!(empty.kind(), io::ErrorKind::WouldBlock);
+}
+
+#[test]
+fn initial_column_survives_whole_logical_pixel_rounding() {
+    let mut host = host(&["orbit.sock"], "stdin-ready-focus-v2", || {});
+    host.app.columns = Some(1);
+    let scale = 1.625;
+    let first = Geometry {
+        size: (55, 975),
+        scale,
+        has_output: true,
+    };
+    let mut requested = None;
+    host.apply_geometry_with(first, |_, (width, _)| {
+        requested = Some(width.round());
+        Ok(())
+    });
+    let width = (f64::from(requested.unwrap()) * scale).round() as u32;
+    assert_eq!(width, 57);
+}
+
+#[test]
+fn initial_width_correction_survives_a_height_change_but_not_an_invalid_width_reply() {
+    let mut host = host(&["orbit.sock"], "stdin-ready-focus-v2", || {});
+    host.app.columns = Some(1);
+    let mut geometry = NATIVE;
+    geometry.size = (38, 675);
+    geometry.scale = 1.125;
+    host.apply_geometry_with(geometry, |_, _| Ok(()));
+    geometry.size.1 -= 1;
+    host.apply_geometry(geometry);
+    host.app.end_turn();
+    assert!(host.app.initial_scale_pending && host.app.fatal_error.is_none());
+    geometry.size.0 -= 1;
+    host.apply_geometry(geometry);
+    host.app.end_turn();
+    assert_eq!(
+        host.app.fatal_error.as_deref(),
+        Some("initial native window leaves no valid terminal grid")
+    );
+}
+
+#[test]
+fn rounded_scale_request_stays_within_the_surface_limit() {
+    let mut host = host(&["orbit.sock"], "stdin-ready-focus-v2", || {});
+    host.app.columns = Some(370);
+    let mut geometry = NATIVE;
+    geometry.scale = 2.175;
+    let mut requested = None;
+    host.apply_geometry_with(geometry, |_, (width, _)| {
+        requested = Some(f64::from(width.round()));
+        Ok(())
+    });
+    let width = requested.unwrap();
+    let limit = f64::from(wgpu::Limits::default().max_texture_dimension_2d);
+    assert!((width * geometry.scale).round() <= limit);
+    assert!(((width + 1.0) * geometry.scale).round() > limit);
+}
+
+#[test]
+fn a_short_height_cannot_hide_an_invalid_width_reply() {
+    for height in [675, 45] {
+        let mut host = host(&["orbit.sock"], "stdin-ready-focus-v2", || {});
+        host.app.columns = Some(1);
+        let mut geometry = NATIVE;
+        geometry.scale = 1.125;
+        geometry.size = (38, height);
+        host.apply_geometry_with(geometry, |_, _| Ok(()));
+        geometry.size.1 = 45;
+        host.apply_geometry(geometry);
+        host.app.end_turn();
+        assert!(host.app.initial_scale_pending && host.app.fatal_error.is_none());
+        geometry.size.0 = 37;
+        host.apply_geometry(geometry);
+        host.app.end_turn();
+        assert_eq!(
+            host.app.fatal_error.as_deref(),
+            Some("initial native window leaves no valid terminal grid")
+        );
+    }
+}
+
+#[test]
+fn unanswered_scale_correction_still_exits_on_control_eof() {
+    let recorder = Recorder::default();
+    let quit = recorder.clone();
+    let (mut host, _) = queued_initial_resize(move || quit.push("quit"));
+    for _ in 0..2 {
+        host.app.end_turn();
+        assert!(host.app.fatal_error.is_none());
+        assert!(host.app.initial_scale_pending);
+        assert!(host.app.terminal.transport.is_none());
+    }
+    run_presentation_control(&[][..], |event| host.control.control(event));
+    assert_eq!(recorder.calls(), ["quit"]);
+}
+
+#[test]
+fn invalid_initial_size_without_a_scale_request_is_refused() {
+    let mut host = host(&["orbit.sock"], "stdin-ready-focus-v2", || {});
+    host.apply_geometry(Geometry {
+        size: (1, 600),
+        ..NATIVE
+    });
+    host.app.end_turn();
+    assert_eq!(
+        host.app.fatal_error.as_deref(),
+        Some("initial native window leaves no valid terminal grid")
+    );
+}
+
 #[test]
 fn facts_before_the_first_frame_apply_once_the_window_exists() {
     let mut host = host(&["orbit.sock"], "stdin-ready-focus-v2", || {});

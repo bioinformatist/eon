@@ -1026,7 +1026,7 @@ impl Host {
             None => (geometry.scale != 1.0, true),
             Some(last) => (last.scale != geometry.scale, last.size != geometry.size),
         };
-        self.geometry = Some(geometry);
+        let previous = self.geometry.replace(geometry).unwrap_or(geometry);
         self.raw = None;
         if size_changed || scale_changed {
             self.frames.discard();
@@ -1042,16 +1042,21 @@ impl Host {
         if scale_changed {
             let scale = geometry.scale;
             self.app.apply_scale(scale, |size| {
-                let width = f64::from(size.width) / scale;
+                // Wayland rounds logical points first, then physical pixels. Stay within the surface.
+                let limit = f64::from(rune::wgpu::Limits::default().max_texture_dimension_2d);
+                let max_points = ((limit + 0.5) / scale).ceil() - 1.0;
+                let logical = |px: u32| {
+                    let px = f64::from(px);
+                    let points = (px / scale).max(((px - 0.5) / scale).ceil());
+                    points.min(max_points)
+                };
+                let width = logical(size.width);
                 // The launch snapshot may have no bound. Never query or wait for one here.
                 let width = self
                     .startup_width
                     .get()
                     .map_or(width, |&bound| width.min(f64::from(bound)));
-                resize(
-                    &self.control,
-                    (width as f32, (f64::from(size.height) / scale) as f32),
-                )
+                resize(&self.control, (width as f32, logical(size.height) as f32))
             });
         }
         // A scale change resizes too, at the same physical size: the renderer and the Orbit grid
@@ -1059,6 +1064,21 @@ impl Host {
         if (size_changed || scale_changed) && !self.check_failure() {
             let (width, height) = geometry.size;
             self.window_event(WindowEvent::Resized(PhysicalSize::new(width, height)));
+            // Only axes short at the scale change can still be awaiting a reply.
+            let (x, y) = self.app.initial_resize_pending;
+            if x || y {
+                let grid = self.app.terminal_size().unwrap_or_default();
+                let m = self.app.window.as_ref().unwrap().renderer.metrics();
+                let short = |px: u32, cell: f32| (px as f32) < 2.0 * m.padding + cell;
+                let x = x && short(grid.width, m.width);
+                let y = y && short(grid.height, m.height);
+                let refused = (x && previous.size.0 != width) || (y && previous.size.1 != height);
+                self.app.initial_resize_pending = if !scale_changed && refused {
+                    (false, false)
+                } else {
+                    (x, y)
+                };
+            }
         }
         if geometry.has_output
             && !had_output

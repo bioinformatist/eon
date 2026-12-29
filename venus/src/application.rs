@@ -1855,6 +1855,7 @@ struct Application {
     rows: Option<u16>,
     fatal_error: Option<String>,
     initial_scale_pending: bool,
+    initial_resize_pending: (bool, bool),
     events: EventSink,
     transport_wake: Wake,
     workspace_wake: Wake,
@@ -2062,6 +2063,7 @@ impl Application {
             events,
             fatal_error: None,
             initial_scale_pending,
+            initial_resize_pending: (false, false),
             window: None,
             attachments: 0,
             reading_paste: false,
@@ -7356,6 +7358,7 @@ impl Application {
                 self.native_requests.exit = true;
                 return false;
             }
+            self.initial_resize_pending = (true, true);
         } else if state.scale_factor == scale_factor {
             return false;
         }
@@ -8262,8 +8265,7 @@ impl Application {
             && output_admitted
             && self.window.is_some()
         {
-            self.initial_scale_pending = false;
-            if self.startup_admission
+            let invalid_grid = self.startup_admission
                 && (self.workspace_socket.is_none()
                     || self.workspace_model.active_attachment().is_some())
                 && self
@@ -8271,8 +8273,14 @@ impl Application {
                     .and_then(|size| {
                         surface_size(size, self.window.as_ref().unwrap().renderer.metrics())
                     })
-                    .is_none()
-            {
+                    .is_none();
+            // Rune queues the resize. The supervisor already bounds the wait for ready-v1.
+            if invalid_grid && self.initial_resize_pending != (false, false) {
+                return Ok(());
+            }
+            self.initial_scale_pending = false;
+            self.initial_resize_pending = (false, false);
+            if invalid_grid {
                 return Err("initial native window leaves no valid terminal grid".into());
             }
             if self.startup_admission {

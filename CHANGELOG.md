@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- At fractional display scales, very narrow windows now request enough width for a column and wait for the width correction before rejecting the initial size (`eon-tasv0`).
 - The Linux installer drops the 900-second total limit on archive downloads, stops stalled transfers after 60 seconds below 1,024 bytes per second, and shows curl's progress bar when stderr is a terminal (eon-w0m6i).
 - Reinstalling a retained Linux version now keeps the previous selection if a required Venus or Orbit program is missing or lacks owner execute permission (eon-s6xlv).
 - The Linux installer checks tools and the prefix before downloading, skips the archive for a retained version and reports storage failures separately from verification failures (eon-vdflb).
