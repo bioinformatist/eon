@@ -239,7 +239,8 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn launch_start(now: Instant, seconds: u64) -> Instant {
-        let start = START.take().unwrap_or(now);
+        let start = if seconds == 15 { START.take() } else { None };
+        let start = start.unwrap_or(now);
         EXPECTED.set(Some(start + Duration::from_secs(seconds)));
         start
     }
@@ -253,6 +254,7 @@ pub(crate) mod tests {
         root: &Path,
         program: Option<&'static str>,
         expected: Response,
+        caller: Option<String>,
     ) -> (mpsc::Sender<()>, mpsc::Receiver<Option<u32>>) {
         let (finished, child) = mpsc::channel();
         let (release, blocked) = mpsc::channel();
@@ -265,7 +267,11 @@ pub(crate) mod tests {
                 // A marked claim forbids local rollback, as if Orbit won publication.
                 std::fs::write(root.join("terminal-2.sock.record"), b"1").unwrap();
             }
-            let mut query = send(&root, "inspect", None, WorkspaceAction::Inspect);
+            if caller.is_some() {
+                crate::control::probe_generation_runtime_from(&root.join("eon.sock"), None)
+                    .unwrap();
+            }
+            let mut query = send(&root, "read", caller.as_deref(), WorkspaceAction::Inspect);
             assert_eq!(reply(&mut query), expected);
             answered.store(true, std::sync::atomic::Ordering::Release);
             blocked.recv().unwrap();
@@ -303,7 +309,7 @@ pub(crate) mod tests {
         stream
     }
 
-    fn reply(stream: &mut UnixStream) -> Response {
+    pub(crate) fn reply(stream: &mut UnixStream) -> Response {
         let mut message = vec![0; HEADER_BYTES];
         stream.read_exact(&mut message).unwrap();
         message.resize(declared_message_len(&message).unwrap(), 0);

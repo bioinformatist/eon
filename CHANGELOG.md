@@ -39,7 +39,7 @@ names the old key and its replacement.
   limits, keep Rune throttling, and report memory helper output failures (eon-fdyeb).
 - Quiet grants return `unknown` on final slot read errors, status shows mismatched
   queue locks, and job log warnings name the program (eon-w3chq).
-- While Eon checks the folder of a new tab, or starts a terminal after program lookup, `eon session` and `eon session ls` keep answering from other tabs, provided the action leaves existing terminals running. `eon session ps-ID` and other requests still wait (eon-ww5k4).
+- While Eon checks the folder for a session or tab or starts a terminal after program lookup, `eon session` and `eon session ls` keep answering from other tabs, provided the action leaves existing terminals running. Program lookup, popup replacement, `eon edit` file checks, `eon session ps-ID` and other requests can still wait. Starting a window with an absolute `--dir` limits the wait for that folder; without it, Eon can still wait for the current folder. Stop closes live terminals before reporting an unconfirmed start (eon-ww5k4).
 - After the last round, `eon-bench gate` removes generated corpora and Mesa shader caches from successful suites only, so failed or interrupted suites keep their inputs (eon-9hlej).
 - Paste now explains why it cannot paste when keyboard focus is on the tabs or pane bar (`eon-9ddg9`).
 - Venus now explains a refused paste while a popup is closing (`eon-11wr7`).

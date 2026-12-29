@@ -1,6 +1,8 @@
 use super::admission::{Effect, Effects, Required};
 use super::cli::WORKSPACE_PICKER;
-use super::managed_environment::{PopupCatalog, PopupCommand, PopupDefinition, PreparedCommand};
+use super::managed_environment::{
+    self, PopupCatalog, PopupCommand, PopupDefinition, PreparedCommand,
+};
 use super::pair::RevealPath;
 use super::session_registry::{Completion, Operation, Registration, Registry};
 use eon_workspace_protocol::shortcuts::{
@@ -26,6 +28,7 @@ use std::{
         fs::MetadataExt,
     },
     path::{Path, PathBuf},
+    time::Instant,
 };
 
 pub(super) const MAX_RECENT_REQUESTS: usize = 256;
@@ -557,6 +560,7 @@ impl WorkspaceSet {
         request_id: &str,
         caller: Option<&str>,
         action: &Action,
+        check: impl FnOnce(&Path) -> Result<(), String>,
     ) -> Result<Operation, Failure> {
         self.reject_duplicate(request_id)?;
         let index = self.caller_workspace(caller)?;
@@ -573,7 +577,7 @@ impl WorkspaceSet {
                         "cannot resolve the current user home directory",
                     )
                 })?;
-                validated_directory(home.as_os_str().as_bytes().to_vec())?;
+                tab_directory(home.as_os_str().as_bytes().to_vec(), check)?;
                 Ok(Operation::Create { name: name.clone() })
             }
             Action::Workspace(WorkspaceAction::RenameWorkspace { workspace, name }) => {
@@ -678,8 +682,8 @@ impl WorkspaceSet {
                 WorkspaceAction::NewWorkspace { .. } | WorkspaceAction::RenameWorkspace { .. }
             )
         ) {
-            let operation = self.prepare_registration(request_id, caller, &action)?;
-            match self.registry.as_ref().unwrap().perform(operation) {
+            let op = self.prepare_registration(request_id, caller, &action, check_directory)?;
+            match self.registry.as_ref().unwrap().perform(op) {
                 Ok(record) => record,
                 Err(error) => {
                     if error.reserved_id.is_some()
@@ -1211,15 +1215,25 @@ impl WorkspaceSet {
                     eon_workspace_protocol::v52::validate_workspace_name(name)
                         .map_err(|error| action_error("malformed-action", error.to_string()))?;
                 }
-                self.pending_allowance()?;
+                let saved = registration
+                    .as_ref()
+                    .map(|row| format!("; registered persistent_id=ps-{}", row.id))
+                    .unwrap_or_default();
+                let registered = |mut error: Failure| {
+                    error.detail.push_str(&saved);
+                    error
+                };
+                self.pending_allowance().map_err(registered)?;
                 let shown = &self.workspaces[self.shown];
                 let home = shown.home.clone().ok_or_else(|| {
-                    action_error(
+                    registered(action_error(
                         "invalid-directory",
                         "cannot resolve the current user home directory",
-                    )
+                    ))
                 })?;
-                let directory = validated_directory(home.as_os_str().as_bytes().to_vec())?;
+                let directory =
+                    validated_directory(home.as_os_str().as_bytes().to_vec(), &mut operate)
+                        .map_err(registered)?;
                 let catalog = shown.catalog.clone();
                 let registration = registration.ok_or_else(|| {
                     action_error(
@@ -1231,7 +1245,6 @@ impl WorkspaceSet {
                 if !self.has_sessions() {
                     return Err(generation_ending(Some(("registered", &registration.id))));
                 }
-                let persistent_id = registration.id.clone();
                 self.insert_registered_pending(
                     registration,
                     directory,
@@ -1241,12 +1254,7 @@ impl WorkspaceSet {
                     prepare,
                     operate,
                 )
-                .map_err(|detail| {
-                    action_error(
-                        "terminal-start",
-                        format!("{detail}; registered persistent_id=ps-{persistent_id}"),
-                    )
-                })?;
+                .map_err(|detail| registered(action_error("terminal-start", detail)))?;
                 let workspace = self.workspaces.pop().expect("new workspace was inserted");
                 let added = self.shown + 1;
                 self.workspaces.insert(added, workspace);
@@ -2240,9 +2248,7 @@ impl Workspace {
                 "cannot resolve the current user home directory",
             )
         })?;
-        let directory = tab_directory(home.as_os_str().as_bytes().to_vec(), |path| {
-            operate(SessionOperation::CheckDirectory(path.to_owned()))
-        })?;
+        let directory = validated_directory(home.as_os_str().as_bytes().to_vec(), operate)?;
         if self.session_count() == 0 {
             return Err(generation_ending(None));
         }
@@ -2287,9 +2293,7 @@ impl Workspace {
                 "a command tab must be requested from an Eon terminal",
             ));
         }
-        let directory = tab_directory(directory, |path| {
-            operate(SessionOperation::CheckDirectory(path.to_owned()))
-        })?;
+        let directory = validated_directory(directory, operate)?;
         if ids.next_tab >= ids.limit {
             return Err(action_error("capacity", "session exhausted tab identities"));
         }
@@ -3527,7 +3531,7 @@ impl Workspace {
             ));
         }
         let tab_index = self.tab_index(id)?;
-        let directory = validated_directory(directory)?;
+        let directory = validated_directory(directory, operate)?;
         if !self.tabs[tab_index].pending {
             return self.retarget(ids, tab_index, directory);
         }
@@ -4602,17 +4606,49 @@ pub(crate) fn validate_initial_directory(directory: &Path) -> Result<(), String>
     if !directory.is_absolute() || bytes.len() > MAX_DIRECTORY_BYTES || bytes.contains(&0) {
         return Err("Eon launch directory must be one bounded absolute Unix path".into());
     }
-    if !fs::metadata(directory)
-        .map_err(|error| format!("cannot inspect Eon launch directory: {error}"))?
-        .is_dir()
-    {
-        return Err("Eon launch directory is not a directory".into());
-    }
-    Ok(())
+    inspect_directory(
+        directory.to_owned(),
+        &mut super::sessions::sleep_until,
+        |directory| {
+            if !fs::metadata(directory)
+                .map_err(|error| format!("cannot inspect Eon launch directory: {error}"))?
+                .is_dir()
+            {
+                return Err("Eon launch directory is not a directory".into());
+            }
+            Ok(())
+        },
+    )
 }
 
-fn validated_directory(directory: Vec<u8>) -> Result<PathBuf, Failure> {
-    tab_directory(directory, check_directory)
+pub(super) fn inspect_directory(
+    path: PathBuf,
+    wait: &mut dyn FnMut(Instant),
+    check: fn(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let start = Instant::now();
+    #[cfg(test)]
+    let start = crate::start_pump::tests::launch_start(start, 2);
+    let deadline = start + managed_environment::PATH_LOOK;
+    let (send, receive) = std::sync::mpsc::sync_channel(0);
+    #[cfg(test)]
+    let stall = crate::start_pump::tests::stall(false);
+    managed_environment::path_worker(move |slot| {
+        #[cfg(test)]
+        if let Some(stall) = stall {
+            stall();
+        }
+        let _ = slot.deliver(send, deadline, check(&path));
+    })
+    .map_err(|error| format!("cannot check launch directory: {error}"))?;
+    managed_environment::receive_until(receive, deadline, wait)
+        .ok_or("checking the launch directory timed out")?
+}
+
+fn validated_directory(directory: Vec<u8>, operate: Operate<'_>) -> Result<PathBuf, Failure> {
+    tab_directory(directory, |path| {
+        operate(SessionOperation::CheckDirectory(path.to_owned()))
+    })
 }
 
 fn tab_directory(
@@ -5033,6 +5069,20 @@ pub(crate) mod tests {
             catalog(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn initial_directory_expires_without_substituting_home() {
+        let root = TempDir::private();
+        let error = |path: &Path| validate_initial_directory(path).unwrap_err();
+        crate::start_pump::tests::ANSWERED
+            .with(|done| done.store(true, std::sync::atomic::Ordering::Release));
+        assert!(error(&root).contains("timed out"));
+        validate_initial_directory(&root).unwrap();
+        let file = root.join("file");
+        assert!(error(&file).contains("cannot inspect"));
+        fs::write(&file, []).unwrap();
+        assert!(error(&file).contains("not a directory"));
     }
 
     #[test]

@@ -4721,9 +4721,18 @@ popup or automatic tutorial launch.
     any of terminal-1's remains, the first pane takes that next number too.
     Only unreaped retained children keep the supervisor alive and hold Stop;
     a reaped start whose cleanup has not succeeded does neither, and its
-    residue follows the dead-residue rule below, except that an unreadable or
-    still-locked launch claim left on disk still fails Stop's bounded
-    generation discovery until it is unlocked or removed.
+    residue follows the dead-residue rule below.
+    A launch claim left on disk that is still locked and empty does not hold
+    up Stop: Stop first ends every live run it finds, then fails and names
+    the cleanup it could not confirm, until the claim is unlocked and removed
+    or becomes a record that Stop can handle. Any other claim that cannot be
+    read, an unlocked empty one included, still fails Stop's bounded generation
+    discovery.
+    Recovery likewise skips only a claim that is still locked and empty. It
+    takes over the live terminals, leaves the claim, its marker and its number
+    alone, and starts nothing in its place. Such a claim names no run, so this
+    is not a partial acquisition. A run that it publishes later is untracked,
+    and Stop finds it as above.
     Unreaped retained children keep their supervisor, control endpoint and
     lifecycle lock alive, including an initial startup failure and an empty
     tracked topology. After a bootstrap failure, the supervisor exits with its initial

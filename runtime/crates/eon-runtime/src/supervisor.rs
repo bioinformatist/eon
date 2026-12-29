@@ -23,7 +23,7 @@ use super::{
     session_registry::{self, Registration, Registry},
     sessions::{
         self, AttachName, ManagedCandidate, RunningSession, TAB_VARIABLE, TERMINAL_VARIABLE,
-        acquire_generation_sessions, acquire_runs, bound_io, name_presentation, recover_sessions,
+        acquire_for_stop, acquire_runs, bound_io, name_presentation, recover_sessions,
         session_finished_at, session_finished_within, start_orbit, stop_managed_sessions,
         untracked_runs,
     },
@@ -2154,11 +2154,12 @@ fn await_initial_registration(
                     stopping = true;
                     let mode = LaunchMode::Workspace;
                     let until = Instant::now() + SESSION_CLEANUP_TIMEOUT;
-                    let runs =
-                        acquire_generation_sessions(runtime, mode, &target, &[], None, until);
-                    let result = runs.and_then(|mut runs| {
+                    let runs = acquire_for_stop(runtime, mode, &target, &[], None, until);
+                    let result = runs.and_then(|(mut runs, pending)| {
                         let left = until.saturating_duration_since(Instant::now());
-                        stop_managed_sessions(&mut runs, left)
+                        let stopped = stop_managed_sessions(&mut runs, left)?;
+                        confirm_starts(pending)?;
+                        Ok(stopped)
                     });
                     stop_reply(&target, result)
                 }
@@ -3107,7 +3108,8 @@ fn reap_finished_sessions_at(
             Ok(finished) => finished,
         };
         if let Some(code) = finished {
-            let capture = capture_reads(state, inputs, None);
+            let generation = state.component_generation.clone();
+            let capture = capture_reads(state, inputs, Some(&generation));
             state.start_pump.arm(capture);
             let session = state.sessions.remove(index);
             state.log.record(&session_end_line(&session, code));
@@ -3657,6 +3659,15 @@ fn stop_generation_sessions(
     )
 }
 
+fn confirm_starts(pending: usize) -> Result<(), String> {
+    if pending > 0 {
+        return Err(format!(
+            "terminal start cleanup is unconfirmed (pending: {pending})"
+        ));
+    }
+    Ok(())
+}
+
 fn stop_generation_sessions_until(
     state: &mut SupervisorState,
     runtime: &Path,
@@ -3665,7 +3676,7 @@ fn stop_generation_sessions_until(
 ) -> Result<Vec<String>, String> {
     state.stopping = Some(StopReason::StopRequired);
     state.failed_starts.reap(&state.log);
-    let untracked = acquire_generation_sessions(
+    let (untracked, pending_starts) = acquire_for_stop(
         runtime,
         mode,
         &state.component_generation,
@@ -3707,6 +3718,7 @@ fn stop_generation_sessions_until(
     }
     let stopped = result.map_err(|error| format!("{error}{orbit_logs}"))?;
     state.sessions.clear();
+    confirm_starts(pending_starts)?;
     state.failed_starts.finish(deadline, &state.log)?;
     Ok(stopped
         .into_iter()
@@ -3946,25 +3958,11 @@ fn apply_session_operation(
 ) -> Result<(), String> {
     let (session, directory, command, tab) = match operation {
         SessionOperation::CheckDirectory(path) => {
-            let start = Instant::now();
-            #[cfg(test)]
-            let start = crate::start_pump::tests::launch_start(start, 2);
-            let deadline = start + managed_environment::PATH_LOOK;
-            let (send, receive) = std::sync::mpsc::sync_channel(0);
-            #[cfg(test)]
-            let stall = crate::start_pump::tests::stall(false);
-            managed_environment::path_worker(move |slot| {
-                #[cfg(test)]
-                if let Some(stall) = stall {
-                    stall();
-                }
-                let _ = slot.deliver(send, deadline, workspace::check_directory(&path));
-            })
-            .map_err(|error| format!("cannot check launch directory: {error}"))?;
-            return managed_environment::receive_until(receive, deadline, &mut |until| {
-                start_pump.wait(until)
-            })
-            .ok_or("checking the launch directory timed out")?;
+            return workspace::inspect_directory(
+                path,
+                &mut |until| start_pump.wait(until),
+                workspace::check_directory,
+            );
         }
         SessionOperation::Start {
             session,
@@ -4639,6 +4637,13 @@ fn dispatch_as(
         return reply;
     }
     super::diagnostics::bench_trace("request", &request.id);
+    // Registration can check the home directory before submitting work.
+    let capture = required
+        .effects
+        .contains(admission::Effect::Run)
+        .then(|| capture_reads(state, inputs, Some(generation)))
+        .flatten();
+    state.start_pump.arm(capture);
     if state.stopping.is_none()
         && matches!(
             request.action,
@@ -4660,8 +4665,18 @@ fn dispatch_as(
                 .workspaces
                 .as_mut()
                 .ok_or_else(|| failure("session-unavailable", "eonbase has no Eon session"))?;
-            let operation =
-                workspaces.prepare_registration(&request.id, caller.as_deref(), &request.action)?;
+            let operation = workspaces.prepare_registration(
+                &request.id,
+                caller.as_deref(),
+                &request.action,
+                |path| {
+                    workspace::inspect_directory(
+                        path.to_owned(),
+                        &mut |until| state.start_pump.wait(until),
+                        workspace::check_directory,
+                    )
+                },
+            )?;
             let mut request = request;
             // Pin rename to the confirmed member before releasing the control turn.
             if let session_registry::Operation::Rename { id, .. } = &operation
@@ -4695,6 +4710,7 @@ fn dispatch_as(
             });
             Ok(())
         })();
+        state.start_pump.disarm();
         return match accepted {
             Ok(()) => Dispatched::Deferred,
             Err(error) => {
@@ -4702,14 +4718,6 @@ fn dispatch_as(
             }
         };
     }
-    // Reads that arrive while this request starts a terminal are answered
-    // from the state before it (eon-pimct).
-    let capture = required
-        .effects
-        .contains(admission::Effect::Run)
-        .then(|| capture_reads(state, inputs, Some(generation)))
-        .flatten();
-    state.start_pump.arm(capture);
     let reply = dispatch_control_request(request, state, inputs, config, runtime, generation);
     state.start_pump.disarm();
     super::diagnostics::bench_trace("dispatch_end", "");
@@ -6104,6 +6112,7 @@ mod tests {
         self,
         tests::{leased_orbit, orbit_pid, script},
     };
+    use crate::start_pump::tests::{pump, reply, silent};
     use crate::test_support::{ChildGuard, TempDir, wait_until};
     use crate::workspace::{LaunchCommand, Session, SessionOperation};
     use orbit_protocol::management::Screen;
@@ -6188,6 +6197,25 @@ mod tests {
                 .chain(scope.untracked.iter().map(|run| run.run.clone()))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn stop_reaches_live_terminals_before_refusing_a_locked_start() {
+        use orbit_protocol::management::{ClientMessage, ServerMessage, TerminationReason};
+        let root = TempDir::private();
+        let (mut state, peer, _, end) = leased_window_at(&root, 1, TerminationReason::ExplicitStop);
+        let path = root.join("terminal-2.sock.record");
+        let claim = crate::private_file::create(&path).unwrap();
+        claim.try_lock().unwrap();
+        let orbit = sessions::tests::answer(&peer, vec![ServerMessage::Stopped(end)]);
+        let mut stop = || stop_generation_sessions(&mut state, &root, LaunchMode::Workspace);
+        let error = stop().unwrap_err();
+        assert!(error.contains("unconfirmed"), "{error}");
+        assert_eq!(orbit.join().unwrap(), [ClientMessage::Stop]);
+        drop(claim);
+        assert!(stop().unwrap_err().contains("invalid terminal record"));
+        fs::remove_file(path).unwrap();
+        assert!(stop().unwrap().is_empty());
     }
 
     #[test]
@@ -11359,11 +11387,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
         let initial = super::InitialPane::pending(vec!["true".into()]);
         state.initial_child = initial.clone();
         crate::start_pump::tests::START.set(Some(Instant::now() - Duration::from_secs(16)));
-        let action = Action::Workspace(WorkspaceAction::SetTabDirectory {
-            tab: "t1".into(),
-            directory: b"/".to_vec(),
-        });
-        let reply = admitted_as(Principal::Owner, &mut state, &root, None, action);
+        let reply = admitted_as(Principal::Owner, &mut state, &root, None, pick_tab("t1"));
         assert_eq!(state.initial_child, initial);
         assert!(state.failed_starts.is_empty());
         let detail = launch_failure(reply, "terminal-start");
@@ -11388,6 +11412,41 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
     }
 
     #[test]
+    fn a_picker_exit_serves_runtime_then_caller_inspect() {
+        use super::Response::Snapshot;
+        use crate::workspace::tests::prepared;
+        let root = TempDir::new();
+        let (mut state, _peer, _) = leased_window(&root);
+        let caller = sessions::terminal_identity("terminal-1", state.sessions[0].run_id());
+        let create = Action::Workspace(WorkspaceAction::CreateTab);
+        let set = state.workspaces.as_mut().unwrap();
+        set.dispatch("tab", None, create, prepared, |_| Ok(()))
+            .unwrap();
+        let reason = orbit_protocol::management::TerminationReason::NaturalExit;
+        let (pair, peer, _) = sessions::tests::tombstoned_session(&root, 2, reason);
+        state.sessions.push(pair);
+        state.start_pump = pump(&root).1;
+        fs::set_permissions(root.join("eon.sock"), fs::Permissions::from_mode(0o600)).unwrap();
+        let before = Snapshot(state.workspace_snapshot_in(None).unwrap());
+        let (release, child) = silent(&root, Some(""), before, Some(caller));
+        drop(peer);
+        super::reconcile(&mut state, &crate::fixtures::inputs(), &root);
+        release.send(()).unwrap();
+        assert_eq!(child.recv().unwrap(), None);
+        assert!(child.recv().is_err());
+        state
+            .failed_starts
+            .check_late_cleanup(None, false, &state.log);
+    }
+
+    fn pick_tab(tab: &str) -> Action {
+        Action::Workspace(WorkspaceAction::SetTabDirectory {
+            tab: tab.into(),
+            directory: b"/".to_vec(),
+        })
+    }
+
+    #[test]
     fn silent_launch_directory_serves_inspect_then_refuses() {
         use crate::workspace::tests::{invoke, new_pane};
         let tab = Action::LaunchTab {
@@ -11396,6 +11455,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
             focus: false,
         };
         silent_launch_cases([
+            (pick_tab("t1"), None, "invalid-directory"),
             (tab.clone(), None, "invalid-directory"),
             (tab, Some("true"), "terminal-start"),
             (new_pane(false), Some("cat"), "terminal-start"),
@@ -11404,7 +11464,6 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
     }
 
     fn silent_launch_cases<const N: usize>(cases: [(Action, Option<&'static str>, &str); N]) {
-        use crate::start_pump::tests::{pump, silent};
         use crate::workspace::tests::executable_popup;
         use eon_workspace_protocol::v52::Response;
         for (action, program, code) in cases {
@@ -11414,7 +11473,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
             executable_popup(state.workspaces.as_mut().unwrap());
             state.start_pump = pump(&root).1;
             let before = state.workspace_snapshot_in(None).unwrap();
-            let (release, child) = silent(&root, program, Response::Snapshot(before.clone()));
+            let (release, child) = silent(&root, program, Response::Snapshot(before.clone()), None);
             let reply = admitted_as(Principal::Owner, &mut state, &root, None, action);
             let detail = launch_failure(reply, code);
             assert!(detail.contains("timed out"), "{detail}");
@@ -12052,35 +12111,64 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
         }
     }
 
+    fn new_workspace() -> Action {
+        Action::Workspace(WorkspaceAction::NewWorkspace {
+            name: None,
+            focus: true,
+        })
+    }
+
+    #[test]
+    fn silent_home_refuses_registration_and_picker_choice_without_committing() {
+        use super::Response::Snapshot;
+        for action in [new_workspace(), pick_tab("t1")] {
+            let (root, _, mut state, _subscriber) = subscribed_window();
+            state.start_pump = pump(&root).1;
+            let before = Snapshot(state.workspace_snapshot_in(None).unwrap());
+            let (release, _) = silent(&root, None, before.clone(), None);
+            let result = admitted_as(Principal::Owner, &mut state, &root, None, action);
+            assert!(launch_failure(result, "invalid-directory").contains("timed out"));
+            assert!(state.registry_pending.is_none());
+            assert_eq!(Snapshot(state.workspace_snapshot_in(None).unwrap()), before);
+            release.send(()).unwrap();
+        }
+    }
+
     /// Codex 8: the registry carries the principal admitted at dispatch.
     #[test]
     fn native_new_workspace_stays_native_through_the_registry() {
+        use super::Response::{Failure, Snapshot};
         let (root, inputs, mut state, _subscriber) = subscribed_window();
-        let reply = super::dispatch_as(
-            super::Incoming::Request(super::Request {
-                id: "new".into(),
-                caller: None,
-                action: Action::Workspace(WorkspaceAction::NewWorkspace {
-                    name: None,
-                    focus: true,
-                }),
-            }),
-            Principal::Native,
-            &mut state,
-            &inputs,
-            &root,
-            &root,
-            ADMISSION_GENERATION,
-        );
-        assert!(matches!(reply, Dispatched::Deferred));
-        assert!(matches!(
-            state.registry_pending,
-            Some(super::RegistryPending::Action {
-                principal: Principal::Native,
-                ..
-            })
-        ));
-        drop(state);
+        let registry = state.workspaces.as_ref().unwrap().registry().clone();
+        let existing = registry.list().unwrap();
+        state.start_pump = pump(&root).1;
+        let before = Snapshot(state.workspace_snapshot_in(None).unwrap());
+        let result = admitted_as(Principal::Native, &mut state, &root, None, new_workspace());
+        assert!(matches!(result, Dispatched::Deferred));
+        let Some(super::RegistryPending::Action {
+            stream,
+            principal: Principal::Native,
+            ..
+        }) = &mut state.registry_pending
+        else {
+            panic!()
+        };
+        let (tx, mut rx) = UnixStream::pair().unwrap();
+        *stream = Some(tx);
+        let (release, _) = silent(&root, None, before.clone(), None);
+        wait_until("registration", crate::test_support::HANG, || {
+            state.poll_registry(&inputs, &root, &root, ADMISSION_GENERATION);
+            state.registry_pending.is_none()
+        });
+        let Failure(f) = reply(&mut rx) else { panic!() };
+        assert_eq!(f.code, "invalid-directory");
+        assert!(f.detail.contains("timed out"));
+        let rows = registry.list().unwrap();
+        let new = rows.iter().find(|row| !existing.contains(row)).unwrap();
+        let suffix = format!("; registered persistent_id=ps-{}", new.id);
+        assert!(f.detail.ends_with(&suffix), "{}", f.detail);
+        assert_eq!(Snapshot(state.workspace_snapshot_in(None).unwrap()), before);
+        release.send(()).unwrap();
     }
 
     /// EON-C31: a replacement Venus inherits no focus report, and one whose
@@ -13020,6 +13108,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
 
     #[test]
     fn capacity_keeps_unconfirmed_records_and_reclaims_reused_pids() {
+        pick_after_recovery(255, "locked", false);
         for (count, state) in [
             (256, "alive"),
             (255, "alive"),
@@ -13055,7 +13144,12 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
         )
         .unwrap();
         assert!(recovered.is_empty() && !pair);
-        if state == "reused" && count == 256 {
+        let _claim = (state == "locked").then(|| {
+            let file = crate::private_file::create(&root.join("terminal-256.sock.record")).unwrap();
+            file.try_lock().unwrap();
+            file
+        });
+        if state == "locked" || state == "reused" && count == 256 {
             sessions::tests::reuse_first_pid(&root);
         }
         UNREADABLE.set(state == "unreadable");

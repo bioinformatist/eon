@@ -670,7 +670,7 @@ pub(super) fn recover_sessions(
     orbit_logs: Option<&Path>,
     deadline: Instant,
 ) -> Result<(Vec<RunningSession>, bool), String> {
-    let mut scan = Scan::Defer(None);
+    let mut scan = Scan::default();
     let candidates = discover(runtime, mode, generation, &[], deadline, &mut scan, |_| {})?;
     // A pending tab's pair is stopped, never adopted as a pane (EON-C18); a
     // committed tab's Files carries no marker and recovers as a pane.
@@ -690,7 +690,7 @@ pub(super) fn recover_sessions(
     let recovered_pair = !pairs.is_empty();
     let fixed = sessions.is_empty() && (mode == LaunchMode::Terminal || recovered_pair);
     // These starts must claim terminal-1 even while its old host finishes exiting.
-    if fixed && let Scan::Defer(Some(object)) = scan {
+    if fixed && let Some(object) = scan.first {
         cleanup_record(&runtime.join("orbit.sock.record"), object)?;
     }
     for mut pair in pairs {
@@ -708,15 +708,13 @@ pub(super) fn recover_sessions(
         .iter()
         .map(|session| session.endpoint.clone())
         .collect::<HashSet<_>>();
-    for entry in fs::read_dir(runtime).map_err(|error| {
-        format!(
-            "cannot list terminal runtime {}: {error}",
-            runtime.display()
-        )
-    })? {
+    for entry in runtime_entries(runtime)? {
         let path = entry
             .map_err(|error| format!("cannot inspect terminal runtime entry: {error}"))?
             .path();
+        if scan.pending.contains(&path) {
+            continue;
+        }
         if path.as_os_str().as_bytes().ends_with(b".sock.pending") {
             fs::remove_file(&path).map_err(|error| {
                 format!(
@@ -734,6 +732,7 @@ pub(super) fn recover_sessions(
     Ok((sessions, recovered_pair))
 }
 
+#[cfg(test)]
 pub(super) fn acquire_generation_sessions(
     root: &Path,
     mode: LaunchMode,
@@ -742,9 +741,24 @@ pub(super) fn acquire_generation_sessions(
     orbit_logs: Option<&Path>,
     deadline: Instant,
 ) -> Result<Vec<RunningSession>, String> {
-    let mut scan = Scan::Stop;
+    acquire_for_stop(root, mode, generation, owned, orbit_logs, deadline).map(|(runs, _)| runs)
+}
+
+pub(super) fn acquire_for_stop(
+    root: &Path,
+    mode: LaunchMode,
+    generation: &str,
+    owned: &[RunningSession],
+    orbit_logs: Option<&Path>,
+    deadline: Instant,
+) -> Result<(Vec<RunningSession>, usize), String> {
+    let mut scan = Scan {
+        stop: true,
+        ..Scan::default()
+    };
     let runs = discover(root, mode, generation, owned, deadline, &mut scan, |_| {})?;
-    acquire_runs(runs, orbit_logs, deadline)
+    let pending = scan.pending.len();
+    Ok((acquire_runs(runs, orbit_logs, deadline)?, pending))
 }
 
 /// Discovers untracked runs without leasing them; listing never consents to stop.
@@ -755,13 +769,15 @@ pub(super) fn untracked_runs(
     owned: &[RunningSession],
     deadline: Instant,
 ) -> Result<Vec<ManagedCandidate>, String> {
-    let mut scan = Scan::Defer(None);
+    let mut scan = Scan::default();
     discover(root, mode, generation, owned, deadline, &mut scan, |_| {})
 }
 
-enum Scan {
-    Stop,
-    Defer(Option<ObjectIdentity>),
+#[derive(Default)]
+struct Scan {
+    stop: bool,
+    first: Option<ObjectIdentity>,
+    pending: HashSet<PathBuf>,
 }
 
 /// Reconciles an ended run's tombstone by waiting for its endpoints to go,
@@ -785,12 +801,12 @@ fn reconcile_tombstone(
     let failure = |error| format!("{}: {}", tombstone.identity.session_id, wait_error(error));
     wait_endpoints_removed(&tombstone.identity, "ended terminal cleanup", deadline)
         .map_err(failure)?;
-    if let Scan::Defer(first) = scan {
+    if !scan.stop {
         if !host_exit_pending(&tombstone.identity)? {
             return cleanup_record(record_path, object);
         }
         if number == 1 {
-            *first = Some(object);
+            scan.first = Some(object);
         }
         return Ok(());
     }
@@ -798,19 +814,37 @@ fn reconcile_tombstone(
     cleanup_record(record_path, object)
 }
 
-fn check_retained_host(path: &Path, generation: &str) -> Result<(), String> {
-    if let Some(RecordSnapshot {
-        object,
-        record: ManagementRecord::Tombstone(tombstone),
-    }) = read_management_record(path)?
-    {
+// Only a busy lock on an empty private inode distinguishes a pending start
+// from a corrupt record. Leave unlocked or marked files to the decoder.
+fn locked_claim(runtime: &Path, path: &Path) -> io::Result<bool> {
+    let first = fs::symlink_metadata(path)?;
+    if first.len() != 0 || !owned(&first, Kind::File) {
+        return Ok(false);
+    }
+    validate_private_directory(runtime).map_err(io::Error::other)?;
+    #[cfg(test)]
+    tests::waiting_for_request();
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    if !matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock)) {
+        return Ok(false);
+    }
+    let (device, inode, ..) =
+        private_file::validate(&file, path, effective_uid()).map_err(io::Error::other)?;
+    Ok((first.dev(), first.ino()) == (device, inode) && file.metadata()?.len() == 0)
+}
+
+fn check_retained_host(path: &Path, generation: &str, row: RecordSnapshot) -> Result<(), String> {
+    if let ManagementRecord::Tombstone(tombstone) = row.record {
         reconcile_tombstone(
             path,
-            object,
+            row.object,
             &tombstone,
             generation,
             Instant::now(),
-            &mut Scan::Defer(None),
+            &mut Scan::default(),
         )?;
     }
     Ok(())
@@ -823,12 +857,14 @@ pub(super) fn cleanup_retained_hosts(runtime: &Path) -> Result<(), String> {
         .and_then(OsStr::to_str)
         .ok_or("invalid lifetime directory")?;
     for path in record_paths(runtime)? {
-        check_retained_host(&path, generation)?;
+        if let Some(snapshot) = read_management_record(&path)? {
+            check_retained_host(&path, generation, snapshot)?;
+        }
     }
     Ok(())
 }
 
-/// Reconciles the run from the first read if it ended during endpoint validation.
+/// Reconciles a run that ended after the scan read its Live record.
 /// Orbit publishes its tombstone before removing its endpoints (ORB-C13), so
 /// discovery needs only one fresh read.
 fn reconcile_if_ended(
@@ -865,25 +901,20 @@ fn reconcile_if_ended(
     }
 }
 
+fn runtime_entries(runtime: &Path) -> Result<fs::ReadDir, String> {
+    let shown = runtime.display();
+    fs::read_dir(runtime).map_err(|e| format!("cannot list terminal runtime {shown}: {e}"))
+}
+
 fn record_paths(runtime: &Path) -> Result<Vec<PathBuf>, String> {
-    let paths = fs::read_dir(runtime)
-        .map_err(|error| {
-            format!(
-                "cannot list terminal runtime {}: {error}",
-                runtime.display()
-            )
-        })?
-        .filter_map(|entry| match entry {
-            Ok(entry) if entry.file_name().as_bytes().ends_with(b".record") => {
-                Some(Ok(entry.path()))
-            }
-            Ok(_) => None,
-            Err(error) => Some(Err(format!(
-                "cannot inspect terminal entry in {}: {error}",
-                runtime.display()
-            ))),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
+    let mut paths = Vec::new();
+    let shown = runtime.display();
+    for entry in runtime_entries(runtime)? {
+        let file = entry.map_err(|e| format!("cannot inspect terminal entry in {shown}: {e}"))?;
+        if file.file_name().as_bytes().ends_with(b".record") {
+            paths.push(file.path());
+        }
+    }
     if paths.len() > MAX_SESSIONS + 1 {
         return Err(format!(
             "terminal runtime {} exceeds the {}-record recovery limit",
@@ -892,6 +923,51 @@ fn record_paths(runtime: &Path) -> Result<Vec<PathBuf>, String> {
         ));
     }
     Ok(paths)
+}
+
+// A failed spawn can remove its claim during the scan. Get a complete
+// listing before reconciling any run, without renewing the deadline.
+fn listed_records(
+    runtime: &Path,
+    deadline: Instant,
+    mut paths: Vec<PathBuf>,
+    scan: &mut Scan,
+    skip: impl Fn(&Path) -> bool,
+) -> Result<Vec<(PathBuf, RecordSnapshot)>, String> {
+    'list: loop {
+        paths.sort();
+        let mut records = Vec::new();
+        scan.pending.clear();
+        for path in paths {
+            if skip(&path) {
+                continue;
+            }
+            operation_timeout(deadline, "terminal recovery")?;
+            let read = match locked_claim(runtime, &path) {
+                Ok(true) => {
+                    scan.pending.insert(path.with_extension("pending"));
+                    continue;
+                }
+                Ok(false) => read_management_record(&path),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(format!(
+                    "cannot open terminal claim {}: {e}",
+                    path.display()
+                )),
+            };
+            match read {
+                Ok(Some(snapshot)) => records.push((path, snapshot)),
+                Err(error) if private_file::object(&path)?.is_some() => return Err(error),
+                _ => {
+                    operation_timeout(deadline, "terminal recovery")?;
+                    paths = record_paths(runtime)?;
+                    continue 'list;
+                }
+            }
+        }
+        operation_timeout(deadline, "terminal recovery")?;
+        return Ok(records);
+    }
 }
 
 /// As `untracked_runs`, with a hook after checking a host's liveness and before
@@ -905,22 +981,13 @@ fn discover(
     scan: &mut Scan,
     mut before_endpoint_check: impl FnMut(&LiveIdentity),
 ) -> Result<Vec<ManagedCandidate>, String> {
-    let mut paths = record_paths(runtime)?;
-    paths.sort_by(|left, right| {
-        left.as_os_str()
-            .as_bytes()
-            .cmp(right.as_os_str().as_bytes())
-    });
-
     let mut candidates = Vec::new();
     let mut numbers = HashSet::new();
-    for record_path in paths {
-        if owned.iter().any(|session| session.record == record_path) {
-            continue;
-        }
+    let skip = |path: &Path| owned.iter().any(|session| session.record == path);
+    for (record_path, snapshot) in
+        listed_records(runtime, deadline, record_paths(runtime)?, scan, skip)?
+    {
         operation_timeout(deadline, "terminal recovery")?;
-        let snapshot = read_management_record(&record_path)?
-            .ok_or_else(|| format!("terminal record {} disappeared", record_path.display()))?;
         let identity = match snapshot.record {
             ManagementRecord::Live(identity) => identity,
             ManagementRecord::Tombstone(tombstone) => {
@@ -943,15 +1010,16 @@ fn discover(
                 record_path.display()
             ));
         }
-        if recorded_process_is_dead(&identity)? {
-            retire_dead_run(&record_path, snapshot.object, &identity, None, deadline)
-                .map_err(wait_error)?;
-            continue;
-        }
-        before_endpoint_check(&identity);
-        if let Err(error) =
+        let endpoints = if recorded_process_is_dead(&identity)? {
+            Err(format!(
+                "ended terminal record {} changed before cleanup",
+                record_path.display()
+            ))
+        } else {
+            before_endpoint_check(&identity);
             validate_management_identity(&identity, component_generation, None, true)
-        {
+        };
+        if let Err(error) = endpoints {
             if reconcile_if_ended(
                 &record_path,
                 snapshot.object,
@@ -2494,25 +2562,31 @@ impl FailedStarts {
         self.admit(owned.len())?;
         let runtime = socket.parent().ok_or("terminal socket has no parent")?;
         validate_private_directory(runtime)?;
+        // Orbit can leave only the old Files marker behind if publishing its tombstone fails.
+        if !launch_holds_number(socket).map_err(|e| e.to_string())? {
+            settle_pending_pair(socket)?;
+        }
+        let deadline = Instant::now() + SESSION_CLEANUP_TIMEOUT;
         let paths = record_paths(runtime)?;
         if paths.len() < MAX_SESSIONS {
             return Ok(());
         }
         // A retained host may have exited while Files was open. Only the
         // owner of a tracked run or failed start may consume its result.
-        for path in paths {
-            if owned.iter().any(|session| session.record == path)
+        let skip = |path: &Path| {
+            owned.iter().any(|session| session.record == path)
                 || self.0.iter().any(|start| start.claim.path == path)
-            {
-                continue;
-            }
-            check_retained_host(&path, generation)?;
+        };
+        for (path, snapshot) in
+            listed_records(runtime, deadline, paths, &mut Scan::default(), skip)?
+        {
+            check_retained_host(&path, generation, snapshot)?;
         }
         Ok(())
     }
 
-    /// Whether a retained child is still unreaped; only those keep the
-    /// supervisor alive and hold Stop (EON-C15).
+    /// Pending spawns and unreaped retained children keep the supervisor
+    /// alive and hold Stop (EON-C15).
     pub(super) fn running(&self) -> bool {
         !self.1.is_empty() || self.0.iter().any(|start| !start.exited)
     }
@@ -2738,7 +2812,7 @@ pub(super) fn start_orbit(
                 let _ = cancel.send(claim);
                 return Err(StartFailure {
                     detail: format!(
-                        "terminal start timed out waiting for the working directory; Eon keeps {session_id}'s number until cleanup; command may have run; retry only if replaying it is safe"
+                        "terminal start timed out waiting for the working directory; cleanup is unconfirmed; Eon keeps {session_id}'s number until cleanup; command may have run; retry only if replaying it is safe"
                     ),
                     orbit_spawned: true,
                 });
@@ -4478,6 +4552,15 @@ pub(crate) mod tests {
     }
 
     impl UntrackedHost {
+        fn exit_in_order(&mut self) {
+            publish_record(self, &tombstone_of(&self.identity));
+            fs::remove_file(&self.management).unwrap();
+            fs::remove_file(&self.endpoint).unwrap();
+            if let Some(child) = &mut self.child {
+                end_unreaped(child);
+            }
+        }
+
         fn discover(
             &mut self,
             timeout: Duration,
@@ -4491,7 +4574,7 @@ pub(crate) mod tests {
                 "g1-00000000000000000000000000000001",
                 &[],
                 Instant::now() + timeout,
-                &mut super::Scan::Defer(None),
+                &mut super::Scan::default(),
                 |identity| {
                     checks += 1;
                     assert_eq!(identity, &self.identity);
@@ -4682,14 +4765,129 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn expired_owned_only_listing_is_refused() {
+        let root = TempDir::private();
+        let paths = vec![root.join("orbit.sock.record")];
+        let mut scan = super::Scan::default();
+        let result = super::listed_records(&root, Instant::now(), paths, &mut scan, |_| true);
+        assert!(result.err().unwrap().contains("exceeded its deadline"));
+    }
+
+    #[test]
+    fn stop_reconciles_a_later_run_that_ended_during_discovery() {
+        let mut host = untracked_host(true);
+        let root = host.root.clone();
+        let (_listener, first) = bind_live_run(&root, 1, "run-first", std::process::id());
+        let mut scan = super::Scan {
+            stop: true,
+            ..Default::default()
+        };
+        let runs = super::discover(
+            &root,
+            super::LaunchMode::Workspace,
+            TEST_GENERATION,
+            &[],
+            Instant::now() + HANG,
+            &mut scan,
+            |identity| {
+                assert_eq!(identity, &first.identity);
+                host.exit_in_order();
+            },
+        )
+        .unwrap();
+        assert!(matches!(&runs[..], [run] if run.identity == first.identity));
+        assert!(!host.record.exists());
+    }
+
+    #[test]
+    fn reuse_clears_an_orphaned_pair_marker() {
+        let root = TempDir::private();
+        let endpoint = root.join("terminal-2.sock");
+        super::mark_pending_pair(&endpoint).unwrap();
+        let (starts, g) = (super::FailedStarts::default(), TEST_GENERATION);
+        starts.prepare_claim(&endpoint, g, &[]).unwrap();
+        assert!(!super::pending_pair_marker(&endpoint).exists());
+    }
+
+    #[test]
+    fn a_vanished_claim_restarts_stop_and_capacity_discovery() {
+        use super::{FailedStarts, LaunchMode::Workspace, ReadyClaim, acquire_for_stop};
+        let mut failures = Vec::new();
+        for full in [false, true] {
+            let root = TempDir::private();
+            let parent = full.then(|| held_records(&root, 255));
+            for replace in [false, true] {
+                let claim = ReadyClaim::create(&root.join("vanishing.sock.record")).unwrap();
+                claim.file.try_lock().unwrap();
+                let fresh = root.join("new.sock.record");
+                let finish = move || {
+                    claim.file.unlock().unwrap();
+                    claim.remove_empty().unwrap();
+                    if replace {
+                        super::private_file::create(&fresh).unwrap();
+                    }
+                };
+                WAIT_HOOK.with(|h| *h.borrow_mut() = Some(Box::new(finish)));
+                let g = TEST_GENERATION;
+                let result = if full {
+                    FailedStarts::default().prepare_claim(&root.join("next.sock"), g, &[])
+                } else {
+                    acquire_for_stop(&root, Workspace, g, &[], None, Instant::now() + HANG)
+                        .map(drop)
+                };
+                match &result {
+                    Ok(()) if !replace => (),
+                    Err(e) if replace && e.contains("invalid terminal record") => (),
+                    _ => failures.push((full, replace, result)),
+                }
+            }
+            parent.into_iter().for_each(release_host);
+        }
+        assert!(failures.is_empty(), "{failures:?}");
+    }
+
+    #[test]
+    fn stop_finds_ready_published_after_recovery_skipped_its_claim() {
+        let root = TempDir::private();
+        let run = leased_orbit(&root, "exec sleep 300");
+        let ready = root.join("ready");
+        fs::rename(&run.record, &ready).unwrap();
+        let claim = super::ReadyClaim::create(&run.record).unwrap();
+        claim.file.try_lock().unwrap();
+        let (mode, g) = (super::LaunchMode::Workspace, TEST_GENERATION);
+        let until = Instant::now() + HANG;
+        let (runs, pair) = super::recover_sessions(&root, mode, g, None, until).unwrap();
+        assert!(runs.is_empty() && !pair && claim.exact_path_is_empty().unwrap());
+        fs::rename(ready, &run.record).unwrap();
+        release_lease(run);
+        let (mut runs, n) = super::acquire_for_stop(&root, mode, g, &[], None, until).unwrap();
+        assert_eq!(n, 0);
+        let stopped = stop_managed_sessions(&mut runs, HANG).unwrap();
+        assert_eq!(stopped, ["terminal-1"]);
+    }
+
+    #[test]
     fn workspace_recovery_leaves_a_live_host_for_the_next_generation_stop() {
         use super::LaunchMode::{Terminal, Workspace};
         for mode in [Terminal, Workspace] {
             let root = TempDir::private();
             let (parent, host) = paused_host(&root);
+            let claim = super::ReadyClaim::create(&root.join("terminal-2.sock.record")).unwrap();
+            claim.file.try_lock().unwrap();
+            let endpoint = root.join("terminal-2.sock");
+            super::mark_pending_pair(&endpoint).unwrap();
             let deadline = Instant::now() + HANG;
             let (sessions, pair) =
                 super::recover_sessions(&root, mode, TEST_GENERATION, None, deadline).unwrap();
+            let marker = super::pending_pair_marker(&endpoint);
+            assert!(marker.exists());
+            let g = TEST_GENERATION;
+            let starts = super::FailedStarts::default();
+            starts.prepare_claim(&endpoint, g, &sessions).unwrap();
+            assert!(marker.exists());
+            claim.file.unlock().unwrap();
+            claim.remove_empty().unwrap();
+            assert!(!marker.exists());
             assert!(sessions.is_empty() && !pair);
             if mode == Terminal {
                 let claim = super::ReadyClaim::create(&host.record).unwrap();
@@ -4697,7 +4895,6 @@ pub(crate) mod tests {
                 release_host(parent);
                 continue;
             }
-            let g = TEST_GENERATION;
             let stop = |t| super::acquire_generation_sessions(&root, mode, g, &sessions, None, t);
             let error = stop(Instant::now() + Duration::from_secs(1)).err().unwrap();
             assert!(error.contains("process reaping exceeded"), "{error}");
@@ -4857,14 +5054,7 @@ pub(crate) mod tests {
     fn discovery_reconciles_a_host_that_exits_in_order_before_its_endpoint_check() {
         for own_child in [true, false] {
             let mut host = untracked_host(own_child);
-            let result = host.discover(Duration::from_secs(5), |host| {
-                publish_record(host, &tombstone_of(&host.identity));
-                fs::remove_file(&host.management).unwrap();
-                fs::remove_file(&host.endpoint).unwrap();
-                if let Some(child) = &mut host.child {
-                    end_unreaped(child);
-                }
-            });
+            let result = host.discover(Duration::from_secs(5), UntrackedHost::exit_in_order);
             assert!(result.unwrap().is_empty());
             assert_eq!(host.record.exists(), !own_child);
             if own_child {
@@ -4959,7 +5149,7 @@ pub(crate) mod tests {
                 "g1-00000000000000000000000000000001",
                 &[],
                 Instant::now() + Duration::from_secs(5),
-                &mut super::Scan::Defer(None),
+                &mut super::Scan::default(),
                 |_| panic!("a v10 record reached its endpoint check"),
             )
             .err()
@@ -5980,7 +6170,7 @@ pub(crate) mod tests {
             g,
             &[],
             t,
-            &mut super::Scan::Defer(None),
+            &mut super::Scan::default(),
             |_| panic!("unpublished start reached endpoint check"),
         )
         .map(|runs| runs.len())
