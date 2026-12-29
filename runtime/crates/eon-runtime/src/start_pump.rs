@@ -211,7 +211,7 @@ impl StartPump {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{Capture, HELD_LIMIT, StartPump, bench_trace};
     use crate::{
         control::{Incoming, failure},
@@ -225,10 +225,57 @@ mod tests {
         io::{Read, Write},
         os::unix::net::{UnixListener, UnixStream},
         path::Path,
+        sync::mpsc,
+        thread,
         time::{Duration, Instant},
     };
 
-    fn pump(root: &Path) -> (UnixListener, StartPump) {
+    type Stall = Box<dyn FnOnce() -> (&'static str, mpsc::Sender<Option<u32>>) + Send>;
+    thread_local! {
+        static SILENT: std::cell::RefCell<Option<(bool, Stall)>> = const { std::cell::RefCell::new(None) };
+        pub(crate) static ANSWERED: std::sync::Arc<std::sync::atomic::AtomicBool> = Default::default();
+        pub(crate) static START: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+        pub(crate) static EXPECTED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(crate) fn launch_start(now: Instant, seconds: u64) -> Instant {
+        let start = START.take().unwrap_or(now);
+        EXPECTED.set(Some(start + Duration::from_secs(seconds)));
+        start
+    }
+
+    pub(crate) fn stall(spawn: bool) -> Option<Stall> {
+        let hook = SILENT.with_borrow_mut(|slot| slot.take_if(|(stage, _)| *stage == spawn));
+        hook.map(|(_, stall)| stall)
+    }
+
+    pub(crate) fn silent(
+        root: &Path,
+        program: Option<&'static str>,
+        expected: Response,
+    ) -> (mpsc::Sender<()>, mpsc::Receiver<Option<u32>>) {
+        let (finished, child) = mpsc::channel();
+        let (release, blocked) = mpsc::channel();
+        let owner = thread::current().id();
+        let root = root.to_owned();
+        let answered = ANSWERED.with(Clone::clone);
+        let hook = move || {
+            assert_ne!(thread::current().id(), owner, "cwd blocks the supervisor");
+            if program == Some("cat") {
+                // A marked claim forbids local rollback, as if Orbit won publication.
+                std::fs::write(root.join("terminal-2.sock.record"), b"1").unwrap();
+            }
+            let mut query = send(&root, "inspect", None, WorkspaceAction::Inspect);
+            assert_eq!(reply(&mut query), expected);
+            answered.store(true, std::sync::atomic::Ordering::Release);
+            blocked.recv().unwrap();
+            (program.unwrap_or_default(), finished)
+        };
+        SILENT.set(Some((program.is_some(), Box::new(hook))));
+        (release, child)
+    }
+
+    pub(crate) fn pump(root: &Path) -> (UnixListener, StartPump) {
         let listener = UnixListener::bind(root.join("eon.sock")).unwrap();
         listener.set_nonblocking(true).unwrap();
         let pump = StartPump {

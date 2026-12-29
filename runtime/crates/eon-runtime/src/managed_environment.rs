@@ -2601,10 +2601,84 @@ fn read_user_manager(child: Child, timeout: Duration) -> Result<String, String> 
 
 /// How long the folders of PATH may take to answer. All of them need well under a millisecond on a
 /// healthy machine. The rest is for a disk that is busy at login.
-const PATH_LOOK: Duration = Duration::from_secs(2);
+pub(super) const PATH_LOOK: Duration = Duration::from_secs(2);
 /// How many folders are asked at once. On a network drive without its server a look never ends and
 /// keeps its thread, and the person's limit of tasks must leave room for the terminals.
 const PATH_LOOKS: usize = 16;
+
+// A full batch of silent PATH folders must still leave room to start a terminal.
+const PATH_WORKERS: usize = PATH_LOOKS + 1;
+
+pub(super) struct PathSlot(&'static AtomicUsize);
+
+impl PathSlot {
+    fn take(active: &'static AtomicUsize) -> io::Result<Self> {
+        let slot = Self(active);
+        if active.fetch_add(1, Ordering::Relaxed) >= PATH_WORKERS {
+            return Err(io::Error::other("all directory workers are busy"));
+        }
+        Ok(slot)
+    }
+
+    /// Transfer the slot with the answer so the next step can start immediately.
+    /// A late sender retains both until it has dealt with the abandoned result.
+    pub(super) fn deliver<T>(
+        self,
+        send: mpsc::SyncSender<(T, Self)>,
+        deadline: Instant,
+        result: T,
+    ) -> Result<(), (T, Self)> {
+        if Instant::now() >= deadline {
+            return Err((result, self));
+        }
+        send.send((result, self)).map_err(|error| error.0)
+    }
+}
+
+impl Drop for PathSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A stuck filesystem call keeps its slot, even after its caller has given up.
+pub(super) fn path_worker(job: impl FnOnce(PathSlot) + Send + 'static) -> io::Result<()> {
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    let slot = PathSlot::take(&ACTIVE)?;
+    thread::Builder::new()
+        .name("path-look".into())
+        .spawn(move || job(slot))?;
+    Ok(())
+}
+
+/// Rendezvous only while the caller still accepts ownership. A late sender keeps its result.
+pub(super) fn receive_until<T>(
+    receive: mpsc::Receiver<(T, PathSlot)>,
+    deadline: Instant,
+    wait: &mut dyn FnMut(Instant),
+) -> Option<T> {
+    let now = Instant::now;
+    #[cfg(test)]
+    let now = || {
+        if crate::start_pump::tests::ANSWERED.with(|done| done.swap(false, Ordering::Acquire)) {
+            let expected = crate::start_pump::tests::EXPECTED.take().unwrap();
+            assert_eq!(deadline, expected, "launch deadline changed");
+            expected
+        } else {
+            now()
+        }
+    };
+    while now() < deadline {
+        match receive.try_recv() {
+            Ok((result, _slot)) => return Some(result),
+            Err(mpsc::TryRecvError::Disconnected) => break,
+            Err(mpsc::TryRecvError::Empty) => {
+                wait(deadline.min(Instant::now() + Duration::from_millis(1)));
+            }
+        }
+    }
+    None
+}
 
 /// The answer of `session_path` for the whole life of a supervisor.
 static WINDOW_PATH: OnceLock<Result<OsString, String>> = OnceLock::new();
@@ -3273,7 +3347,7 @@ fn managed_path(
     let active = move || active() || (silent && tests::PARKED.get().is_none());
     for _ in 0..folders.len().min(PATH_LOOKS) {
         let (folders, next, sender) = (folders.clone(), next.clone(), sender.clone());
-        let look = move || {
+        let look = move |_slot| {
             while active()
                 && let Some(folder) = folders.get(next.fetch_add(1, Ordering::Relaxed))
             {
@@ -3282,7 +3356,7 @@ fn managed_path(
                 let _ = sender.send((folder.clone(), answer, ended));
             }
         };
-        let _started = thread::Builder::new().name("path-look".into()).spawn(look);
+        let _started = path_worker(look);
         #[cfg(test)]
         if silent && _started.is_ok() {
             static STARTS: AtomicUsize = AtomicUsize::new(0);
@@ -3344,6 +3418,21 @@ mod tests {
                 thread::park();
             }
         }
+    }
+
+    #[test]
+    fn an_abandoned_lookup_holds_its_slot_until_return() {
+        use super::{AtomicUsize, PATH_LOOKS, PathSlot};
+        static ACTIVE: AtomicUsize = AtomicUsize::new(PATH_LOOKS);
+        let last = PathSlot::take(&ACTIVE).unwrap();
+        let (send, delivered) = mpsc::sync_channel(1);
+        let Err((42, last)) = last.deliver(send, Instant::now(), 42) else {
+            panic!("an expired result reached the caller");
+        };
+        assert!(delivered.try_recv().is_err());
+        assert!(PathSlot::take(&ACTIVE).is_err());
+        drop(last);
+        assert!(PathSlot::take(&ACTIVE).is_ok());
     }
 
     #[test]

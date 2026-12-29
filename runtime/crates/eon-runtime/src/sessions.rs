@@ -34,7 +34,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Arc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -148,12 +148,7 @@ impl ReadyClaim {
                 self.path.display()
             ));
         }
-        fs::remove_file(&self.path).map_err(|error| {
-            format!(
-                "cannot remove terminal Ready claim {}: {error}",
-                self.path.display()
-            )
-        })
+        cleanup_record_with(&self.path, self.object, true, || {})
     }
 }
 
@@ -2431,15 +2426,41 @@ pub(super) struct FailedStart {
     exited: bool,
 }
 
+/// A late child was reaped (None) or still needs tracking (Some). Err means spawn failed.
+type LateSpawn = Result<Option<FailedStart>, String>;
+
 /// Failed starts stay outside workspace topology but retain their exact child and claim.
 #[derive(Default)]
-pub(super) struct FailedStarts(Vec<FailedStart>);
+pub(super) struct FailedStarts(Vec<FailedStart>, Vec<mpsc::Receiver<LateSpawn>>);
 
 impl FailedStarts {
+    #[cfg(test)]
+    pub(super) fn check_late_cleanup(
+        &mut self,
+        pid: Option<u32>,
+        marked: bool,
+        log: &DiagnosticLog,
+    ) {
+        assert!(self.running());
+        self.reap(log);
+        assert_eq!(self.running(), marked);
+        if marked {
+            let start = &mut self.0[0];
+            assert_eq!(Some(start.child.id()), pid);
+            assert!(launch_holds_number(&start.socket).unwrap());
+            tests::end_unreaped(&mut start.child);
+            self.reap(log);
+        }
+        assert!(!self.running() && self.is_empty());
+        if let Some(pid) = pid {
+            assert!(platform::process(pid).unwrap().is_none());
+        }
+    }
+
     /// Retains `child` as a failed start whose Ready claim is `record`.
     #[cfg(test)]
     pub(super) fn retained(child: Child, record: &Path) -> Self {
-        Self(vec![FailedStart {
+        let start = FailedStart {
             child,
             claim: ReadyClaim::create(record).unwrap(),
             terminal: "terminal-1".into(),
@@ -2447,17 +2468,18 @@ impl FailedStarts {
             generation: "g1-00000000000000000000000000000001".into(),
             socket: record.with_extension(""),
             exited: false,
-        }])
+        };
+        Self(vec![start], vec![])
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.0.is_empty() && self.1.is_empty()
     }
 
     /// Refuses a start once the window's `tracked` terminals and its retained
     /// starts reach its terminal limit, so Stop's discovery reads every record.
-    fn admit(&self, tracked: usize) -> Result<(), String> {
-        let retained = self.0.len();
+    pub(super) fn admit(&self, tracked: usize) -> Result<(), String> {
+        let retained = self.0.len() + self.1.len();
         (tracked + retained < MAX_SESSIONS).then_some(()).ok_or_else(|| {
             format!("capacity: the window holds {tracked} terminals and {retained} retained failed starts, its {MAX_SESSIONS}-terminal limit; command was not started")
         })
@@ -2492,7 +2514,7 @@ impl FailedStarts {
     /// Whether a retained child is still unreaped; only those keep the
     /// supervisor alive and hold Stop (EON-C15).
     pub(super) fn running(&self) -> bool {
-        self.0.iter().any(|start| !start.exited)
+        !self.1.is_empty() || self.0.iter().any(|start| !start.exited)
     }
 
     pub(super) fn finish(&mut self, deadline: Instant, log: &DiagnosticLog) -> Result<(), String> {
@@ -2511,6 +2533,17 @@ impl FailedStarts {
     /// Reaps exited children, then retries removing each reaped launch's own
     /// residue, keeping the start (and so its terminal number) until it is gone.
     pub(super) fn reap(&mut self, log: &DiagnosticLog) {
+        self.1.retain(|pending| match pending.try_recv() {
+            Ok(start) => {
+                match start {
+                    Ok(start) => self.0.extend(start),
+                    Err(error) => log.note(&error),
+                }
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => true,
+            Err(mpsc::TryRecvError::Disconnected) => false,
+        });
         self.0.retain_mut(|start| {
             if !start.exited {
                 match start.child.try_wait() {
@@ -2620,9 +2653,98 @@ pub(super) fn start_orbit(
         };
         format!("{error}; command was not started by this request{tail}")
     })?;
-    let spawned = orbit_command.spawn();
-    // Only Orbit should retain the log's open file description and liveness lock.
-    drop(orbit_command);
+    let (send, receive) = mpsc::sync_channel(0);
+    let (cancel, cancelled) = mpsc::channel::<ReadyClaim>();
+    let (retain, pending) = mpsc::channel();
+    let (terminal, generation, endpoint, run) = (
+        session_id.to_owned(),
+        component_generation.to_owned(),
+        socket.to_owned(),
+        run_id.clone(),
+    );
+    #[cfg(test)]
+    let stall = crate::start_pump::tests::stall(true);
+    let spawn = move |slot: managed_environment::PathSlot| {
+        #[cfg(test)]
+        let finished = stall.map(|stall| {
+            let (program, finished) = stall();
+            orbit_command = Command::new(program);
+            orbit_command.stdin(Stdio::piped());
+            finished
+        });
+        let spawned = if Instant::now() < deadline {
+            orbit_command.spawn()
+        } else {
+            Err(std::io::ErrorKind::TimedOut.into())
+        };
+        #[cfg(test)]
+        if let Some(tx) = &finished {
+            tx.send(spawned.as_ref().ok().map(Child::id)).unwrap();
+        }
+        // Only Orbit should retain the log's open file description and liveness lock.
+        drop(orbit_command);
+        // The zero-capacity channel transfers the Child only to a still-waiting caller.
+        if let Err((result, _slot)) = slot.deliver(send, deadline, spawned) {
+            let claim = cancelled.recv().expect("timed-out launch keeps its claim");
+            let mut child = match result {
+                Ok(child) => child,
+                Err(error) => {
+                    let detail = match claim.remove_empty() {
+                        Ok(()) => format!("{terminal} failed to start after timeout: {error}"),
+                        Err(cleanup) => {
+                            format!("{terminal} failed to start after timeout: {error}; {cleanup}")
+                        }
+                    };
+                    let _ = retain.send(Err(detail));
+                    return;
+                }
+            };
+            if rollback_unleased_orbit(
+                &mut child,
+                &claim,
+                (&run, &generation, &endpoint),
+                SESSION_CLEANUP_TIMEOUT,
+                &mut sleep_until,
+            )
+            .is_err()
+            {
+                let _ = retain.send(Ok(Some(FailedStart {
+                    child,
+                    claim,
+                    terminal,
+                    run_id: run,
+                    generation,
+                    socket: endpoint,
+                    exited: false,
+                })));
+            } else {
+                let _ = retain.send(Ok(None));
+            }
+        }
+    };
+    let worker = if Instant::now() < deadline {
+        managed_environment::path_worker(spawn)
+    } else {
+        Err(std::io::ErrorKind::TimedOut.into())
+    };
+    let spawned = match worker {
+        Err(error) => Err(error),
+        Ok(()) => match managed_environment::receive_until(receive, deadline, wait) {
+            Some(result) => result,
+            None => {
+                // Prevent a child still in chdir from publishing Ready after refusal.
+                let _ = claim.lock_for_rollback(Instant::now(), &mut |_| {});
+                failed_starts.1.push(pending);
+                let _ = cancel.send(claim);
+                return Err(StartFailure {
+                    detail: format!(
+                        "terminal start timed out waiting for the working directory; Eon keeps {session_id}'s number until cleanup; command may have run; retry only if replaying it is safe"
+                    ),
+                    orbit_spawned: true,
+                });
+            }
+        },
+    };
     let mut orbit = match spawned {
         Ok(orbit) => orbit,
         Err(error) => {
@@ -4474,7 +4596,7 @@ pub(crate) mod tests {
         assert!(validate(&lease).is_ok());
     }
 
-    fn end_unreaped(child: &mut Child) {
+    pub(super) fn end_unreaped(child: &mut Child) {
         child.kill().unwrap();
         loop {
             match rustix::process::waitid(
@@ -5835,7 +5957,7 @@ pub(crate) mod tests {
         if !locked {
             fs::remove_file(&record).unwrap();
         }
-        (super::FailedStarts(vec![start]), input, pid, hold)
+        (super::FailedStarts(vec![start], vec![]), input, pid, hold)
     }
 
     fn wait_reaped(failed: &mut super::FailedStarts, log: &DiagnosticLog) {
@@ -5969,7 +6091,7 @@ pub(crate) mod tests {
             let mut start = published_start(&root, orbit, false, |id| edit(id, began));
             // A running process is treated as reaped elsewhere (`ECHILD`).
             start.exited = running;
-            let mut failed = super::FailedStarts(vec![start]);
+            let mut failed = super::FailedStarts(vec![start], vec![]);
             let record = root.join("terminal-5.sock.record");
             wait_reaped(&mut failed, &log);
             failed.reap(&log);
@@ -6013,7 +6135,7 @@ pub(crate) mod tests {
         };
         let reaped = super::reap_untracked_child(&id, Instant::now() + SESSION_CLEANUP_TIMEOUT);
         assert!(matches!(reaped, Ok(Some(ProcessOutcome::ExitCode(0)))));
-        let mut failed = super::FailedStarts(vec![start]);
+        let mut failed = super::FailedStarts(vec![start], vec![]);
         failed.reap(&log);
         assert!(failed.is_empty() && !failed.running() && !record.exists());
     }
@@ -6044,7 +6166,7 @@ pub(crate) mod tests {
         fs::rename(&presentation, root.join("original.sock")).unwrap();
         drop(UnixListener::bind(&presentation).unwrap());
         fs::remove_file(root.join("original.sock")).unwrap();
-        let mut failed = super::FailedStarts(vec![start]);
+        let mut failed = super::FailedStarts(vec![start], vec![]);
         failed.reap(&log);
         assert!(failed.is_empty() && !record.exists() && presentation.exists());
         assert!(super::launch_holds_number(&presentation).unwrap());
@@ -6055,7 +6177,7 @@ pub(crate) mod tests {
         reaped(&mut start);
         // An unreadable record keeps the start until it is readable again.
         fs::set_permissions(&record, fs::Permissions::from_mode(0o644)).unwrap();
-        let mut failed = super::FailedStarts(vec![start]);
+        let mut failed = super::FailedStarts(vec![start], vec![]);
         assert!(failed.admit(super::MAX_SESSIONS - 2).is_ok());
         let capacity = failed.admit(super::MAX_SESSIONS - 1).unwrap_err();
         assert!(capacity.starts_with("capacity:"), "{capacity}");
@@ -6087,7 +6209,8 @@ pub(crate) mod tests {
                 &mut |_| {},
             );
             assert!(rb.is_err());
-            let mut failed = super::FailedStarts(vec![failed_start(child, claim, &root, "marked")]);
+            let mut failed =
+                super::FailedStarts(vec![failed_start(child, claim, &root, "marked")], vec![]);
             failed.reap(&log);
             assert!(failed.running() && record.exists());
             drop(input);
@@ -6115,7 +6238,7 @@ pub(crate) mod tests {
         wait_until("not a zombie", SESSION_CLEANUP_TIMEOUT, ended);
         let mut start = published_start(&root, zombie, false, |id| id.run_id = "run-other".into());
         start.exited = true;
-        let mut failed = super::FailedStarts(vec![start]);
+        let mut failed = super::FailedStarts(vec![start], vec![]);
         failed.reap(&log);
         assert!(
             ended(),
@@ -6164,7 +6287,8 @@ pub(crate) mod tests {
                 assert!(rollback.is_err() && record.exists(), "{rollback:?}");
                 continue;
             }
-            let mut failed = super::FailedStarts(vec![failed_start(orbit, claim, &root, "marked")]);
+            let mut failed =
+                super::FailedStarts(vec![failed_start(orbit, claim, &root, "marked")], vec![]);
             let log = DiagnosticLog::open_in(Ok(root.join("logs")), "g1-test", "eon");
             failed.reap(&log);
             assert!(failed.is_empty(), "an exited start stayed retained");

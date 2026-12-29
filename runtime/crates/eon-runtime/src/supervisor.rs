@@ -3107,6 +3107,8 @@ fn reap_finished_sessions_at(
             Ok(finished) => finished,
         };
         if let Some(code) = finished {
+            let capture = capture_reads(state, inputs, None);
+            state.start_pump.arm(capture);
             let session = state.sessions.remove(index);
             state.log.record(&session_end_line(&session, code));
             let venus = state.presentation_name();
@@ -3142,6 +3144,7 @@ fn reap_finished_sessions_at(
                     &state.log,
                 );
             }
+            state.start_pump.disarm();
             if state.initial_child.finish(&session.id) {
                 state.initial_status = Some(code);
             }
@@ -3942,6 +3945,27 @@ fn apply_session_operation(
     venus: Option<AttachName>,
 ) -> Result<(), String> {
     let (session, directory, command, tab) = match operation {
+        SessionOperation::CheckDirectory(path) => {
+            let start = Instant::now();
+            #[cfg(test)]
+            let start = crate::start_pump::tests::launch_start(start, 2);
+            let deadline = start + managed_environment::PATH_LOOK;
+            let (send, receive) = std::sync::mpsc::sync_channel(0);
+            #[cfg(test)]
+            let stall = crate::start_pump::tests::stall(false);
+            managed_environment::path_worker(move |slot| {
+                #[cfg(test)]
+                if let Some(stall) = stall {
+                    stall();
+                }
+                let _ = slot.deliver(send, deadline, workspace::check_directory(&path));
+            })
+            .map_err(|error| format!("cannot check launch directory: {error}"))?;
+            return managed_environment::receive_until(receive, deadline, &mut |until| {
+                start_pump.wait(until)
+            })
+            .ok_or("checking the launch directory timed out")?;
+        }
         SessionOperation::Start {
             session,
             directory,
@@ -4057,6 +4081,9 @@ fn apply_session_operation(
     } else {
         &child
     };
+    let start = Instant::now();
+    #[cfg(test)]
+    let start = crate::start_pump::tests::launch_start(start, 15);
     let started = start_orbit(
         inputs,
         config,
@@ -4068,7 +4095,7 @@ fn apply_session_operation(
         true,
         tab.as_deref(),
         log,
-        Instant::now() + TERMINAL_START_TIMEOUT,
+        start + TERMINAL_START_TIMEOUT,
         failed_starts,
         &mut |until| start_pump.wait(until),
     );
@@ -11319,6 +11346,99 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
             runtime.attach.reason
         );
         drop((state, peer));
+    }
+
+    #[test]
+    fn expired_preparation_keeps_the_first_command() {
+        use crate::workspace::tests::{catalog, prepared};
+        let root = TempDir::private();
+        let dir = root.clone();
+        let set =
+            WorkspaceSet::pending(dir, "/".into(), None, catalog(), prepared, |_| Ok(())).unwrap();
+        let mut state = admission_state(&root, Some(set), vec![]);
+        let initial = super::InitialPane::pending(vec!["true".into()]);
+        state.initial_child = initial.clone();
+        crate::start_pump::tests::START.set(Some(Instant::now() - Duration::from_secs(16)));
+        let action = Action::Workspace(WorkspaceAction::SetTabDirectory {
+            tab: "t1".into(),
+            directory: b"/".to_vec(),
+        });
+        let reply = admitted_as(Principal::Owner, &mut state, &root, None, action);
+        assert_eq!(state.initial_child, initial);
+        assert!(state.failed_starts.is_empty());
+        let detail = launch_failure(reply, "terminal-start");
+        assert!(detail.contains("command was not started"), "{detail}");
+    }
+
+    fn launch_failure(reply: Dispatched, code: &str) -> String {
+        use eon_workspace_protocol::v52::Response::Failure;
+        let Dispatched::Reply(super::ControlResponse::Workspace(Failure(error)), _) = reply else {
+            panic!("expected refusal")
+        };
+        assert_eq!(error.code, code);
+        error.detail
+    }
+
+    #[test]
+    fn late_files_start_retires_the_pending_marker() {
+        let tab = Action::Workspace(WorkspaceAction::CreateTab);
+        silent_launch_cases(
+            ["true", "", "cat"].map(|program| (tab.clone(), Some(program), "popup-start")),
+        );
+    }
+
+    #[test]
+    fn silent_launch_directory_serves_inspect_then_refuses() {
+        use crate::workspace::tests::{invoke, new_pane};
+        let tab = Action::LaunchTab {
+            directory: b"/".to_vec(),
+            argv: vec![],
+            focus: false,
+        };
+        silent_launch_cases([
+            (tab.clone(), None, "invalid-directory"),
+            (tab, Some("true"), "terminal-start"),
+            (new_pane(false), Some("cat"), "terminal-start"),
+            (invoke("t1", "git"), Some(""), "popup-start"),
+        ]);
+    }
+
+    fn silent_launch_cases<const N: usize>(cases: [(Action, Option<&'static str>, &str); N]) {
+        use crate::start_pump::tests::{pump, silent};
+        use crate::workspace::tests::executable_popup;
+        use eon_workspace_protocol::v52::Response;
+        for (action, program, code) in cases {
+            let pending = matches!(action, Action::Workspace(WorkspaceAction::CreateTab));
+            let root = TempDir::new();
+            let (mut state, _peer, _) = leased_window(&root);
+            executable_popup(state.workspaces.as_mut().unwrap());
+            state.start_pump = pump(&root).1;
+            let before = state.workspace_snapshot_in(None).unwrap();
+            let (release, child) = silent(&root, program, Response::Snapshot(before.clone()));
+            let reply = admitted_as(Principal::Owner, &mut state, &root, None, action);
+            let detail = launch_failure(reply, code);
+            assert!(detail.contains("timed out"), "{detail}");
+            assert_eq!(state.workspace_snapshot_in(None).unwrap(), before);
+            let endpoint = crate::workspace::terminal_endpoint(&root, 2);
+            let marker = sessions::pending_pair_marker(&endpoint);
+            assert_eq!(marker.exists(), pending);
+            assert_eq!(state.failed_starts.running(), program.is_some());
+            let held = sessions::launch_holds_number(&endpoint).unwrap();
+            assert_eq!(held, program.is_some());
+            release.send(()).unwrap();
+            if let Some(program) = program {
+                let pid = child.recv().unwrap();
+                assert_eq!(pid.is_some(), !program.is_empty());
+                // The worker drops the sender after returning the result to FailedStarts.
+                assert!(child.recv().is_err());
+                assert_eq!(marker.exists(), pending && program == "cat");
+                state
+                    .failed_starts
+                    .check_late_cleanup(pid, program == "cat", &state.log);
+                assert!(!sessions::launch_holds_number(&endpoint).unwrap());
+                assert!(!marker.exists(), "late start left the pending pair marker");
+            }
+        }
     }
 
     /// A Stop in the operation makes the state before it wrong to answer from.

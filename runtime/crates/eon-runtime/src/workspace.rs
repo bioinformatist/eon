@@ -66,6 +66,7 @@ type Operate<'a> = &'a mut dyn FnMut(SessionOperation) -> Result<(), String>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SessionOperation {
+    CheckDirectory(PathBuf),
     Start {
         session: Session,
         directory: PathBuf,
@@ -668,7 +669,7 @@ impl WorkspaceSet {
         caller: Option<&str>,
         action: Action,
         prepare: impl FnMut(&PopupCommand, &Path) -> Result<PreparedCommand, String>,
-        operate: impl FnMut(SessionOperation) -> Result<(), String>,
+        mut operate: impl FnMut(SessionOperation) -> Result<(), String>,
     ) -> Result<(), Failure> {
         // State tests execute prepared I/O directly; supervisor tests exercise the worker.
         let registration = if matches!(
@@ -691,6 +692,10 @@ impl WorkspaceSet {
             }
         } else {
             None
+        };
+        let operate = |op| match op {
+            SessionOperation::CheckDirectory(path) => check_directory(&path),
+            other => operate(other),
         };
         self.apply_action(request_id, caller, action, registration, prepare, operate)
     }
@@ -2235,7 +2240,9 @@ impl Workspace {
                 "cannot resolve the current user home directory",
             )
         })?;
-        let directory = validated_directory(home.as_os_str().as_bytes().to_vec())?;
+        let directory = tab_directory(home.as_os_str().as_bytes().to_vec(), |path| {
+            operate(SessionOperation::CheckDirectory(path.to_owned()))
+        })?;
         if self.session_count() == 0 {
             return Err(generation_ending(None));
         }
@@ -2280,7 +2287,9 @@ impl Workspace {
                 "a command tab must be requested from an Eon terminal",
             ));
         }
-        let directory = validated_directory(directory)?;
+        let directory = tab_directory(directory, |path| {
+            operate(SessionOperation::CheckDirectory(path.to_owned()))
+        })?;
         if ids.next_tab >= ids.limit {
             return Err(action_error("capacity", "session exhausted tab identities"));
         }
@@ -4603,6 +4612,13 @@ pub(crate) fn validate_initial_directory(directory: &Path) -> Result<(), String>
 }
 
 fn validated_directory(directory: Vec<u8>) -> Result<PathBuf, Failure> {
+    tab_directory(directory, check_directory)
+}
+
+fn tab_directory(
+    directory: Vec<u8>,
+    check: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<PathBuf, Failure> {
     if directory.is_empty()
         || directory.len() > MAX_DIRECTORY_BYTES
         || directory.contains(&0)
@@ -4614,13 +4630,15 @@ fn validated_directory(directory: Vec<u8>) -> Result<PathBuf, Failure> {
         ));
     }
     let directory = PathBuf::from(OsString::from_vec(directory));
-    if !fs::metadata(&directory).is_ok_and(|metadata| metadata.is_dir()) {
-        return Err(action_error(
-            "invalid-directory",
-            "tab launch directory is unavailable or not a directory",
-        ));
-    }
+    check(&directory).map_err(|detail| action_error("invalid-directory", detail))?;
     Ok(directory)
+}
+
+pub(crate) fn check_directory(directory: &Path) -> Result<(), String> {
+    fs::metadata(directory)
+        .is_ok_and(|metadata| metadata.is_dir())
+        .then_some(())
+        .ok_or_else(|| "tab launch directory is unavailable or not a directory".into())
 }
 
 pub(crate) fn tab_number(value: &str) -> Option<usize> {
@@ -4992,6 +5010,14 @@ pub(crate) mod tests {
     /// The snapshot's `eon session --json` keys as the CLI prints them.
     fn json(snapshot: &Snapshot) -> String {
         json_line(&super::json(snapshot))
+    }
+
+    pub(crate) fn executable_popup(set: &mut WorkspaceSet) {
+        for entry in &mut set.workspaces[0].catalog.entries {
+            if matches!(entry.id.as_str(), "git" | "files") {
+                entry.command = PopupCommand::Argv(vec!["true".into()]);
+            }
+        }
     }
 
     pub(crate) fn one_terminal_set() -> WorkspaceSet {
@@ -6518,6 +6544,7 @@ pub(crate) mod tests {
         let fail_start = |operation| match operation {
             SessionOperation::Start { .. } => Err("start failed".into()),
             SessionOperation::Stop(_) | SessionOperation::MarkPair { .. } => Ok(()),
+            SessionOperation::CheckDirectory(_) => unreachable!(),
             SessionOperation::RevealFiles { .. } | SessionOperation::MoveFiles { .. } => {
                 unreachable!("no reveal was requested")
             }
@@ -8485,7 +8512,7 @@ pub(crate) mod tests {
         *observed = match operation {
             SessionOperation::Start { .. } => observed.with(Run),
             SessionOperation::Stop(_) => observed.with(Close),
-            SessionOperation::MarkPair { .. } => *observed,
+            SessionOperation::MarkPair { .. } | SessionOperation::CheckDirectory(_) => *observed,
             SessionOperation::RevealFiles { fresh, .. } => observed.with(Run).with_if(!fresh, Send),
             SessionOperation::MoveFiles { .. } => observed.with(Run).with(Send),
         };
@@ -11533,6 +11560,7 @@ pub(crate) mod tests {
                     SessionOperation::MarkPair { session, pending } => {
                         PathBuf::from(format!("mark {session} {pending}"))
                     }
+                    SessionOperation::CheckDirectory(_) => unreachable!(),
                     SessionOperation::RevealFiles { .. } | SessionOperation::MoveFiles { .. } =>
                         unreachable!("no reveal was requested"),
                 })
@@ -11838,6 +11866,7 @@ pub(crate) mod tests {
                 prepared,
                 |operation| match operation {
                     SessionOperation::Stop(_) | SessionOperation::MarkPair { .. } => Ok(()),
+                    SessionOperation::CheckDirectory(_) => unreachable!(),
                     SessionOperation::RevealFiles { .. } | SessionOperation::MoveFiles { .. } => {
                         unreachable!("no reveal was requested")
                     }
@@ -11908,6 +11937,7 @@ pub(crate) mod tests {
                 |operation| match operation {
                     SessionOperation::Stop(_) => Err("stop failed".into()),
                     SessionOperation::Start { .. } | SessionOperation::MarkPair { .. } => Ok(()),
+                    SessionOperation::CheckDirectory(_) => unreachable!(),
                     SessionOperation::RevealFiles { .. } | SessionOperation::MoveFiles { .. } => {
                         unreachable!("no reveal was requested")
                     }
@@ -12262,6 +12292,7 @@ pub(crate) mod tests {
                     SessionOperation::Start { .. } => Err("start failed".into()),
                     SessionOperation::Stop(_) => Err("stop failed".into()),
                     SessionOperation::MarkPair { .. } => Ok(()),
+                    SessionOperation::CheckDirectory(_) => unreachable!(),
                     SessionOperation::RevealFiles { .. } | SessionOperation::MoveFiles { .. } => {
                         unreachable!("no reveal was requested")
                     }
