@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- When Detach has no shortcut, `eon tutor` now shows how to detach from the Window menu and return from another shell (eon-zslor).
 - Terminal failures take priority over earlier action refusals and omitted images, and a fresh “No agent needs attention” answer can appear after a connection loss (eon-64dmq).
 - A New Window error survives scrolling, can reappear after a dropped connection recovers and clears when the focused terminal accepts a key press, paste or mouse button press (eon-uw6qq).
 - Quitting a window that shows no busy terminal now asks Runtime for the latest busy state first, instead of trusting the last update the window had (eon-9wrk2).

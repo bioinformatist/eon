@@ -191,11 +191,11 @@ const LESSONS: &[Lesson; 10] = &[
         title: "Detach and return",
         lines: &[
             Text("Ungraded guide: leave work running."),
-            Action("detach", "eon window ls"),
-            Text("Run eon window ls for your window ID."),
+            Action("detach", "Window menu > Detach"),
             Text("From another shell on the same host"),
-            Text("and Runtime namespace, run"),
-            Text("eon window attach ID"),
+            Text("and Runtime namespace, find your window ID:"),
+            Text("CLI: eon window ls"),
+            Text("CLI: eon window attach ID"),
             Text("Re-run eon tutor whenever you return."),
         ],
     },
@@ -349,6 +349,9 @@ fn render(
             Action(_, command) | Popup(_, command) => {
                 if let Some(key) = binding(keys, line) {
                     wrap(&mut lines, &format!("Key: {key}"));
+                } else if let Action("detach", menu) = line {
+                    wrap(&mut lines, "Key: unavailable");
+                    wrap(&mut lines, menu);
                 } else if let Popup(id, _) = line {
                     wrap(
                         &mut lines,
@@ -618,6 +621,34 @@ mod tests {
                 .join("\n")
                 .contains("CLI: eon tab create")
         );
+    }
+
+    #[test]
+    fn detach_without_a_key_shows_the_menu_before_the_return_commands() {
+        let progress = state::Progress::default();
+        let mut keys = json!({"bindings": [{"action": "detach", "display": "Alt+Shift+D"}]});
+        let bound = render(9, &progress, Some(&keys), None).join("\n");
+        assert!(bound.contains("Key: Alt+Shift+D"), "{bound}");
+        assert!(!bound.contains("Window menu"), "{bound}");
+
+        keys["bindings"] = json!([]);
+        let lines = render(9, &progress, Some(&keys), None);
+        let lesson = lesson_json(9, &progress, Some(&keys), None);
+        assert_eq!(lesson["text"], json!(lines));
+        assert_eq!(lesson["checkable"], false);
+        let text = lines.join(" ");
+        let (before, after) = text
+            .split_once("Window menu > Detach")
+            .expect("detach step");
+        assert!(before.contains("Key: unavailable"), "{text}");
+        assert!(!before.contains("CLI:"), "{text}");
+        assert_eq!(text.matches("eon window ls").count(), 1, "{text}");
+        let (context, attach) = after.split_once("eon window ls").expect("list windows");
+        assert!(
+            context.contains("another shell on the same host and Runtime namespace"),
+            "{text}"
+        );
+        assert!(attach.contains("eon window attach ID"), "{text}");
     }
 
     #[test]

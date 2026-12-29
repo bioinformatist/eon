@@ -35,7 +35,8 @@ It deletes no practice files, changes no configuration and stops no terminals.
 The lessons cover tabs and the directory picker, panes, columns, Files, Git,
 Editor, Agent, attention, the bar and CLI, and detach/return. Keys come from
 `eon keys --json`, the same effective bindings as Shortcuts. Missing or
-overridden bindings use CLI alternatives. Outside a reachable Eon window,
+overridden bindings use CLI alternatives, except that you choose **Detach**
+in the **Window menu** and use the CLI to return. Outside a reachable Eon window,
 including an ordinary SSH shell, text and navigation still work with CLI
 instructions. An unavailable tool is not a completed goal: Editor needs a real
 configured editor, and Agent may need your own installed provider. You can
