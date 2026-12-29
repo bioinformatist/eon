@@ -13,12 +13,15 @@ on:
       - 'nix/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.config/nextest.toml'
       - 'components/**'
       - 'launcher/**'
       - 'assets/eon*.png'
       - 'LICENSE'
+      - 'licenses/**'
       - 'docs/CONFIGURATION.md'
       - 'docs/USAGE.md'
+      - '.github/ISSUE_TEMPLATE/bug_report.yml'
       - '.github/workflows/darwin-build.yml'
   workflow_dispatch:
     inputs:

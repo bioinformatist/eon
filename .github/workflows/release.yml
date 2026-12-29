@@ -65,6 +65,9 @@ jobs:
               echo "::error::Tag $TAG exists at another commit than $GITHUB_SHA."
               exit 1
             fi
+          elif [ -z "${BASH_REMATCH[2]}" ]; then
+            echo "::error::Tag $TAG is missing on origin. Push it before dispatching the release."
+            exit 1
           fi
           # Drafts have no tag yet, so only the releases API sees an earlier draft.
           if found=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" 2>&1); then

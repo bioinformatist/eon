@@ -198,7 +198,8 @@ The [release workflow](../.github/workflows/release.yml) builds them on GitHub
 from the commit it is dispatched on, creates a GitHub build-provenance
 attestation for each, and attaches them to a draft release. The tag must be
 `vVERSION`, or `vVERSION-SUFFIX` for a pre-release, where VERSION is the Eon
-package version; an existing tag must name the dispatched commit. A release
+package version. Only a pre-release may omit the remote tag, and an existing
+tag must name the dispatched commit. A release
 tags its exact proven `edge` commit ([Git Workflow](AGENT-RULES.md#git-workflow)),
 so push the tag first and dispatch the workflow on it. The draft is unsigned.
 Before signing, the
