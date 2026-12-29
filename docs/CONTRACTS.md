@@ -1527,8 +1527,13 @@ names its socket. CLI JSON names a session `session` and a terminal
   - When Eon activates Atuin in managed Bash or Nushell, it selects the
     first executable `atuin` in a nonempty PATH entry after native shell
     configuration, excluding Eon's own session bin and fallback directory
-    (including directory aliases). If none is present it uses
-    the composition's bundled Atuin. Eon's history and search hooks use
+    (including directory aliases). If every entry answered and none has one, it uses
+    the composition's bundled Atuin. Eon waits at most two seconds for all PATH
+    entries together. An entry that does not answer in that time stays in PATH.
+    If no other entry has an `atuin`, Eon cannot know whether the person has
+    their own: it warns, names the entry and leaves Eon's Atuin integration
+    unavailable in that shell, as after a host init failure.
+    Eon's history and search hooks use
     the selected executable and compatible init script for that shell.
     Host init failure or timeout warns and leaves Eon's Atuin integration
     unavailable in that shell without trying the bundled client against
@@ -1572,8 +1577,9 @@ names its socket. CLI JSON names a session `session` and a terminal
     (EON-C20) is skipped with a warning naming the value and file, and an
     unknown `[agents] terminal_access` string warns and resolves to `"none"` at
     supervisor start (EON-C28); non-string values still fail.
-  - When mise is enabled and the inherited PATH has a `mise` executable, an
-    interactive managed shell evaluates that host mise's own `mise activate`
+  - When mise is enabled and the inherited PATH has a `mise` executable in
+    an entry that answers in time, an interactive managed shell evaluates
+    that host mise's own `mise activate`
     output after Eon's other integrations, so mise-managed tools and
     environment resolve per directory from the first prompt. Nushell runs
     `--execute` startup commands before that prompt. A shell whose own

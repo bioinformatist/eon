@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Eon's Bash adds your Carapace directory once before `~/.bashrc` runs, preserving command pins set there. Later `PATH` changes can still clear pins when Eon moves the Atuin fallback, updates the Carapace directory or activates mise (eon-g7yjb).
+- Eon waits up to two seconds to find Atuin and mise, though shell commands can still wait for a slow `PATH` folder. When its Atuin integration is on, a folder stays silent and no Atuin turns up, Eon names the folder and leaves Atuin history search off in that shell (eon-0o1o7).
 - Boat's local fallback respects shell job control and `nohup`, forwards
   successive signals and, for a supervised command, holds the slot through
   cleanup of same-session workers even after normal exit (eon-h1mvx).
@@ -212,8 +214,7 @@ names the old key and its replacement.
   you can try again in the same tab (eon-72s3n).
 - A `PATH` folder on a network drive that no longer answers does not freeze the window at each
   new terminal. Eon waits at most two seconds for such folders when the window starts and leaves
-  them in `PATH`. Eon's Nushell and Bash still look at every `PATH` folder themselves, so such a
-  tab can wait for the drive at its prompt. A command that Eon itself looks up in `PATH`, such as
+  them in `PATH`. A command that Eon itself looks up in `PATH`, such as
   one for your own shell or popup, can still wait for the drive too (eon-yaujl).
 - A new tab now stays in place when you try to move it left or right before choosing a folder (eon-m599l).
 - Tab clicks, session name tooltips and screen reader bounds now follow the full visible height of the tabs and session name (eon-yoswp).
@@ -230,7 +231,7 @@ names the old key and its replacement.
 - When `CLAUDE_CONFIG_DIR` or `~/.claude` is a link and you point it at
   another folder, the Agent popup starts a new Claude conversation instead
   of trying to reopen one from the previous folder (`eon-qpx39`).
-- Eon's Bash keeps commands pinned by `hash -p` in `~/.bashrc` when the bundled Atuin is already last on `PATH` and you have no `carapace/bin` folder of your own (`eon-s8wec`).
+- Eon's Bash keeps commands pinned by `hash -p` in `~/.bashrc` as long as `PATH` stays unchanged afterwards (`eon-s8wec`).
 - When closing a popup would move a new pane to a tab still waiting for a
   folder, outside requests from `eon pane create` and `eon edit` in pane mode
   now leave the popup open and return `choose-directory-first`. The window's

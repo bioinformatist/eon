@@ -2,6 +2,7 @@
 //! (EON-C9). Eon's shell startup files run this, and its Nix build renders the bundled init.
 
 use std::{
+    collections::HashSet,
     env,
     ffi::{OsStr, OsString},
     fs,
@@ -9,11 +10,15 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{self, Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Arc, Mutex, mpsc},
+    thread,
     time::{Duration, Instant},
 };
 
 /// The status that sends the shell to its bundled init: PATH holds no Atuin but Eon's.
 const NO_HOST: u8 = 3;
+/// The fallback mask is valid but host selection or initialization failed.
+const INIT_FAILED: u8 = 4;
 /// Bounds on a host's `atuin init`, which runs before the first prompt.
 const INIT_TIME: Duration = Duration::from_secs(1);
 const INIT_OUTPUT: usize = 1 << 20;
@@ -67,9 +72,38 @@ pub(crate) fn dispatch(arguments: &[OsString]) -> Option<u8> {
         "nu" => Shell::Nu,
         _ => return None,
     };
+    let mut failure = 1;
     let script = match (mode.to_str()?, rest) {
-        ("--eon-atuin-init", [bundled, bind]) if bind == "bind" || bind == "nobind" => {
-            host_init(shell, Path::new(bundled), bind == "nobind")
+        ("--eon-atuin-init", [bundled, bind])
+            if bind == "bind" || bind == "nobind" || bind == "off" =>
+        {
+            let path = env::var_os("PATH").unwrap_or_default();
+            let mise = env::var_os("EON_SHELL_MISE")
+                .is_some_and(|v| v == "1")
+                .then_some(shell);
+            let home = env::var_os("HOME");
+            let found = host_atuin(
+                Path::new(bundled),
+                &path,
+                bind != "off",
+                mise,
+                home.as_deref(),
+            );
+            found.and_then(|(mask, host)| {
+                writeln!(io::stdout(), "{mask}").map_err(|error| error.to_string())?;
+                let host = host.inspect_err(|_| failure = INIT_FAILED)?;
+                host.map(|atuin| {
+                    let entries = env::split_paths(&path)
+                        .zip(mask.bytes())
+                        .filter_map(|(dir, tag)| (tag != b'1').then_some(dir));
+                    let tail = Path::new(bundled).parent().filter(|_| mask.contains('1'));
+                    let relocated = env::join_paths(entries.chain(tail.map(Path::to_owned)))
+                        .map_err(|error| error.to_string())?;
+                    host_init(shell, &atuin, bind == "nobind", &relocated)
+                        .inspect_err(|_| failure = INIT_FAILED)
+                })
+                .transpose()
+            })
         }
         ("--eon-atuin-render", []) => read_init(io::stdin())
             .and_then(|init| render(shell, &init))
@@ -87,7 +121,7 @@ pub(crate) fn dispatch(arguments: &[OsString]) -> Option<u8> {
         Ok(()) => 0,
         Err(error) => {
             let _ = writeln!(io::stderr(), "eon: cannot initialize Atuin: {error}");
-            1
+            failure
         }
     })
 }
@@ -102,18 +136,15 @@ fn read_init(input: impl Read) -> Result<String, String> {
     }
 }
 
-/// The host Atuin's init script pinned to that executable, or `None` without a host Atuin.
-fn host_init(shell: Shell, bundled: &Path, nobind: bool) -> Result<Option<String>, String> {
-    let Some(atuin) = host_atuin(bundled, &env::var_os("PATH").unwrap_or_default())? else {
-        return Ok(None);
-    };
+/// The host Atuin's init script pinned to that executable.
+fn host_init(shell: Shell, atuin: &Path, nobind: bool, path: &OsStr) -> Result<String, String> {
     let failed = |error: &dyn std::fmt::Display| format!("{}: {error}", atuin.display());
     let program = atuin
         .to_str()
         .ok_or_else(|| failed(&"its path is not valid UTF-8"))?;
     let start = Instant::now();
     let run = |flags: &[&str]| {
-        let mut command = Command::new(&atuin);
+        let mut command = Command::new(atuin);
         command
             .arg("init")
             .arg(match shell {
@@ -121,6 +152,7 @@ fn host_init(shell: Shell, bundled: &Path, nobind: bool) -> Result<Option<String
                 Shell::Nu => "nu",
             })
             .args(flags)
+            .env("PATH", path)
             .env_remove("ATUIN_NOBIND")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -161,7 +193,7 @@ fn host_init(shell: Shell, bundled: &Path, nobind: bool) -> Result<Option<String
             program.replace('\\', r"\\").replace('"', "\\\"")
         ),
     };
-    Ok(Some(format!("{program}\n{script}")))
+    Ok(format!("{program}\n{script}"))
 }
 
 /// What keeps a host from starting its PTY proxy, which would replace the managed shell with a
@@ -195,28 +227,150 @@ fn code(script: &str) -> impl Iterator<Item = &str> {
         .filter(|line| !line.trim_start().starts_with('#'))
 }
 
-/// The first executable `atuin` in a nonempty entry of `path`, outside the bundled Atuin's
-/// directory and the session bin beside it, under whatever names `path` reaches them.
-fn host_atuin(bundled: &Path, path: &OsStr) -> Result<Option<PathBuf>, String> {
+type Host = Result<Option<PathBuf>, String>;
+
+/// Mark fallback entries and, for activation, find the first executable outside
+/// the fallback and session directories, under whatever names PATH reaches them.
+fn host_atuin(
+    bundled: &Path,
+    path: &OsStr,
+    activate: bool,
+    mise: Option<Shell>,
+    home: Option<&OsStr>,
+) -> Result<(String, Host), String> {
     let identity =
         |directory: &Path| fs::metadata(directory).map(|metadata| (metadata.dev(), metadata.ino()));
-    let fallback = bundled.parent().unwrap_or(bundled);
-    let own = [identity(fallback), identity(&fallback.join("../bin"))];
+    let tail = bundled.parent().unwrap_or(bundled);
+    let own = [identity(tail), identity(&tail.join("../bin"))];
     let [Ok(fallback), Ok(session_bin)] = own else {
         return Err(format!(
             "cannot find Eon's directories from {}",
             bundled.display()
         ));
     };
-    let host = env::split_paths(path)
-        .filter(|entry| !entry.as_os_str().is_empty())
-        .filter(|entry| identity(entry).is_ok_and(|id| id != fallback && id != session_bin))
-        .map(|entry| entry.join("atuin"))
-        .find(|atuin| crate::is_executable(atuin));
+    // Match Runtime's shared two-second deadline and worker cap. An unanswered
+    // directory stays in place. This short-lived process never joins a blocked probe.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let dirs: Vec<_> = env::split_paths(path).collect();
+    // Only folder jobs can enqueue probes. The last one closes the queue.
+    enum Job {
+        Folder(usize, PathBuf, mpsc::Sender<Job>),
+        Tool(usize, PathBuf, char),
+    }
+    let (submit, jobs) = mpsc::channel();
+    let mut seen = HashSet::new();
+    let mut pending = vec![false; dirs.len()];
+    for (index, dir) in dirs.iter().enumerate() {
+        if dir == tail || !seen.insert(dir) {
+            continue;
+        }
+        if !dir.as_os_str().is_empty() {
+            pending[index] = activate;
+            if mise.is_some()
+                && let Ok(rest) = dir.strip_prefix("~")
+                && let Some(home) = home.filter(|s| !s.is_empty())
+            {
+                let exe = Path::new(home).join(rest).join("mise");
+                submit.send(Job::Tool(index, exe, 'm')).unwrap();
+            }
+            submit
+                .send(Job::Folder(index, dir.clone(), submit.clone()))
+                .unwrap();
+        } else if mise == Some(Shell::Bash) {
+            submit.send(Job::Tool(index, "./mise".into(), 'm')).unwrap();
+        }
+    }
+    drop(submit);
+    let jobs = Arc::new(Mutex::new(jobs));
+    let (tx, rx) = mpsc::channel();
+    for _ in 0..(seen.len() * 2).min(16) {
+        let (jobs, tx) = (jobs.clone(), tx.clone());
+        let _ = thread::Builder::new().spawn(move || {
+            while Instant::now() < deadline {
+                let Ok(job) = jobs
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                else {
+                    break;
+                };
+                match job {
+                    Job::Folder(index, dir, submit) => {
+                        let id = identity(&dir).ok();
+                        if id == Some(fallback) {
+                            let _ = tx.send((Instant::now(), index, '1'));
+                        } else if id.is_none() || id == Some(session_bin) {
+                            let _ = tx.send((Instant::now(), index, '-'));
+                        } else {
+                            if activate {
+                                let _ = submit.send(Job::Tool(index, dir.join("atuin"), 'a'));
+                            }
+                            if mise.is_some() && !dir.starts_with("~") {
+                                let _ = submit.send(Job::Tool(index, dir.join("mise"), 'm'));
+                            }
+                        }
+                    }
+                    Job::Tool(index, exe, tag) => {
+                        if crate::is_executable(&exe) {
+                            let _ = tx.send((Instant::now(), index, tag));
+                        } else if tag == 'a' {
+                            let _ = tx.send((Instant::now(), index, '-'));
+                        }
+                    }
+                }
+            }
+        });
+    }
+    drop(tx);
+    let mut aliases = HashSet::from([tail]);
+    let mut first = usize::MAX;
+    let mut mise = usize::MAX;
+    while let Ok((at, index, tag)) =
+        rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+    {
+        if at > deadline {
+            continue;
+        }
+        if tag != 'm' {
+            pending[index] = false;
+        }
+        match tag {
+            '1' => {
+                aliases.insert(dirs[index].as_path());
+            }
+            'm' => mise = mise.min(index),
+            'a' => first = first.min(index),
+            _ => {}
+        }
+    }
+    // Every alias position moves. Only the first mise position activates.
+    let mask = dirs
+        .iter()
+        .enumerate()
+        .map(|(index, dir)| {
+            if aliases.contains(dir.as_path()) {
+                '1'
+            } else if index == mise {
+                'm'
+            } else {
+                '0'
+            }
+        })
+        .collect();
     // The entry's own spelling stays: a wrapper may look at its name or its siblings.
-    host.map(path::absolute)
+    let host = dirs
+        .get(first)
+        .map(|dir| dir.join("atuin"))
+        .map(path::absolute)
         .transpose()
-        .map_err(|error| format!("cannot find the working directory: {error}"))
+        .map_err(|error| format!("cannot find the working directory: {error}"))?;
+    if host.is_none()
+        && let Some(index) = pending.iter().position(|&waiting| waiting)
+    {
+        let dir = dirs[index].to_string_lossy();
+        return Ok((mask, Err(format!("{} did not answer", dir.escape_debug()))));
+    }
+    Ok((mask, Ok(host)))
 }
 
 /// Points every `atuin` command in Atuin's own template at `$_eon_atuin`, and refuses a script
@@ -335,7 +489,10 @@ mod tests {
             let entries = path.split(':').filter(|entry| !entry.is_empty());
             let path = std::env::join_paths(entries.map(|entry| root.join(entry))).unwrap();
             assert_eq!(
-                host_atuin(&bundled, &path).unwrap(),
+                host_atuin(&bundled, &path, true, None, None)
+                    .unwrap()
+                    .1
+                    .unwrap(),
                 expected.map(|expected| root.join(expected)),
                 "{path:?}"
             );
@@ -344,10 +501,42 @@ mod tests {
         let relative = root.join("later/atuin");
         let relative = Path::new(&"../".repeat(depth)).join(relative.strip_prefix("/").unwrap());
         assert_eq!(
-            host_atuin(&bundled, relative.parent().unwrap().as_os_str()).unwrap(),
+            host_atuin(
+                &bundled,
+                relative.parent().unwrap().as_os_str(),
+                true,
+                None,
+                None
+            )
+            .unwrap()
+            .1
+            .unwrap(),
             Some(std::path::absolute(&relative).unwrap())
         );
-        assert!(host_atuin(Path::new("/missing/tail/atuin"), "".as_ref()).is_err());
+        assert!(
+            host_atuin(
+                Path::new("/missing/tail/atuin"),
+                "".as_ref(),
+                true,
+                None,
+                None
+            )
+            .is_err()
+        );
+
+        fs::copy(root.join("later/atuin"), root.join("later/mise")).unwrap();
+        for shell in [Shell::Bash, Shell::Nu] {
+            for (home, expected) in [
+                (Some(root.as_os_str()), "m"),
+                (Some("".as_ref()), "0"),
+                (None, "0"),
+            ] {
+                let (mask, host) =
+                    host_atuin(&bundled, "~/later".as_ref(), true, Some(shell), home).unwrap();
+                assert_eq!(mask, expected, "{home:?}");
+                assert_eq!(host.unwrap(), None);
+            }
+        }
     }
 
     #[test]

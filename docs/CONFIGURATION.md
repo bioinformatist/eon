@@ -2009,13 +2009,19 @@ Atuin, and Carapace integrations. Last, if your PATH has
 [mise](https://mise.jdx.dev), managed Nushell and Bash activate it the way
 `mise activate` does in your own shell, so a project's mise tools and
 environment apply from the first prompt. Eon skips it when mise is missing,
-fails, or your configuration already activates it, and `mise = false` turns
+its folder does not answer in time, activation fails, or your configuration
+already activates it, and `mise = false` turns
 it off. Eon never installs mise or trusts its configuration for you.
 
-Eon runs your own Atuin when your PATH has one. After your shell configuration
-loads, managed Nushell and Bash take the first `atuin` executable on PATH and
-use that program and its own `atuin init` output for history and search. Eon's
-bundled Atuin is only a fallback, last on PATH, so a plain `atuin sync` or an
+After your shell configuration loads, managed Nushell and Bash wait up to
+two seconds for all PATH entries together. They use the first `atuin` they
+find in time and its own `atuin init` output for history and search.
+When Atuin is on, no `atuin` turns up and a folder did not answer, Eon names
+the folder in a warning and leaves Atuin history search off in that shell.
+Open a new tab once the drive responds again.
+
+If every folder answers and none has `atuin`, Eon uses its bundled copy.
+The bundled Atuin comes last on PATH, so a plain `atuin sync` or an
 Eon terminal that runs `atuin` directly also reaches yours first. If a folder
 from an older Eon did not answer when the window started, it can stay ahead
 of your own `atuin` until you open a new window.

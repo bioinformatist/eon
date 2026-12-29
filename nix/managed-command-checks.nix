@@ -87,6 +87,7 @@ let
     printf '%s|%s\n' "''${ATUIN_NOBIND-bind}" "$*" >> "$HOME/atuin-calls"
     case $1 in
       init)
+        printf '%s' "$PATH" > "$HOME/atuin-init-path"
         ${pkgs.coreutils}/bin/env | ${pkgs.gnugrep}/bin/grep -E '^(EON_|TERMINFO)' > "$HOME/atuin-env"
         case ''${FAKE_ATUIN-} in
           fail) echo broken >&2; exit 1 ;;
@@ -113,7 +114,63 @@ let
     ${pkgs.coreutils}/bin/timeout 4 ${pkgs.coreutils}/bin/env "$@" < /dev/null || true
   '';
 in
-pkgs.runCommand "eon-managed-command-path-check" { } ''
+pkgs.runCommandCC "eon-managed-command-path-check" { } ''
+  # Only the isolated silent-drive PTYs load this temporary library.
+  cat > "$TMPDIR/stall.c" <<'EOF'
+  #define _GNU_SOURCE
+  #include <dlfcn.h>
+  #include <errno.h>
+  #include <fcntl.h>
+  #include <stdio.h>
+  #include <stdlib.h>
+  #include <string.h>
+  #include <sys/file.h>
+  #include <sys/stat.h>
+  #include <unistd.h>
+
+  static void gate(const char *path) {
+      if (!path) return;
+      if (strstr(path, "/host/atuin")) close(open("atuin-lookup", O_CREAT | O_WRONLY, 0600));
+      if (strstr(path, "/host/mise")) {
+          close(open("mise-lookup", O_CREAT | O_WRONLY, 0600));
+      } else if (!strstr(path, "/slow/atuin") && strcmp(path, "/eon-stalled") && strncmp(path, "/eon-stalled/mise", 17)) return;
+      int fd = open("../gate", O_RDONLY);
+      if (fd < 0) abort();
+      if (flock(fd, LOCK_SH | LOCK_NB)) {
+          if (errno != EWOULDBLOCK) abort();
+          fputs("LOOKUP_BLOCKED\n", stderr);
+          if (flock(fd, LOCK_SH)) abort();
+      }
+      close(fd);
+  }
+
+  #ifdef __APPLE__
+  #define HOOK(name, result, params, args) \
+      static result slow_##name params { gate(path); return name args; } \
+      __attribute__((used, section("__DATA,__interpose"))) \
+      static __typeof__(&name) pair_##name[] = {slow_##name, name};
+  // Rust's libc and a shell can import different Darwin variants.
+  extern char *standard(const char *, char *) __asm("_realpath");
+  extern char *extended(const char *, char *) __asm("_realpath$DARWIN_EXTSN");
+  HOOK(standard, char *, (const char *path, char *out), (path, out))
+  HOOK(extended, char *, (const char *path, char *out), (path, out))
+  #else
+  #define HOOK(name, result, params, args) \
+      result name params { \
+          gate(path); \
+          return ((__typeof__(&name))dlsym(RTLD_NEXT, #name)) args; \
+      }
+  HOOK(realpath, char *, (const char *path, char *out), (path, out))
+  HOOK(stat64, int, (const char *path, struct stat64 *out), (path, out))
+  HOOK(lstat64, int, (const char *path, struct stat64 *out), (path, out))
+  HOOK(statx, int, (int fd, const char *path, int flags, unsigned mask, struct statx *out),
+       (fd, path, flags, mask, out))
+  #endif
+  HOOK(stat, int, (const char *path, struct stat *out), (path, out))
+  HOOK(lstat, int, (const char *path, struct stat *out), (path, out))
+  HOOK(access, int, (const char *path, int mode), (path, mode))
+  EOF
+  cc -fPIC ${if pkgs.stdenv.isDarwin then "-dynamiclib" else "-shared"} "$TMPDIR/stall.c" -o "$TMPDIR/stall.so"
   fail() {
     echo "managed-command-path: $*" >&2
     exit 1
@@ -189,7 +246,7 @@ pkgs.runCommand "eon-managed-command-path-check" { } ''
   # eon.bashrc sources before its integrations, undoes what a host file
   # may change: PATH, PROMPT_COMMAND, and integrations already set up.
   printf '%s\n' \
-    'PATH=$EON_CHECK_PATH' \
+    'if [[ -z ''${EON_CHECK_INHERIT-} ]]; then PATH=$EON_CHECK_PATH; fi' \
     'unset PROMPT_COMMAND' \
     'unset -f starship_precmd __zoxide_hook __atuin_history _carapace_completer _mise_hook' \
     'if [[ ''${EON_CHECK_CUSTOM_PROMPT-} == 1 ]]; then PS1=custom; fi' \
@@ -372,10 +429,61 @@ pkgs.runCommand "eon-managed-command-path-check" { } ''
     [[ $PATH == "$EON_CHECK_PATH" ]]' \
     || fail "managed Bash lost commands pinned by ~/.bashrc with Atuin already last"
   ${pkgs.coreutils}/bin/mkdir -p "$HOME/xdg config/carapace/bin"
+  path_failures=
+  printf '#!${pkgs.runtimeShell}\necho "export EON_MISE_PROBE=local"\n' > mise
+  ${pkgs.coreutils}/bin/chmod +x mise
+  EON_CHECK_RC='hash -p "$PWD/mise" mise' managed_bash "$PATH:${fakeMise}/bin:$tail" '
+    [[ $(hash -t mise) == "$PWD/mise" && $EON_MISE_PROBE == local ]]' || path_failures+=" Bash-mise-pin"
+  managed_bash "$PATH::${fakeMise}/bin:$tail" '
+    [[ $EON_MISE_PROBE == local && $_eon_atuin -ef $TAIL/atuin ]]' || path_failures+=" Bash-mise-cwd"
+  ${pkgs.coreutils}/bin/rm mise
+  printf '%s\n' 'let path = "mine"' 'let mask = "mine"' \
+    "source ${eonPackage}/libexec/eon/shell/nu/0/eon.nu" \
+    'if $path != "mine" or $mask != "mine" { exit 1 }' > "$TMPDIR/names.nu"
+  eon-nu --config "$TMPDIR/names.nu" -c 'null' || path_failures+=" Nu-names"
+  EON_CHECK_RC='export XDG_CONFIG_HOME="$HOME/xdg config"' managed_bash "$PATH:$tail" '
+    [[ $PATH == "$XDG_CONFIG_HOME/carapace/bin:$EON_CHECK_PATH" ]]' \
+    || path_failures+=" Bash-XDG"
+  (
+    export XDG_CONFIG_HOME="$HOME/xdg config" EON_CHECK_INHERIT=1
+    EON_CHECK_RC='
+      incoming=$PATH
+      hash -p "$HOME/directory/pin-probe" pin-probe
+    ' managed_bash "$PATH:$HOME/plain:$tail" '
+      [[ $(hash -t pin-probe) == "$HOME/directory/pin-probe" && $(pin-probe) == pinned ]] || exit 1
+      [[ $incoming == "$XDG_CONFIG_HOME/carapace/bin:$EON_CHECK_PATH" && $PATH == "$incoming" ]] || exit 1
+      export outer=$PATH
+      eon-bash -i -c "[[ \$PATH == \"\$outer\" ]]"' \
+      || fail "managed Bash lost a pin or repeated the Carapace directory"
+    EON_CHECK_RC='PATH=$HOME/plain:$PATH' managed_bash "$PATH:$tail" '
+      [[ $PATH == "$HOME/plain:$XDG_CONFIG_HOME/carapace/bin:$EON_CHECK_PATH" ]]' \
+      || fail "managed Bash moved Carapace ahead of a directory prepended by ~/.bashrc"
+    EON_CHECK_RC='export XDG_CONFIG_HOME="$HOME/no-bin"' managed_bash "$PATH:$tail" '
+      [[ $PATH == "$EON_CHECK_PATH" ]]' || fail "Bash retained the previous Carapace directory"
+  ) || path_failures+=" Bash-XDG-removal"
+  (
   XDG_CONFIG_HOME="$HOME/xdg config" EON_CHECK_RC='export -n PATH; set -eu' \
     managed_bash "$PATH:$tail" '
       [[ $(${pkgs.coreutils}/bin/printenv PATH) == "$XDG_CONFIG_HOME/carapace/bin:$EON_CHECK_PATH" ]]' \
     || fail "managed Bash did not export the existing Carapace directory first on PATH"
+  ) || path_failures+=" Bash-export"
+
+  # A binary mask of the right length can still contradict both known entries.
+  probe=$TMPDIR/probe
+  base=$probe/libexec/eon
+  ${pkgs.coreutils}/bin/mkdir -p "$probe/bin" "$base"/{bin,atuin-fallback,shell/init,shell/nu/0}
+  ${pkgs.coreutils}/bin/cp ${eonPackage}/libexec/eon/shell/eon.bashrc "$base/shell/"
+  ${pkgs.coreutils}/bin/cp "$eon_nu" "$base/shell/nu/0/"
+  printf '#!${pkgs.runtimeShell}\necho 100\nexit 3\n' > "$probe/bin/.eon-wrapped"
+  ${pkgs.coreutils}/bin/chmod +x "$probe/bin/.eon-wrapped"
+  expected="$base/bin:$host:$base/atuin-fallback"
+  EON_SESSION_BIN="$base/bin" EON_CHECK_PATH="$expected" ${pkgs.bashInteractive}/bin/bash --norc -i -c '
+    EON_SHELL_ATUIN=0 EON_SHELL_STARSHIP=0 EON_SHELL_ZOXIDE=0 EON_SHELL_CARAPACE=0 EON_SHELL_MISE=0
+    source "$1"
+    [[ $PATH == "$EON_CHECK_PATH" ]]' bash "$base/shell/eon.bashrc" || path_failures+=" Bash-mask"
+  printf '%s\n' '$env.PATH = ($env.WANT | split row ":")' "source $base/shell/nu/0/eon.nu" > "$probe/check.nu"
+  WANT="$expected" eon-nu --config "$probe/check.nu" -c '
+    if ($env.PATH | str join ":") != $env.WANT { exit 1 }' || path_failures+=" Nu-mask"
 
   printf '[shell]\ncarapace = false\n' > "$EON_CONFIG_HOME/config.toml"
   bash_fallback='
@@ -408,6 +516,7 @@ pkgs.runCommand "eon-managed-command-path-check" { } ''
         ${pkgs.coreutils}/bin/env | ${pkgs.gnugrep}/bin/grep -E "^(EON_|TERMINFO)" \
           | ${pkgs.diffutils}/bin/diff - "$HOME/atuin-env"' \
         || fail "managed Bash did not use the host Atuin after $strict: $case"
+      [[ $(< "$HOME/atuin-init-path") == "$WANT" ]] || path_failures+=" Bash-host-init"
       atuin_calls "bind|init bash $init_flags
   bind|uuid" "managed Bash"
     done
@@ -417,6 +526,7 @@ pkgs.runCommand "eon-managed-command-path-check" { } ''
       assert equal (which atuin | get 0.path) $env.HOST
       $env.config.hooks.pre_prompt | last | get code | save --force ($env.HOME | path join atuin-hook.nu)' \
       || fail "Nushell did not take the host Atuin: $case"
+    [[ $(< "$HOME/atuin-init-path") == "$WANT" ]] || path_failures+=" Nu-host-init"
     managed_nu 0 "$PATH" 'source ($nu.home-dir | path join atuin-hook.nu)
       use std/assert
       assert equal $env.EON_ATUIN_PROBE host
@@ -521,16 +631,18 @@ pkgs.runCommand "eon-managed-command-path-check" { } ''
   atuin_calls "" "disabled Atuin"
 
   # A host Atuin that fails is reported and never replaced by the bundled one.
+  export WANT="$PATH:$host:$tail"
   for case in "fail|init failed (exit status: 1) broken" "empty|Eon does not support this init script" \
     "binary|invalid utf-8" "large|init printed more than 1 MiB" "hang|init did not finish within 1 second" \
     "slow|init did not finish within 1 second"; do
     export FAKE_ATUIN=''${case%%|*}
     mode=$FAKE_ATUIN error="eon: cannot initialize Atuin: $HOST: ''${case#*|}"
     managed_bash "$PATH:$tail:$host" '
-      ! declare -F __atuin_history >/dev/null && declare -F __zoxide_hook >/dev/null' 2> "$TMPDIR/atuin.log" \
-      || fail "managed Bash did not start after the host Atuin's init: $mode"
-    managed_nu 4 "$PATH:$tail:$host" 'if "atuin" in $env.config.keybindings.name { exit 1 }' 2>> "$TMPDIR/atuin.log" \
-      || fail "Nushell did not start after the host Atuin's init: $mode"
+      ! declare -F __atuin_history >/dev/null && declare -F __zoxide_hook >/dev/null &&
+        [[ $PATH == "$WANT" ]]' 2> "$TMPDIR/atuin.log" || path_failures+=" Bash-$mode"
+    managed_nu 4 "$PATH:$tail:$host" '
+      if "atuin" in $env.config.keybindings.name or ($env.PATH | str join ":") != $env.WANT { exit 1 }
+    ' 2>> "$TMPDIR/atuin.log" || path_failures+=" Nu-$mode"
     log=$(< "$TMPDIR/atuin.log")
     [[ $log == *"$error"*"$error"* && $log != *"$error"*"$error"*"$error"* ]] \
       || fail "each shell must report a failed host Atuin once: $mode: $log"
@@ -552,6 +664,11 @@ pkgs.runCommand "eon-managed-command-path-check" { } ''
   bind|init nu --disable-up-arrow" "a host Atuin without --disable-ai"
   unset FAKE_ATUIN
   cd "$TMPDIR"
+  if [[ -n $path_failures ]]; then echo "managed PATH failures:$path_failures" >&2; fi
+  ${shellPromptCheck} ${eonPackage} ${if pkgs.stdenv.isLinux then "${pkgs.util-linux}/bin/script" else "/usr/bin/script"} \
+    - - ${pkgs.lib.makeBinPath [ pkgs.coreutils pkgs.gnused pkgs.gnugrep pkgs.gawk pkgs.ncurses pkgs.bashInteractive ]} \
+    ${pkgs.bash}/bin/bash "$TMPDIR/stall.so" || path_failures+=" prompt"
+  test -z "$path_failures" || fail "managed PATH or activation after native config and host init failures:$path_failures"
   ${pkgs.lib.optionalString pkgs.stdenv.isLinux ''
     ${shellPromptCheck} ${eonPackage} ${pkgs.util-linux}/bin/script \
       ${pkgs.bash-preexec}/share/bash/bash-preexec.sh ${pkgs.blesh}/share/blesh/ble.sh \

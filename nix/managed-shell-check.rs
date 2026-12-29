@@ -95,18 +95,55 @@ impl Shell {
                 fs::write(bin.join(tool), format!("#!{}\n{script}\n", args[6])).unwrap();
                 fs::set_permissions(bin.join(tool), fs::Permissions::from_mode(0o755)).unwrap();
             }
-            path = format!("{path}:{}", bin.display());
+            if name.starts_with("silent") {
+                std::os::unix::fs::symlink(bin, home.join("host")).unwrap();
+            } else {
+                path = format!("{path}:{}", bin.display());
+            }
         }
-        let mut child = Command::new(&args[2])
-            .args([
-                "-qefc",
-                &format!(
-                    "{}/libexec/eon/bin/eon-{shell} {}",
-                    args[1],
-                    if shell == "bash" { "-i" } else { "" }
-                ),
-                "/dev/null",
-            ])
+        let mut program = format!("{}/libexec/eon/bin/eon-{shell}", args[1]);
+        if name.starts_with("tilde") {
+            let bin = home.join(".local/bin");
+            fs::create_dir_all(&bin).unwrap();
+            let mise = bin.join("mise");
+            fs::write(&mise, format!("#!{}\necho \"$*\" > mise-call\n", args[6])).unwrap();
+            fs::set_permissions(&mise, fs::Permissions::from_mode(0o755)).unwrap();
+            for dir in [home.clone(), home.join("~")] {
+                fs::create_dir_all(&dir).unwrap();
+                std::os::unix::fs::symlink(&mise, dir.join("mise")).unwrap();
+            }
+        }
+        if name.starts_with("silent") {
+            fs::create_dir(home.join("slow")).unwrap();
+            if !name.contains("host") {
+                fs::create_dir(home.join("host")).unwrap();
+            }
+            let tail = format!("{}/libexec/eon/atuin-fallback", args[1]);
+            std::os::unix::fs::symlink(tail, home.join("alias")).unwrap();
+            // Set the loader variable inside script, past macOS's protected system executable.
+            let loader = if cfg!(target_os = "macos") {
+                "DYLD_INSERT_LIBRARIES"
+            } else {
+                "LD_PRELOAD"
+            };
+            let launch = format!(
+                "#!{}\nexport {loader}=\"$HOME/../stall.so\"\nexec {program} \"$@\"\n",
+                args[6]
+            );
+            fs::write(home.join("launch"), launch).unwrap();
+            fs::set_permissions(home.join("launch"), fs::Permissions::from_mode(0o755)).unwrap();
+            program = "./launch".into();
+        }
+        let mut script = Command::new(&args[2]);
+        let flags = if shell == "bash" { "-i" } else { "" };
+        if cfg!(target_os = "macos") {
+            script
+                .args(["-q", "/dev/null", &program])
+                .args(flags.split_whitespace());
+        } else {
+            script.args(["-qefc", &format!("{program} {flags}"), "/dev/null"]);
+        }
+        let mut child = script
             .env_clear()
             .env("HOME", &home)
             .env("XDG_CONFIG_HOME", home.join(".config"))
@@ -411,9 +448,137 @@ fn common(shell: &str, name: &str, rc: &str, settings: &str, term: &str) {
     println!("{name}: command, status, pipeline, interrupt and recovery passed");
 }
 
+fn path_prompts(off: &str) {
+    let gate = fs::File::create(Path::new(&env::var("TMPDIR").unwrap()).join("gate")).unwrap();
+    gate.lock().unwrap();
+    let mut failed = false;
+    for (shell, prompt, probe, change, show) in [
+        (
+            "bash",
+            "PS1='__EON_READY__ '",
+            "[[ /eon-stalled -ef / ]]",
+            "PATH=$PATH:STALLS::$HOME/alias:/after:$HOME/host",
+            "echo \"$PATH\"",
+        ),
+        (
+            "nu",
+            "$env.PROMPT_COMMAND = {|| '__EON_READY__ ' }; $env.PROMPT_COMMAND_RIGHT = {|| '' }; $env.PROMPT_INDICATOR = ''",
+            "'/eon-stalled' | path expand",
+            "$env.PATH = ($env.PATH | append ('STALLS' | split row ':') | append ['' ($env.HOME | path join alias) '/after' ($env.HOME | path join host)])",
+            "$env.PATH | str join ':'",
+        ),
+    ] {
+        let mut control = Shell::start(
+            &format!("silent-control-{shell}"),
+            shell,
+            prompt,
+            off,
+            "eon",
+        );
+        control.send(format!("{probe}\r").as_bytes());
+        control.read_until(|text| text.contains("LOOKUP_BLOCKED"));
+        eprintln!("{shell} control lookup blocked");
+        for (enabled, mise, host, stall) in [
+            (false, true, true, "/eon-stalled"),
+            (true, true, true, "/eon-stalled"),
+            (true, false, true, "/eon-stalled"),
+            (true, false, false, "/eon-stalled"),
+            (true, false, false, "./slow:/eon-stalled"),
+            (true, true, false, "/missing"),
+        ] {
+            let settings = off.replace("atuin=false", &format!("atuin={enabled}"));
+            let settings = if mise {
+                settings.replace("mise=false", "")
+            } else {
+                settings
+            };
+            let kind = if host { "host" } else { "bundled" };
+            let name = format!("silent-{kind}-{shell}-{enabled}-{mise}-{}", stall.len());
+            let stalls = vec![stall; if host { 17 } else { 1 }].join(":");
+            let change = change.replace("STALLS", &stalls);
+            failed |= std::panic::catch_unwind(|| {
+                let mut s = Shell::start(
+                    &name,
+                    shell,
+                    &format!("{prompt}\n{change}\n"),
+                    &settings,
+                    "eon",
+                );
+                let path = plain(&s.command(show, 0));
+                assert_eq!(
+                    s.atuin_calls().contains("init "),
+                    enabled && host,
+                    "{name}: {path:?}"
+                );
+                let warning = "eon: cannot initialize Atuin:";
+                let silent = !host && !mise;
+                let initial = &s.initial;
+                let warnings = initial.matches(warning).count();
+                assert_eq!(warnings, usize::from(silent), "{initial:?}");
+                if silent {
+                    let dir = stall.split(':').next().unwrap();
+                    let expected = format!("{warning} {dir} did not answer");
+                    assert!(initial.contains(&expected), "{initial:?}");
+                    if s.nu {
+                        let check = "$env.config.keybindings | where name == atuin | is-empty";
+                        assert!(s.command(check, 0).contains("true"));
+                    } else {
+                        s.command("declare -F __atuin_history", 1);
+                    }
+                } else if host {
+                    assert_eq!(s.home.join("mise-lookup").exists(), mise, "{name}");
+                    assert_eq!(s.home.join("atuin-lookup").exists(), enabled, "{name}");
+                } else if s.nu {
+                    let binding = s.command(
+                        "$env.config.keybindings | where name == atuin | get 0.event.cmd",
+                        0,
+                    );
+                    assert!(binding.contains("atuin-fallback/atuin"), "{binding:?}");
+                } else {
+                    s.command("declare -F __atuin_history", 0);
+                }
+                assert!(path.contains(&format!(":{stalls}::/after:")), "{path:?}");
+                assert!(!path.contains("/alias:"), "{path:?}");
+            })
+            .is_err();
+        }
+        gate.unlock().unwrap();
+        control.prompt(false, true);
+        gate.lock().unwrap();
+        let settings = off.replace("mise=false", "");
+        let cases = [
+            ("export -n HOME", "~/.local/bin", true),
+            ("", "~", true),
+            ("unset HOME", "~", false),
+            ("HOME=", "~", false),
+        ];
+        for (i, (rc, entry, found)) in cases.into_iter().enumerate() {
+            if shell == "nu" && !found {
+                continue;
+            }
+            let rc = if shell == "nu" {
+                format!("{prompt}\n$env.PATH = ($env.PATH | prepend '{entry}')")
+            } else {
+                format!("{prompt}\n{rc}\nPATH=\"{entry}:$PATH\"")
+            };
+            let mut s = Shell::start(&format!("tilde-{shell}-{i}"), shell, &rc, &settings, "eon");
+            let call = fs::read_to_string(s.home.join("mise-call")).ok();
+            if call != found.then(|| format!("activate {shell}\n")) {
+                eprintln!("{shell}: unexpected mise call {call:?} after {rc}");
+                failed = true;
+            }
+            assert!(plain(&s.command(show, 0)).contains(&format!("{entry}:")));
+        }
+    }
+    assert!(!failed, "managed shell startup, PATH or activation failed");
+}
+
 fn main() {
     let args: Vec<_> = env::args().collect();
     let off = "starship=false\nzoxide=false\natuin=false\ncarapace=false\nmise=false\n";
+    if args[7].ends_with("/stall.so") {
+        return path_prompts(off);
+    }
     common("bash", "bash-default", "", "", "eon");
     common("nu", "nu-default", "", "", "eon");
     common("nu", "nu-vscode", "", "", "vscode");

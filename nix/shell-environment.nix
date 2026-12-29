@@ -67,9 +67,7 @@ let
         ${carapacePackage}/bin/carapace _carapace "$shell" \
         > "$out/carapace-$shell"
     done
-    sed -i \
-      '1c [[ -z ''${XDG_CONFIG_HOME:-''${HOME-}} || ! -d "''${XDG_CONFIG_HOME:-$HOME/.config}/carapace/bin" ]] || export PATH="''${XDG_CONFIG_HOME:-$HOME/.config}/carapace/bin''${PATH+:$PATH}"' \
-      "$out/carapace-bash"
+    sed -i '1d' "$out/carapace-bash"
     sed -i \
       's|xargs carapace |xargs "$_eon_carapace" |g' \
       "$out/carapace-bash"
@@ -107,11 +105,34 @@ let
     # Native configuration may have put directories after the bundled Atuin, so
     # it goes last again. A PATH that dropped it stays without it.
     const _eon_atuin_dir = path self ../../../atuin-fallback
-    do --env {
-      let tail = $_eon_atuin_dir | path expand
-      let path = $env.PATH? | default [] | split row (char esep)
-      let host = $path | where {|dir| ($dir | is-empty) or ($dir | path expand) != $tail }
-      if ($host | length) != ($path | length) { $env.PATH = ($host | append $_eon_atuin_dir) }
+    const _eon_bin = path self ../../../bin
+    const _eon_adapter = path self ../../../../../bin/.eon-wrapped
+    let _eon_atuin_inactive = {|| not (
+      (scope commands | any {|command| $command.name == "_atuin_search_cmd" }) or
+      ($env.config.keybindings? | default [] | any {|binding| ($binding.name? | default "") == "atuin" })
+    ) }
+    let _eon_binding = if $_eon_enabled == 0 or not (do $_eon_atuin_inactive) { "off" } else if "ATUIN_NOBIND" in $env { "nobind" } else { "bind" }
+    let _eon_path = $env.PATH? | default [] | split row (char esep)
+    let _eon_guess = $_eon_path | each {|dir|
+      if $dir == $_eon_atuin_dir { "1" } else if $dir == "" or $dir == $_eon_bin { "0" } else { "x" }
+    } | str join
+    let _eon_init = if $_eon_guess =~ 'x' {
+      try {
+        ^$_eon_adapter --eon-atuin-init nu ($_eon_atuin_dir | path join atuin) $_eon_binding | complete
+      } catch {|error|
+        {exit_code: 1, stdout: "", stderr: $"eon: cannot initialize Atuin: ($error.msg)"}
+      }
+    } else { {exit_code: 3, stdout: $"($_eon_guess)(char nl)"} }
+    let _eon_mask = try { $_eon_init.stdout | split row (char nl) | first } catch { "" }
+    let _eon_pattern = '^' + ($_eon_guess | str replace -a 'x' '.') + '$'
+    let _eon_valid = ($_eon_mask =~ '^[01]*m?[01]*$' and $_eon_mask =~ $_eon_pattern and (
+      ($_eon_init.exit_code in [3 4] and $_eon_init.stdout == $"($_eon_mask)(char nl)") or
+      ($_eon_init.exit_code == 0 and $_eon_binding != "off" and $_eon_init.stdout =~ '(?s)^[01m]+\n.+')
+    ))
+    if $_eon_valid and $_eon_mask =~ '1' {
+      let bits = $_eon_mask | split chars
+      let host = $_eon_path | enumerate | where {|it| ($bits | get $it.index) != "1" } | each {|it| $it.item }
+      $env.PATH = ($host | append $_eon_atuin_dir)
     }
   '';
   nuStarship = pkgs.writeText "eon-nu-starship" ''
@@ -136,27 +157,16 @@ let
   nuZoxide = pkgs.writeText "eon-nu-zoxide" ''
     source ($_eon_shell_init | path join zoxide-nushell)
   '';
-  # The adapter prints a host Atuin's own init script, or exits 3 without one.
+  # After the mask comes a host script, status 3 without a host or 4 if its init failed.
   # As for mise below, a string hook parses that script before the first prompt,
   # after every other hook. Nushell skips the hooks after one that does not
   # parse, so the hook before it removes both: they run once, whatever happens.
   nuAtuin =
     pkgs.writeText "eon-nu-atuin" ''
-      let eon_atuin_inactive = {|| not (
-        (scope commands | any {|command| $command.name == "_atuin_search_cmd" }) or
-        ($env.config.keybindings? | default [] | any {|binding| ($binding.name? | default "") == "atuin" })
-      ) }
-      const _eon_adapter = path self ../../../../../bin/.eon-wrapped
-      if (do $eon_atuin_inactive) {
-        let binding = if "ATUIN_NOBIND" in $env { "nobind" } else { "bind" }
-        let init = try {
-          ^$_eon_adapter --eon-atuin-init nu ($_eon_atuin_dir | path join atuin) $binding | complete
-        } catch {|error|
-          {exit_code: 1, stderr: $"eon: cannot initialize Atuin: ($error.msg)"}
-        }
-        if $init.exit_code == 3 {
+      if $_eon_binding != "off" {
+        if $_eon_init.exit_code == 3 and $_eon_valid {
           try {
-            if $binding == "nobind" {
+            if $_eon_binding == "nobind" {
               source ($_eon_shell_init | path join atuin-nu-nobind)
             } else {
               source ($_eon_shell_init | path join atuin-nu)
@@ -164,8 +174,8 @@ let
           } catch {|error|
             print --stderr $"eon: cannot initialize Atuin: ($error.msg)"
           }
-        } else if $init.exit_code != 0 {
-          print --stderr ($init.stderr | str trim)
+        } else if not $_eon_valid or $_eon_init.exit_code == 4 {
+          print --stderr ($_eon_init.stderr? | default "" | str trim)
         } else {
           $env.config.hooks.pre_prompt = ($env.config.hooks.pre_prompt? | default [] | append [
             {eon_atuin: once, code: {||
@@ -174,7 +184,7 @@ let
                 | where {|hook| (try { $hook.eon_atuin? } catch { null }) != once }
               )
             }}
-            {eon_atuin: once, condition: $eon_atuin_inactive, code: $init.stdout}
+            {eon_atuin: once, condition: $_eon_atuin_inactive, code: ($_eon_init.stdout | str replace -r '^[01m]+\n' "")}
           ])
         }
       }
@@ -195,9 +205,13 @@ let
   # the directory's tools; mise's own hooks take over from there.
   nuMise = pkgs.writeText "eon-nu-mise" ''
     # A used activation defines the command mise; a sourced one, mise_hook.
-    let eon_mise_inactive = {|| which mise mise_hook | where type == custom | is-empty }
-    if ($env.EON_SHELL_MISE? == "1") and (do $eon_mise_inactive) {
-      let activation = try { ^mise activate nu | complete } catch { null }
+    let _eon_mise_inactive = {|| scope commands | where {|cmd| $cmd.name in ["mise" "mise_hook"] and $cmd.command_type == "custom" } | is-empty }
+    if ($env.EON_SHELL_MISE? == "1") and $_eon_valid and $_eon_mask =~ 'm' and (do $_eon_mise_inactive) {
+      let dir = $_eon_path | get ($_eon_mask | str index-of 'm')
+      let mise = if $dir == '~' or ($dir | str starts-with '~/') {
+        $env.HOME + ($dir | str substring 1..)
+      } else { $dir } | path join mise
+      let activation = try { ^$mise activate nu | complete } catch { null }
       if ($activation != null) and ($activation.exit_code == 0) and ($activation.stdout | is-not-empty) {
         let apply = if ($activation.stdout | str contains "def --env mise_hook [") {
           ["export def --env \"eon apply\" [] { mise_hook }", "mise eon apply"]
@@ -206,7 +220,7 @@ let
         }
         $env.config.hooks.pre_prompt = (
           $env.config.hooks.pre_prompt? | default [] | prepend {
-            condition: $eon_mise_inactive
+            condition: $_eon_mise_inactive
             code: $"module mise {\n($activation.stdout)\n($apply.0)\n}\nuse mise\n($apply.1)"
           }
         )
@@ -219,8 +233,16 @@ let
     # /etc/bashrc may replace the PATH that Runtime supplied before this file runs.
     _eon_bin=''${EON_SESSION_BIN:-''${BASH_SOURCE[0]%/*}/../bin}
     _eon_rest=''${PATH:+$PATH:} _eon_path=$_eon_bin
+    # Prepend before ~/.bashrc so its command pins and PATH order survive.
+    _eon_cbin=
+    if [[ ''${EON_SHELL_CARAPACE-} == 1 && -n ''${XDG_CONFIG_HOME:-''${HOME-}} \
+        && -d ''${XDG_CONFIG_HOME:-$HOME/.config}/carapace/bin ]] && ! declare -F _carapace_completer >/dev/null; then
+      _eon_cbin=''${XDG_CONFIG_HOME:-$HOME/.config}/carapace/bin
+      _eon_path=$_eon_cbin:$_eon_bin
+    fi
     while [[ -n $_eon_rest ]]; do
       _eon_entry=''${_eon_rest%%:*} _eon_rest=''${_eon_rest#*:}
+      [[ -n $_eon_cbin && $_eon_entry == "$_eon_cbin" ]] && continue
       [ "$_eon_entry" = "$_eon_bin" ] || _eon_path+=:$_eon_entry
     done
     [ "$_eon_path" = "''${PATH-}" ] || export PATH="$_eon_path"
@@ -236,12 +258,44 @@ let
     fi
     # Native configuration may have put directories after the bundled Atuin, so
     # it goes last again. A PATH that dropped it stays without it.
-    _eon_rest=''${PATH-}: _eon_path=
+    _eon_bind=off _eon_status=3 _eon_mask= _eon_mise= _eon_dirs=()
+    if [[ $EON_SHELL_ATUIN == 1 ]] && ! declare -F __atuin_history >/dev/null; then
+      _eon_bind=''${ATUIN_NOBIND+no}bind
+    fi
+    _eon_rest=''${PATH-}:
     while [[ -n $_eon_rest ]]; do
       _eon_entry=''${_eon_rest%%:*} _eon_rest=''${_eon_rest#*:}
-      [[ -n $_eon_entry && $_eon_entry -ef $_eon_tail ]] || _eon_path+=$_eon_entry:
+      _eon_dirs+=("$_eon_entry")
+      case $_eon_entry in
+        "$_eon_tail") _eon_mask+=1 ;;
+        "$_eon_bin") _eon_mask+=0 ;;
+        "") if [[ $EON_SHELL_MISE == 1 && -v PATH ]]; then _eon_mask+='[0m]'; else _eon_mask+=0; fi ;;
+        *) _eon_mask+=? ;;
+      esac
     done
-    if [[ $_eon_path != "''${PATH-}:" ]]; then
+    if [[ $_eon_mask == *[!01]* ]]; then
+      _eon_guess=$_eon_mask
+      # Native configuration may have unexported PATH or HOME.
+      _eon_status=0
+      _eon_init=$(export HOME; PATH=''${PATH-} "$_eon_shell_init/../../../../bin/.eon-wrapped" --eon-atuin-init bash \
+        "$_eon_tail/atuin" "$_eon_bind") || _eon_status=$?
+      _eon_mask=''${_eon_init%%$'\n'*}
+      if [[ $_eon_mask == *[!01m]* || $_eon_mask == *m*m* || $_eon_mask != $_eon_guess \
+          || ($_eon_status == [34] && $_eon_init != "$_eon_mask") \
+          || ($_eon_status == 0 && ($_eon_bind == off || $_eon_init != *$'\n'?*)) ]]; then
+        _eon_status=1
+      fi
+    fi
+    if [[ $_eon_status == [034] && $_eon_mask == *m* ]]; then
+      _eon_before=''${_eon_mask%%m*}
+      _eon_mise=''${_eon_dirs[''${#_eon_before}]:-.}/mise
+      if [[ $_eon_mise == "~/"* ]]; then _eon_mise=$HOME''${_eon_mise:1}; fi
+    fi
+    if [[ $_eon_status == [034] && $_eon_mask == *1* ]]; then
+      _eon_path=
+      for _eon_i in "''${!_eon_dirs[@]}"; do
+        [[ ''${_eon_mask:_eon_i:1} == 1 ]] || _eon_path+=''${_eon_dirs[_eon_i]}:
+      done
       _eon_path+=$_eon_tail
       # Even assigning the same PATH clears commands pinned with hash -p.
       [ "$_eon_path" = "''${PATH-}" ] || PATH=$_eon_path
@@ -254,19 +308,33 @@ let
     if [[ $EON_SHELL_ZOXIDE == 1 ]] && ! declare -F __zoxide_hook >/dev/null; then
       source "$_eon_shell_init/zoxide-bash" || printf '%s\n' 'eon: cannot initialize Zoxide' >&2
     fi
-    if [[ $EON_SHELL_ATUIN == 1 ]] && ! declare -F __atuin_history >/dev/null; then
-      # The adapter prints a host Atuin's own init script, exits 3 without one,
-      # and reports any other failure itself. Native configuration may have left
-      # PATH unexported or unset, so the adapter gets the one this shell uses.
-      if _eon_init=$(PATH=''${PATH-} "$_eon_shell_init/../../../../bin/.eon-wrapped" --eon-atuin-init bash \
-          "$_eon_shell_init/../../atuin-fallback/atuin" "''${ATUIN_NOBIND+no}bind"); then
-        eval "$_eon_init" || printf '%s\n' 'eon: cannot initialize Atuin' >&2
-      elif [[ $? == 3 ]]; then
+    if [[ $_eon_bind != off ]]; then
+      if [[ $_eon_status == 0 ]]; then
+        eval "''${_eon_init#*$'\n'}" || printf '%s\n' 'eon: cannot initialize Atuin' >&2
+      elif [[ $_eon_status == 3 ]]; then
         source "$_eon_shell_init/atuin-bash''${ATUIN_NOBIND+-nobind}" \
           || printf '%s\n' 'eon: cannot initialize Atuin' >&2
       fi
     fi
     if [[ $EON_SHELL_CARAPACE == 1 ]] && ! declare -F _carapace_completer >/dev/null; then
+      # Native config can select a different Carapace directory.
+      _eon_new=''${XDG_CONFIG_HOME:-''${HOME-}/.config}/carapace/bin
+      [[ -n ''${XDG_CONFIG_HOME:-''${HOME-}} && -d $_eon_new ]] || _eon_new=
+      if [[ $_eon_new != "$_eon_cbin" || ( -n $_eon_new && :''${PATH-}: != *":$_eon_new:"* ) ]]; then
+        _eon_path= _eon_rest=''${PATH+$PATH:}
+        while [[ -n $_eon_rest ]]; do
+          _eon_entry=''${_eon_rest%%:*} _eon_rest=''${_eon_rest#*:}
+          [[ -n $_eon_cbin && $_eon_entry == "$_eon_cbin" ]] || _eon_path+=$_eon_entry:
+        done
+        if [[ -n $_eon_new && :$_eon_path != *":$_eon_new:"* ]]; then
+          _eon_path=$_eon_new:$_eon_path
+        fi
+        _eon_path=''${_eon_path%:}
+        [ "$_eon_path" = "''${PATH-}" ] || PATH=$_eon_path
+        _eon_cbin=$_eon_new
+      fi
+      unset _eon_new
+      [[ -z $_eon_cbin ]] || export PATH
       _eon_completions=$(complete -p 2>/dev/null) || _eon_completions=
       source "$_eon_shell_init/carapace-bash" || printf '%s\n' 'eon: cannot initialize Carapace' >&2
       if [[ -n $_eon_completions ]]; then
@@ -275,8 +343,9 @@ let
       unset _eon_completions
     fi
     # Last, so Eon's Starship still sees only the user's PROMPT_COMMAND.
-    if [[ $EON_SHELL_MISE == 1 ]] && ! declare -F _mise_hook >/dev/null \
-      && _eon_mise=$(type -P mise); then
+    _eon_mise=''${BASH_CMDS[mise]-$_eon_mise}
+    if [[ $EON_SHELL_MISE == 1 && -n $_eon_mise ]] && ! declare -F _mise_hook >/dev/null; then
+      [[ $_eon_mise == */* ]] || _eon_mise=./$_eon_mise
       _eon_mise=$("$_eon_mise" activate bash 2>/dev/null) && [[ -n $_eon_mise ]] && eval "$_eon_mise"
     fi
     _eon_has_command_marks() {
@@ -332,8 +401,9 @@ let
       fi
     fi
     unset -f _eon_has_command_marks
-    unset _eon_bin _eon_tail _eon_rest _eon_path _eon_entry _eon_init
+    unset _eon_bin _eon_cbin _eon_tail _eon_rest _eon_path _eon_entry _eon_init
     unset _eon_shell_init _eon_default_ps1 _eon_default_ps2 _eon_mise
+    unset _eon_bind _eon_status _eon_mask _eon_dirs _eon_i _eon_before _eon_guess
   '';
 
   shellTree = pkgs.runCommand "eon-shell" { } ''
@@ -343,7 +413,8 @@ let
     cp -r ${shellInit} "$out/init"
     for mask in $(seq 0 15); do
       mkdir -p "$out/nu/$mask"
-      install -m644 ${nuBase} "$out/nu/$mask/eon.nu"
+      echo "const _eon_enabled = $((mask & 4))" > "$out/nu/$mask/eon.nu"
+      cat ${nuBase} >> "$out/nu/$mask/eon.nu"
       if ((mask & 1)); then cat ${nuStarship} >> "$out/nu/$mask/eon.nu"; fi
       if ((mask & 2)); then cat ${nuZoxide} >> "$out/nu/$mask/eon.nu"; fi
       if ((mask & 4)); then cat ${nuAtuin} >> "$out/nu/$mask/eon.nu"; fi
