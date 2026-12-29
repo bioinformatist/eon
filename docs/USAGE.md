@@ -2269,7 +2269,8 @@ programs, files or services.
 decline; 1 for failed checks/builds/selection, invalid configuration or absent
 noninteractive confirmation; 2 for invalid arguments; 3 for a missing target;
 4 for a typed refusal; and 130 for a handled interrupt. It reports the actual
-selection after failures and cancellation. `eon update --check` exits 0 once
+selection after failures and interrupts. After a decline it reports that Eon
+changed nothing and does not read the profile again. `eon update --check` exits 0 once
 it has checked, even when it reports that Eon may not install the update;
 1 when GitHub could not answer; 2 for invalid arguments; 3 when the named
 profile or entry does not exist; and 130 for a handled interrupt. Both modes

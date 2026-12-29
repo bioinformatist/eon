@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- For archive installs, `eon update` reports a missing target without blaming the archive’s origin, identifies interruptions at confirmation and keeps competing updates out until it reads the result (`eon-hh1ui`).
+- `eon update` withdraws the install offer when release checks fail, timestamps ambiguous checks, skips another Nix read on decline and distinguishes failed profile reads from changes (`eon-ehqd3`).
 - `eon update` now shows the calling window’s version when available and gives specific guidance for configuration and launcher failures (`eon-wnrv1`).
 - `eon update --check` no longer suggests removing a pinned profile entry for a package other than Eon (`eon-9h55v`).
 - `eon update` now names both Nix profiles and refuses to choose when separate profiles share a generation (`eon-51v1e`).

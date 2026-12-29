@@ -121,6 +121,10 @@ pub(super) fn inspect(
     places: &Places,
     now: SystemTime,
 ) -> Option<Report> {
+    #[cfg(all(test, target_os = "linux", target_arch = "x86_64"))]
+    if let Some(probe) = tests::ON_INSPECT.take() {
+        probe();
+    }
     let explicit = prefix.is_some();
     let prefix = prefix.map(Path::to_path_buf).or_else(|| {
         places
@@ -368,6 +372,7 @@ pub(super) fn inspect(
         } else {
             "Run eon update --install for this prefix; the installed helper verifies signed checksums with your independently trusted signer.".into()
         };
+        report.availability = unknown(None);
         report.capability = Capability {
             install: true,
             reason: None,
@@ -399,11 +404,14 @@ pub(super) fn install(
     mut report: Report,
     invoked: Build,
     places: &Places,
-    system: &System,
+    system: &dyn Host,
 ) -> Report {
     report.operation = Some("install");
     let before = report.direct.clone();
-    transact(request, &mut report, &invoked, places, system);
+    let lock = lock_for_install(request, &mut report);
+    if let (Some(_), Some(before)) = (&lock, &before) {
+        transact(request, &mut report, before, &invoked, places, system);
+    }
     let interrupted = INTERRUPTED.swap(false, Ordering::Relaxed);
     if let Some(prefix) = report.prefix.clone() {
         let after = inspect(Some(&prefix), invoked, places, SystemTime::now()).unwrap();
@@ -475,15 +483,9 @@ pub(super) fn install(
     report
 }
 
-fn transact(
-    request: &Request,
-    report: &mut Report,
-    invoked: &Build,
-    places: &Places,
-    system: &System,
-) {
+fn lock_for_install(request: &Request, report: &mut Report) -> Option<fs::File> {
     if report.error.is_some() {
-        return;
+        return None;
     }
     if request.prefix.is_none() && (request.json || request.yes || !std::io::stdin().is_terminal())
     {
@@ -492,7 +494,7 @@ fn transact(
             "confirm",
             "--yes and noninteractive Install require an explicit or configured prefix".into(),
         );
-        return;
+        return None;
     }
     if let Some(reason) = report.capability.reason {
         report.refuse(
@@ -504,16 +506,25 @@ fn transact(
                 .clone()
                 .unwrap_or_else(|| reason.into()),
         );
-        return;
+        return None;
     }
-    let before = report.direct.clone().unwrap();
-    if let Some(message) = write_problem(&before.prefix) {
+    let prefix = &report.direct.as_ref().unwrap().prefix;
+    if let Some(message) = write_problem(prefix) {
         report.refuse("target-unwritable", "resolve", message);
-        return;
+        return None;
     }
-    let Some(_lock) = update_lock(report, &before.prefix.join(".eon-update.lock"), "prefix") else {
-        return;
-    };
+    let path = prefix.join(".eon-update.lock");
+    update_lock(report, &path, "prefix")
+}
+
+fn transact(
+    request: &Request,
+    report: &mut Report,
+    before: &Snapshot,
+    invoked: &Build,
+    places: &Places,
+    system: &dyn Host,
+) {
     // Metadata discovers the pinned URL; only the installed helper verifies its bytes.
     refresh(report, system);
     if report.error.is_some() {
@@ -543,25 +554,24 @@ fn transact(
     if needs_consent && !consent(request, report, displayed) {
         return;
     }
-    if inspect(
+    let after = inspect(
         report.prefix.as_deref(),
         invoked.clone(),
         places,
         SystemTime::now(),
     )
     .filter(|after| after.capability.install)
-    .and_then(|after| after.direct)
-    .as_ref()
-        != Some(&before)
-    {
+    .and_then(|after| after.direct);
+    if needs_consent && INTERRUPTED.load(Ordering::Relaxed) {
+        report.fail("interrupted", "confirm", "Install interrupted".into());
+        return;
+    }
+    if after.as_ref() != Some(before) {
         report.refuse(
             "target-changed",
             "select",
             "The installation or signer file changed, or installation is no longer allowed.".into(),
         );
-        return;
-    }
-    if INTERRUPTED.load(Ordering::Relaxed) {
         return;
     }
     if already_current {
@@ -787,6 +797,9 @@ fn refresh(report: &mut Report, host: &dyn Host) {
     match releases(host, Instant::now(), NETWORK_DEADLINE) {
         Err((reason, message)) => {
             report.availability = unknown(Some(reason));
+            if report.capability.install {
+                report.capability = undecided(Some("Check again once GitHub answers.".into()));
+            }
             report.fail("remote-unavailable", "check", message);
         }
         Ok(None) => unavailable(
@@ -851,6 +864,108 @@ pub(super) mod tests {
     };
 
     const HASH: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    thread_local! {
+        pub(super) static ON_INSPECT: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    fn install_fixture(tree: &Tree) -> (PathBuf, Places) {
+        let (prefix, mut places) = payload(tree);
+        let helper = prefix.join("current/nix/store/product/bin/eon-install");
+        fs::write(&helper, "#!/bin/sh\n: > \"$0.called\"\nexit 99\n").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        places.installer = Some(helper);
+        let signer = tree.0.join("signers");
+        fs::write(&signer, "fixture signer").unwrap();
+        places.signers = Some(signer);
+        (prefix, places)
+    }
+
+    fn run_install(
+        prefix: &Path,
+        places: &Places,
+        curl: Option<PathBuf>,
+        probe: impl FnOnce() + 'static,
+    ) -> Report {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                ON_INSPECT.set(None);
+            }
+        }
+        let request = Request {
+            prefix: Some(prefix.to_owned()),
+            json: true,
+            yes: true,
+            operation: Some("install"),
+            selection: Ok(None),
+        };
+        let system = System {
+            version: "fixture",
+            curl,
+        };
+        let local = inspect(Some(prefix), invoked(), places, at(0)).unwrap();
+        assert!(local.capability.install);
+        let _clear = Clear;
+        ON_INSPECT.set(Some(Box::new(probe)));
+        install(&request, local, invoked(), places, &system)
+    }
+
+    #[test]
+    fn interrupt_after_direct_consent_still_names_confirm() {
+        let tree = Tree::new();
+        let (prefix, places) = install_fixture(&tree);
+        let curl = tree.0.join("curl");
+        let body = json!([release("0.1.22", &"b".repeat(64))]);
+        fs::write(&curl, format!("#!/bin/sh\nprintf '%s\\n200' '{body}'\n")).unwrap();
+        fs::set_permissions(&curl, fs::Permissions::from_mode(0o755)).unwrap();
+        let report = {
+            let _signals = super::super::tests::SIGNAL_TEST.lock().unwrap();
+            run_install(&prefix, &places, Some(curl), || {
+                INTERRUPTED.store(true, Ordering::Relaxed);
+            })
+        };
+        assert_eq!(report.status(), 130, "{report:?}");
+        assert_eq!(report.json()["error"]["stage"], "confirm");
+        let signer = places.signers.clone().unwrap();
+        let _signals = super::super::tests::SIGNAL_TEST.lock().unwrap();
+        let stopped = run_install(&prefix, &places, Some(tree.0.join("curl")), move || {
+            fs::write(signer, "replacement").unwrap();
+            INTERRUPTED.store(true, Ordering::Relaxed);
+        });
+        assert_eq!(stopped.status(), 130);
+        assert_eq!(stopped.json()["error"]["stage"], "confirm");
+        assert!(!places.installer.unwrap().with_extension("called").exists());
+    }
+
+    #[test]
+    fn direct_update_stays_busy_through_failed_install_readback() {
+        let signals = super::super::tests::SIGNAL_TEST.lock().unwrap();
+        let tree = Tree::new();
+        let (prefix, places) = install_fixture(&tree);
+        let (ready, reading) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let timeout = Duration::from_secs(10);
+        let update = || run_install(&prefix, &places, None, || {});
+        let (first, second) = thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                run_install(&prefix, &places, None, move || {
+                    ready.send(()).unwrap();
+                    resumed.recv_timeout(timeout).unwrap();
+                })
+            });
+            reading.recv_timeout(timeout).unwrap();
+            let second = update();
+            resume.send(()).unwrap();
+            (first.join().unwrap(), second)
+        });
+        drop(signals);
+        assert_eq!(first.json()["error"]["code"], "remote-unavailable");
+        assert_eq!(first.json()["selection"]["state"], "unchanged");
+        assert_eq!(second.status(), 4, "{second:?}");
+        assert_eq!(second.json()["error"]["code"], "operation-busy");
+        assert_eq!(update().json()["error"]["code"], "remote-unavailable");
+    }
 
     #[test]
     fn human_install_reports_the_actual_archive_after_interruption() {
@@ -946,6 +1061,44 @@ pub(super) mod tests {
             inspect(Some(prefix), invoked(), places, UNIX_EPOCH).unwrap(),
             &fake,
         )
+    }
+
+    #[test]
+    fn direct_remote_failure_withdraws_the_install_offer() {
+        let tree = Tree::new();
+        let (prefix, mut places) = payload(&tree);
+        let helper = prefix.join("current/nix/store/product/bin/eon-install");
+        fs::write(&helper, "").unwrap();
+        fs::set_permissions(&helper, fs::Permissions::from_mode(0o755)).unwrap();
+        places.installer = Some(helper);
+        let signer = tree.0.join("signers");
+        fs::write(&signer, "fixture signer").unwrap();
+        places.signers = Some(signer);
+        for (response, reason) in [
+            (Err(("offline", "Could not resolve host".into())), "offline"),
+            (Ok((403, vec![])), "rate-limited"),
+            (Ok((429, vec![])), "rate-limited"),
+        ] {
+            let fake = Fake {
+                responses: vec![("releases?", response)],
+                ..Fake::default()
+            };
+            let local = inspect(Some(&prefix), invoked(), &places, at(0)).unwrap();
+            assert!(local.capability.install);
+            let report = check_remote(local, &fake);
+            let json = report.json();
+            assert_eq!(report.status(), 1);
+            assert_eq!(json["error"]["code"], "remote-unavailable");
+            assert_eq!(json["error"]["stage"], "check");
+            assert_eq!(
+                json["availability"],
+                json!({"state":"unknown","candidate":null,"reason":reason})
+            );
+            assert_eq!(json["capability"]["install"], false);
+            assert!(json["capability"]["reason"].is_null());
+            assert!(!json.to_string().contains("update --install"));
+            assert!(!report.human().contains("Eon may update"));
+        }
     }
 
     #[test]

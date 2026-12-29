@@ -120,6 +120,7 @@ pub(crate) fn run(arguments: &[OsString], invoked: Build, inputs: eon_runtime::I
                 report.error.as_mut().unwrap().next_step = Some(message);
             } else {
                 report.outcome = "checked";
+                report.checked_at = Some(rfc3339(SystemTime::now()));
                 report.error = None;
             }
         }
@@ -2106,7 +2107,7 @@ fn externally_managed() -> String {
         .into()
 }
 
-fn install(request: &Request, invoked: Build, places: &Places, system: &System) -> Report {
+fn install(request: &Request, invoked: Build, places: &Places, system: &dyn Host) -> Report {
     if request.selection.as_ref().unwrap().is_none()
         && let Some(report) = direct::inspect(
             request.prefix.as_deref(),
@@ -2141,7 +2142,7 @@ fn install(request: &Request, invoked: Build, places: &Places, system: &System) 
     report
 }
 
-fn install_inner(request: &Request, invoked: Build, places: &Places, system: &System) -> Report {
+fn install_inner(request: &Request, invoked: Build, places: &Places, system: &dyn Host) -> Report {
     let explicit = request.selection.as_ref().unwrap();
     let mut report = inspect(
         explicit.as_ref(),
@@ -2215,20 +2216,35 @@ fn install_inner(request: &Request, invoked: Build, places: &Places, system: &Sy
             .and_then(|source| source.attribute.as_deref())
             .unwrap_or("unknown")
     ));
-    if !consent(request, &mut report, displayed) {
-        observe(&mut report, &before, &target, &invoked, places, system);
+    let confirmed = consent(request, &mut report, displayed);
+    if INTERRUPTED.swap(false, Ordering::Relaxed) {
+        report.fail(
+            "interrupted",
+            "confirm",
+            "Install interrupted; reporting the actual selection".into(),
+        );
+    }
+    if !confirmed || report.error.is_some() {
+        if report.outcome == "cancelled" {
+            report.selection = Some(Selection {
+                state: "unchanged",
+                selected: None,
+                source: None,
+            });
+        } else {
+            observe(&mut report, &before, &target, &invoked, places, system);
+        }
         return report;
     }
+    let revalidate = |changed: &str| match snapshot(&target, system) {
+        Ok(after) if after == before => Ok(()),
+        Ok(_) => Err(("target-changed", "select", changed.to_owned())),
+        Err(("target-changed", message)) => Err(("target-changed", "select", message)),
+        Err((_, message)) => Err(("selection-failed", "select", message)),
+    };
     let mut ran_nix = false;
     let result = (|| {
-        if snapshot(&target, system).as_ref() != Ok(&before) {
-            return Err((
-                "target-changed",
-                "select",
-                "profile identity, source, entry or selection changed since it was displayed"
-                    .into(),
-            ));
-        }
+        revalidate("profile identity, source, entry or selection changed since it was displayed")?;
         if INTERRUPTED.load(Ordering::Relaxed) {
             return Err(("interrupted", "confirm", "Install interrupted".into()));
         }
@@ -2249,13 +2265,7 @@ fn install_inner(request: &Request, invoked: Build, places: &Places, system: &Sy
             ));
         }
         // Version probing can take time: revalidate again immediately before mutation.
-        if snapshot(&target, system).as_ref() != Ok(&before) {
-            return Err((
-                "target-changed",
-                "select",
-                "profile changed before Nix upgrade".into(),
-            ));
-        }
+        revalidate("profile changed before Nix upgrade")?;
         let _ = writeln!(
             stderr(),
             "eon update: fetching/building and selecting with Nix; Ctrl+C cancels"
@@ -2705,7 +2715,7 @@ fn snapshot(target: &Selector, host: &dyn Host) -> Result<Snapshot, Trouble> {
     let index = others
         .iter()
         .position(|element| element.name == target.entry)
-        .ok_or(("selection-failed", "profile entry disappeared".into()))?;
+        .ok_or(("target-changed", "profile entry disappeared".into()))?;
     let element = others.remove(index);
     if fs::canonicalize(&target.profile).map_err(unreadable)? != generation
         || profile_location(&target.profile).map_err(unreadable)? != location
@@ -2757,7 +2767,7 @@ mod compat_cases_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    static SIGNAL_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static SIGNAL_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
     use std::{
         cell::RefCell,
         collections::HashMap,
@@ -2922,6 +2932,8 @@ mod tests {
 
     #[derive(Default)]
     pub(super) struct Fake {
+        pub(super) interrupt_at_confirm: bool,
+        pub(super) readback_interrupts: RefCell<Vec<bool>>,
         pub(super) listings: HashMap<PathBuf, Result<Vec<u8>, Trouble>>,
         /// Responses by URL prefix after the API root.
         pub(super) responses: Vec<(&'static str, Response)>,
@@ -2931,6 +2943,11 @@ mod tests {
 
     impl Host for Fake {
         fn profile_list(&self, profile: &Path) -> Result<Vec<u8>, Trouble> {
+            if self.interrupt_at_confirm && !self.requests.borrow().is_empty() {
+                self.readback_interrupts
+                    .borrow_mut()
+                    .push(INTERRUPTED.load(Ordering::Relaxed));
+            }
             self.listings
                 .get(profile)
                 .cloned()
@@ -2938,6 +2955,9 @@ mod tests {
         }
 
         fn get(&self, url: &str, _accept: &str, limit: Duration) -> Response {
+            if self.interrupt_at_confirm {
+                INTERRUPTED.store(true, Ordering::Relaxed);
+            }
             self.requests.borrow_mut().push(url.into());
             self.limits.borrow_mut().push(limit);
             self.responses
@@ -3340,6 +3360,21 @@ mod tests {
         for fd in [input.as_fd(), high.as_fd()] {
             assert_eq!(platform::readable(fd, &wait), Ok(true));
         }
+    }
+
+    #[test]
+    fn interrupted_confirmation_consumes_the_signal_before_its_only_profile_read() {
+        let _signals = SIGNAL_TEST.lock().unwrap();
+        let tree = Tree::new();
+        let (places, mut fake) = edge_install(&tree, receipt(Some(OLD), BUILD));
+        fake.responses = vec![("commits/edge", Ok((200, OLD.as_bytes().to_vec())))];
+        fake.interrupt_at_confirm = true;
+        let path = places.user_profiles[0].to_str().unwrap();
+        let args = ["--install", "--json", "--profile", path, "--entry", "eon"];
+        let report = install(&parse(&words(&args)), invoked(), &places, &fake);
+        assert_eq!(report.status(), 130, "{report:?}");
+        assert_eq!(report.json()["error"]["stage"], "confirm");
+        assert_eq!(*fake.readback_interrupts.borrow(), [false]);
     }
 
     #[test]

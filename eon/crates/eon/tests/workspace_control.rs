@@ -6801,6 +6801,16 @@ fn update_handoff_preserves_the_process_boundary_and_bounds_script_recursion() {
         assert!(String::from_utf8_lossy(&output.stderr).contains("EON_UPDATE_HANDOFF"));
         let next = report["capability"]["next_step"].as_str().unwrap();
         assert_update_advice(next, "--prefix /ABS/PREFIX");
+        if mode == "--check" {
+            assert_eq!(report["outcome"], "checked");
+            assert!(
+                report["checked_at"]
+                    .as_str()
+                    .is_some_and(|time| time.ends_with('Z'))
+            );
+        } else {
+            assert!(report["checked_at"].is_null());
+        }
         if mode == "--install" {
             assert_eq!(report["error"]["code"], "install-ambiguous");
             assert_eq!(report["error"]["next_step"], next);
@@ -7227,6 +7237,11 @@ fn update_check_reports_a_profile_entry_as_one_json_object_without_changing_it()
         &stubs.join("nix"),
         format!(
             r#"#!/bin/sh
+if [ "$1 $2" = 'profile list' ] && [ -f '{r}/prompt-reads' ]; then echo read >> '{r}/prompt-reads'; fi
+if [ "$1 $2" = 'profile list' ] && [ -f '{r}/interrupt-result' ]; then
+  rm '{r}/interrupt-result'; kill -INT "$PPID"; exit 1
+fi
+if [ "$1" = --version ] && [ -f '{r}/break-at-version' ]; then rm '{r}/listing.json'; fi
 case "$1 $2" in
   '--version ') if [ -f '{r}/nix-version' ]; then cat '{r}/nix-version'; else echo 'nix (Nix) 2.34.1'; fi; exit ;;
   'profile list') if [ "$(cat '{r}/mode')" = read-cancel ]; then echo $$ > '{r}/read-manager-pid'; exec sleep 300; fi; cat '{r}/listing.json'; exit ;;
@@ -7241,6 +7256,7 @@ case "$1 $2" in
     esac
     cp '{r}/after.json' '{r}/listing.json'
     ln -sfn profile-2-link '{p}'
+    if [ "$(cat '{r}/mode')" = interrupt-result ]; then : > '{r}/interrupt-result'; fi
     if [ "$(cat '{r}/mode')" = late-fail ]; then exit 1; fi ;;
   *) exit 99 ;;
 esac
@@ -7271,6 +7287,9 @@ esac
     assert_unseen_install_refused(silent, broken_stderr());
     assert!(!root.join("upgrade-argv").exists());
 
+    let reads = root.join("prompt-reads");
+    let mut prompt_counts = Vec::new();
+    let mut decline = String::new();
     for ending in [
         "decline",
         "interrupt",
@@ -7362,6 +7381,7 @@ esac
                 }
                 thread::sleep(Duration::from_millis(20));
             }
+            fs::write(&reads, "").unwrap();
             match ending {
                 "interrupt" => {
                     let _ =
@@ -7383,6 +7403,9 @@ esac
         let status = child
             .exit(Instant::now() + Duration::from_secs(10))
             .unwrap_or_else(|| panic!("{ending}: helper did not finish"));
+        if matches!(ending, "decline" | "interrupt") {
+            prompt_counts.push((ending, fs::read_to_string(&reads).unwrap().lines().count()));
+        }
         assert_eq!(
             status_flags(&device),
             flags,
@@ -7424,6 +7447,9 @@ esac
                     "{output:?}"
                 );
             }
+        }
+        if ending == "decline" {
+            decline = stdout(&output).to_owned();
         }
         assert!(!root.join("upgrade-argv").exists());
         assert_eq!(
@@ -7739,6 +7765,9 @@ esac
     symlink(&environment_b, root.join("profiles/profile-2-link")).unwrap();
     fs::write(root.join("after.json"), install_b.to_string()).unwrap();
     reset();
+    fs::write(root.join("mode"), "interrupt-result").unwrap();
+    let interrupted = check(binary, &install);
+    reset();
     fs::write(root.join("mode"), "fail").unwrap();
     let output = check(binary, &install);
     assert_eq!(output.status.code(), Some(1));
@@ -7773,7 +7802,57 @@ esac
     assert_eq!(report(&output)["error"]["code"], "target-changed");
     assert_eq!(report(&output)["selection"]["source"]["policy"], "main");
     assert!(!root.join("upgrade-argv").exists());
+    reset();
+    fs::write(root.join("changed.json"), listing.to_string()).unwrap();
+    let removed = check(binary, &install);
+    assert!(!root.join("upgrade-argv").exists());
+    let results = serde_json::json!({
+        "removed": [removed.status.code(), report(&removed)["error"]["code"]],
+        "interrupted": [interrupted.status.code(), report(&interrupted)["selection"]["selected"]["revision"]],
+        "decline": decline.lines().filter(|line| line.starts_with("Select")).collect::<Vec<_>>(),
+    });
+    assert_eq!(
+        results,
+        serde_json::json!({
+            "removed": [4, "target-changed"],
+            "interrupted": [130, new],
+            "decline": ["Selection: unchanged"],
+        })
+    );
     executable(&curl, original_curl);
+    let original_curl = fs::read_to_string(&curl).unwrap();
+    let mut failures = Vec::new();
+    for at_version in [false, true] {
+        reset();
+        if at_version {
+            fs::write(root.join("break-at-version"), "").unwrap();
+            executable(&curl, &original_curl);
+        } else {
+            executable(
+                &curl,
+                format!(
+                    "#!/bin/sh\nrm -f '{}/listing.json'\n{}",
+                    root.display(),
+                    original_curl
+                ),
+            );
+        }
+        let output = check(binary, &install);
+        let value = report(&output);
+        failures.push(serde_json::json!([
+            output.status.code(),
+            value["error"]["code"],
+            value["error"]["stage"],
+            value["selection"]["state"]
+        ]));
+        assert!(!root.join("upgrade-argv").exists());
+    }
+    fs::remove_file(root.join("break-at-version")).unwrap();
+    let expected = serde_json::json!([1, "selection-failed", "select", "unknown"]);
+    assert_eq!(
+        (prompt_counts, failures),
+        (vec![("decline", 0), ("interrupt", 1)], vec![expected; 2])
+    );
     reset();
     fs::write(root.join("mode"), "fail").unwrap();
     // Configured target works from a window's pinned binary, without routing to a window.
@@ -30242,6 +30321,12 @@ esac
         assert_eq!(output.status.code(), Some(status), "{output:?}");
         let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["error"]["code"], code);
+        if !selector {
+            assert_eq!(
+                report["availability"],
+                serde_json::json!({"state":"unknown", "reason":null, "candidate":null})
+            );
+        }
         assert_eq!(report["selection"]["state"], "unchanged");
         assert!(!args_file.exists());
     }
