@@ -291,9 +291,11 @@ Set the first if neither is set. To use another folder for one command, run
 works only with `record-start`, `record-end` and `quarry-overlap`.
 
 If you have state to keep, stop the scheduler, all jobs and every other `rota`
-or `eon agent` command, such as `eon agent run`, before changing `state_file`.
+or `eon agent` command, such as `eon agent run`. Wait for them all to exit
+before changing `state_file`.
 Move rota's state from the old directory, including hidden files, into
 `<dir>/boat-state/` (mode `0700`) without overwriting existing files.
+After the move, `rota ps --all` still shows the old log paths for finished runs.
 
 The scheduler uses `<dir>/boat-state/slots/queue/.lock` and jobs use
 `slots/queue/.lock` beside `state_file`. If these paths do not refer to the

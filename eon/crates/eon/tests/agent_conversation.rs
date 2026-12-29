@@ -266,12 +266,15 @@ fn moving_the_claude_store_link_starts_a_new_conversation() {
     assert_eq!(first.started(), None);
     first.report(PROMPT, X, &window);
     assert_eq!(first.end().0, 0);
+    let second = window.open("t1", 2);
+    assert_eq!(second.started().as_deref(), Some(X));
+    assert_eq!(second.end().0, 0);
 
     fs::remove_file(&link).unwrap();
     symlink(&b, &link).unwrap();
-    let second = window.open("t1", 2);
-    assert_eq!(second.started(), None);
-    assert_eq!(second.end().0, 0);
+    let third = window.open("t1", 3);
+    assert_eq!(third.started(), None);
+    assert_eq!(third.end().0, 0);
 }
 
 #[test]

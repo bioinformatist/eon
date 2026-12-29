@@ -11219,6 +11219,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn pending_background_popup_cannot_move_its_tab() {
+        let mut set = one_terminal_set();
+        set.workspaces[0].home = Some("/".into());
+        let create = Action::Workspace(WorkspaceAction::CreateTab);
+        set.dispatch("new", None, create, prepared, |_| Ok(()))
+            .unwrap();
+        let focus = Action::Workspace(WorkspaceAction::FocusId("t1".into()));
+        set.dispatch("focus", None, focus, prepared, |_| Ok(()))
+            .unwrap();
+        let before = set.clone();
+        let caller = &before.snapshot().tabs[1].popups[0].session;
+        let action = Action::Workspace(WorkspaceAction::Move(Direction::Left));
+        let result = set.dispatch("move", Some(caller), action, prepared, |_| Ok(()));
+        assert_eq!(result.unwrap_err().code, "choose-directory-first");
+        assert_eq!(set, before);
+    }
+
+    #[test]
     fn a_finished_caller_tab_can_move_both_ways_while_the_active_tab_waits() {
         let mut set = one_terminal_set();
         set.workspaces[0].home = Some("/".into());
