@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon update` now names both Nix profiles and refuses to choose when separate profiles share a generation (`eon-51v1e`).
+- `eon update --check --json` now preserves its report and exit status when writing to stderr fails (`eon-hjgun`).
+- Archive updates now stop if the allowed signers file changes or disappears while you confirm the installation (`eon-xkrvl`).
 - `eon tutor` explains when the sidebar is off, handles progress updates
   during listing and reports lock and picker output failures accurately (eon-6t4uq).
 - `eon doctor` now reports an unusable NVIDIA cache lock even before staging

@@ -243,7 +243,7 @@ pub(crate) fn write_stdout(output: &str, status: u8) -> u8 {
         Ok(()) => status,
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => status,
         Err(error) => {
-            eprintln!("eon: cannot write stdout: {error}");
+            let _ = writeln!(io::stderr(), "eon: cannot write stdout: {error}");
             1
         }
     }

@@ -6737,6 +6737,24 @@ fn assert_update_advice(text: &str, extra: &str) {
     assert!(ok && bad.iter().all(|s| !text.contains(s)), "{text}");
 }
 
+fn assert_unseen_install_refused(mut command: Command, sink: Stdio) {
+    let (mut leader, device) = pseudo_terminal();
+    leader.write_all(b"y\n").unwrap();
+    command
+        .stdin(Stdio::from(device))
+        .stdout(Stdio::piped())
+        .stderr(sink);
+    let mut child = TerminalChild::spawn(&mut command, vec![leader]);
+    let out = child.guard.0.stdout.take().unwrap();
+    let stdout = thread::spawn(move || std::io::read_to_string(out).unwrap());
+    let status = child
+        .exit(Instant::now() + Duration::from_secs(10))
+        .expect("unseen install did not finish");
+    let stdout = stdout.join().unwrap();
+    assert_eq!(status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("Selection: unchanged"), "{stdout}");
+}
+
 #[test]
 fn update_check_reports_a_profile_entry_as_one_json_object_without_changing_it() {
     let root = temporary_directory();
@@ -6822,8 +6840,9 @@ fn update_check_reports_a_profile_entry_as_one_json_object_without_changing_it()
     let path = std::iter::once(stubs.clone())
         .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap()))
         .collect::<Vec<_>>();
-    let check = |program: &Path, arguments: &[&OsStr]| {
-        eon_command(program)
+    let command = |program: &Path, arguments: &[&OsStr]| {
+        let mut command = eon_command(program);
+        command
             .arg("update")
             .args(arguments)
             .env("PATH", std::env::join_paths(&path).unwrap())
@@ -6831,10 +6850,11 @@ fn update_check_reports_a_profile_entry_as_one_json_object_without_changing_it()
             .env("XDG_STATE_HOME", root.join("state"))
             .env("USER", "eon-update-test-nobody")
             .env("EON_CURL", &curl)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap()
+            .stdin(Stdio::null());
+        command
     };
+    let check =
+        |program: &Path, arguments: &[&OsStr]| command(program, arguments).output().unwrap();
     let report = |output: &Output| -> serde_json::Value {
         serde_json::from_slice(&output.stdout).unwrap_or_else(|_| panic!("{output:?}"))
     };
@@ -6901,6 +6921,34 @@ fn update_check_reports_a_profile_entry_as_one_json_object_without_changing_it()
         fs::read_link(&profile).unwrap(),
         Path::new("profile-1-link")
     );
+
+    let broken_stderr = || {
+        let (peer, errors) = UnixStream::pair().unwrap();
+        drop(peer);
+        Stdio::from(std::os::fd::OwnedFd::from(errors))
+    };
+    let invalid = ["--check".as_ref(), "--install".as_ref(), "--json".as_ref()];
+    // No destination gives a real stdout error. Rust treats a read-only fd's EBADF as success.
+    let sink = UnixDatagram::unbound().unwrap();
+    let failed = command(binary, &invalid)
+        .stdout(Stdio::from(std::os::fd::OwnedFd::from(sink)))
+        .stderr(broken_stderr())
+        .output()
+        .unwrap();
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    for (args, expected, status) in [
+        (explicit.as_slice(), &explicit_report, 0),
+        (invalid.as_slice(), &report(&check(binary, &invalid)), 2),
+    ] {
+        let output = command(binary, args)
+            .stderr(broken_stderr())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(status), "{output:?}");
+        let mut actual = report(&output);
+        actual["checked_at"] = expected["checked_at"].clone();
+        assert_eq!(&actual, expected);
+    }
 
     // Started through the default profile, the copy finds that entry itself.
     let output = check(
@@ -7133,6 +7181,11 @@ esac
         .copied()
         .filter(|word| *word != OsStr::new("--json"))
         .collect::<Vec<_>>();
+    let mut silent = command(binary, &prompt);
+    process::session(&mut silent, process::Terminal::Stdin, false);
+    assert_unseen_install_refused(silent, broken_stderr());
+    assert!(!root.join("upgrade-argv").exists());
+
     for ending in [
         "decline",
         "interrupt",
@@ -30107,7 +30160,7 @@ esac
         assert_eq!(report["selection"]["state"], "unchanged");
         assert!(!args_file.exists());
     }
-    let human_install = |answer: Option<&[u8]>| {
+    let human_command = || {
         let mut command = eon_command(&package.join("bin/eon"));
         command
             .args(["update", "--install", "--prefix"])
@@ -30122,16 +30175,73 @@ esac
             .env("EON_CONFIG_HOME", &config);
         // Consent reads this private controlling terminal, never the test runner's.
         process::session(&mut command, process::Terminal::Stdin, false);
-        at_terminal(&mut command, answer, || {})
+        command
+    };
+    let human_install = |answer: Option<&[u8]>, meanwhile: &dyn Fn()| {
+        at_terminal(&mut human_command(), answer, meanwhile)
     };
     for answer in [b"n\n".as_slice(), b"\x04".as_slice()] {
-        let output = human_install(Some(answer));
+        let output = human_install(Some(answer), &|| {});
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         assert!(stdout(&output).contains("cancelled"), "{output:?}");
         assert!(!args_file.exists());
         assert_eq!(fs::read_link(prefix.join("current")).unwrap(), before);
     }
-    let output = human_install(Some(b"y\n"));
+    let approved = fs::read(&signers).unwrap();
+    let mut failures = Vec::new();
+    let versions = prefix.join("versions");
+    for change in ["contents", "replacement", "link into prefix", "permissions"] {
+        if change == "permissions" && rustix::process::geteuid().as_raw() == 0 {
+            continue;
+        }
+        let mode = fs::metadata(&versions).unwrap().permissions();
+        let output = human_install(Some(b"y\n"), &|| match change {
+            "permissions" => {
+                fs::set_permissions(&versions, fs::Permissions::from_mode(0o500)).unwrap()
+            }
+            "contents" => fs::write(&signers, "different signer\n").unwrap(),
+            "replacement" => {
+                let other = root.join("replacement");
+                fs::write(&other, &approved).unwrap();
+                fs::rename(other, &signers).unwrap();
+            }
+            _ => {
+                let inside = prefix.join("signers");
+                fs::rename(&signers, &inside).unwrap();
+                symlink(inside, &signers).unwrap();
+            }
+        });
+        if change == "permissions" {
+            fs::set_permissions(&versions, mode).unwrap();
+        }
+        let ran = args_file.exists();
+        let selected = fs::read_link(prefix.join("current")).unwrap();
+        if output.status.code() != Some(4)
+            || !stdout(&output).contains("target-changed")
+            || ran
+            || selected != before
+        {
+            failures.push(format!(
+                "{change}: helper ran={ran}, current={selected:?}, {output:?}"
+            ));
+        }
+        if ran {
+            fs::remove_file(&args_file).unwrap();
+        }
+        if selected != before {
+            fs::remove_file(prefix.join("current")).unwrap();
+            symlink(&before, prefix.join("current")).unwrap();
+        }
+        fs::remove_file(&signers).unwrap();
+        fs::write(&signers, &approved).unwrap();
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+    let read_only = fs::File::open(&signers).unwrap();
+    assert_unseen_install_refused(human_command(), Stdio::from(read_only));
+    assert!(!args_file.exists());
+    assert_eq!(fs::read_link(prefix.join("current")).unwrap(), before);
+
+    let output = human_install(Some(b"y\n"), &|| {});
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(stdout(&output).contains("installed"), "{output:?}");
     assert!(stdout(&output).contains(&second_hash), "{output:?}");
@@ -30155,7 +30265,7 @@ esac
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["outcome"], "unchanged");
     assert!(!args_file.exists());
-    let output = human_install(None);
+    let output = human_install(None, &|| {});
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(stdout(&output).contains("unchanged"), "{output:?}");
     assert!(!output.stderr.windows(6).any(|word| word == b"[y/N] "));

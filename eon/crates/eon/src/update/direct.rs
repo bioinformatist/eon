@@ -2,12 +2,15 @@
 use super::*;
 use std::os::unix::fs::MetadataExt;
 
+type Signer = ((u64, u64), u64, (i64, i64), (i64, i64));
+
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Snapshot {
     prefix: PathBuf,
     root: PathBuf,
     helper: Option<PathBuf>,
     identity: Vec<(u64, u64)>,
+    signer: Option<Signer>,
     source: Source,
     build: Build,
 }
@@ -314,30 +317,39 @@ pub(super) fn inspect(
     else {
         return Some(report);
     };
-    report.direct = Some(Snapshot {
+    let mut snapshot = Snapshot {
         prefix,
         root,
         helper: helper.clone(),
         identity,
+        signer: None,
         source: report.source.clone().unwrap(),
         build: report.installed.clone().unwrap(),
-    });
-    let prefix = &report.direct.as_ref().unwrap().prefix;
-    let signer_ready = places.signers.as_ref().is_some_and(|path| {
+    };
+    let prefix = &snapshot.prefix;
+    snapshot.signer = places.signers.as_ref().and_then(|path| {
         let outside =
             |path: &Path| fs::canonicalize(path).is_ok_and(|path| !path.starts_with(prefix));
         if !path.ancestors().all(outside) {
-            return false;
+            return None;
         }
-        fs::OpenOptions::new()
+        let file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
             .open(path)
-            .is_ok_and(|file| {
-                file.metadata()
-                    .is_ok_and(|meta| meta.is_file() && meta.len() > 0)
-            })
+            .ok()?;
+        let meta = file.metadata().ok()?;
+        let id = (meta.dev(), meta.ino());
+        let current = fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() == 0 || id != (current.dev(), current.ino()) {
+            return None;
+        }
+        let modified = (meta.mtime(), meta.mtime_nsec());
+        let changed = (meta.ctime(), meta.ctime_nsec());
+        Some((id, meta.len(), modified, changed))
     });
+    let signer_ready = snapshot.signer.is_some();
+    report.direct = Some(snapshot);
     if helper.is_some() && signer_ready {
         let step = if places.cli_prefix {
             let launcher = if path_launcher() == report.launcher {
@@ -520,15 +532,15 @@ fn transact(
         return;
     }
     let candidate = report.candidate_release.as_ref().unwrap();
-    eprintln!(
-        "eon update: install under {} from {} using signer {}",
+    let displayed = show_consent(format_args!(
+        "eon update: install under {} from {} using signer {}\n",
         before.prefix.display(),
         candidate.archive_url,
         places.signers.as_ref().unwrap().display()
-    );
+    ));
     let already_current = report.availability.state == "current";
     let needs_consent = !already_current || request.json || !std::io::stdin().is_terminal();
-    if needs_consent && !consent(request, report) {
+    if needs_consent && !consent(request, report, displayed) {
         return;
     }
     if inspect(
@@ -537,6 +549,7 @@ fn transact(
         places,
         SystemTime::now(),
     )
+    .filter(|after| after.capability.install)
     .and_then(|after| after.direct)
     .as_ref()
         != Some(&before)
@@ -544,8 +557,7 @@ fn transact(
         report.refuse(
             "target-changed",
             "select",
-            "Prefix identity, selection, receipts or installer changed since consent was displayed"
-                .into(),
+            "The installation or signer file changed, or installation is no longer allowed.".into(),
         );
         return;
     }
@@ -555,7 +567,8 @@ fn transact(
     if already_current {
         return;
     }
-    eprintln!(
+    let _ = writeln!(
+        stderr(),
         "eon update: downloading, verifying and selecting with the installed helper; Ctrl+C cancels"
     );
     let mut command = Command::new(before.helper.as_ref().unwrap());

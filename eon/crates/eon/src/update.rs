@@ -9,7 +9,7 @@ use std::{
     env,
     ffi::{OsStr, OsString},
     fs,
-    io::{IsTerminal, Read, Write},
+    io::{IsTerminal, Read, Write, stderr},
     os::{
         fd::AsFd,
         unix::{ffi::OsStrExt, fs::OpenOptionsExt, process::CommandExt},
@@ -210,7 +210,8 @@ fn warn_deprecated(report: &Report) {
     if let Some(target) = &report.target
         && report.install_kind == "nix-profile"
     {
-        eprintln!(
+        let _ = writeln!(
+            stderr(),
             "eon update: Nix profile support is deprecated and will be removed in a later \
              release. Update with Nix instead: nix profile upgrade --profile {} --refresh {}",
             report.profile_word(),
@@ -228,13 +229,14 @@ fn print_report(report: &Report, json: bool) -> u8 {
     let status = crate::doctor::write_stdout(&output, report.status());
     // The object has no place for why discovery could not decide.
     if json && report.capability.reason == Some("install-ambiguous") {
-        eprintln!(
+        let _ = writeln!(
+            stderr(),
             "eon update: {}",
             report.owner.as_deref().unwrap_or_default()
         );
     }
     if let Some(error) = &report.error {
-        eprintln!("eon update: {}", error.message);
+        let _ = writeln!(stderr(), "eon update: {}", error.message);
     }
     status
 }
@@ -710,7 +712,7 @@ impl Host for System {
         let diagnostics = diagnostics.trim();
         if output.status.success() {
             if !diagnostics.is_empty() {
-                eprintln!("{diagnostics}");
+                let _ = writeln!(stderr(), "{diagnostics}");
             }
             Ok(output.stdout)
         } else {
@@ -952,6 +954,7 @@ fn local_profile_elements(_profile: &Path, generation: &Path) -> Result<Vec<Elem
 enum Owner {
     Entry {
         profile: PathBuf,
+        location: Option<PathBuf>,
         element: Element,
         others: Vec<Element>,
     },
@@ -990,6 +993,7 @@ fn owner(selector: Option<&Selector>, places: &Places, read_profile: &ReadProfil
             Ok(mut elements) => match elements.iter().position(|element| &element.name == entry) {
                 Some(index) => Owner::Entry {
                     profile: profile.clone(),
+                    location: profile_location(profile).ok(),
                     element: elements.remove(index),
                     others: elements,
                 },
@@ -1007,6 +1011,12 @@ fn owner(selector: Option<&Selector>, places: &Places, read_profile: &ReadProfil
     else {
         return Owner::Ambiguous("cannot tell which path started this eon".into());
     };
+    let mut started = None;
+    any_launcher_hop(launcher, |hop| {
+        let mut parents = hop.ancestors().skip(1);
+        started = parents.find_map(|path| profile_location(path).ok());
+        started.is_some()
+    });
     let mut managers: Vec<&str> = places
         .declarative
         .iter()
@@ -1020,11 +1030,17 @@ fn owner(selector: Option<&Selector>, places: &Places, read_profile: &ReadProfil
         let Ok(canonical) = fs::canonicalize(profile) else {
             continue;
         };
-        if seen.contains(&canonical) || !through_generation(launcher, &canonical) {
+        if !through_generation(launcher, &canonical) {
             continue;
         }
+        let location = profile_location(profile).ok();
+        if let Some(link) = &location {
+            if seen.contains(link) {
+                continue;
+            }
+            seen.push(link.clone());
+        }
         let elements = read_profile(profile, &canonical);
-        seen.push(canonical);
         let elements = match elements {
             Ok(elements) => elements,
             Err(trouble) => return Owner::Unreadable(trouble),
@@ -1040,6 +1056,7 @@ fn owner(selector: Option<&Selector>, places: &Places, read_profile: &ReadProfil
             } else if installs {
                 entries.push((
                     profile.clone(),
+                    location.clone(),
                     element.clone(),
                     elements
                         .iter()
@@ -1052,9 +1069,18 @@ fn owner(selector: Option<&Selector>, places: &Places, read_profile: &ReadProfil
     }
     match (entries.len(), managers.as_slice()) {
         (1, []) => {
-            let (profile, element, others) = entries.remove(0);
+            let (profile, location, element, others) = entries.remove(0);
+            if let Some(started) = started.filter(|path| Some(path) != location.as_ref()) {
+                return Owner::Ambiguous(format!(
+                    "several installations own this eon: {}; {} entry {}",
+                    started.display(),
+                    profile.display(),
+                    element.name
+                ));
+            }
             Owner::Entry {
                 profile,
+                location,
                 element,
                 others,
             }
@@ -1082,7 +1108,7 @@ fn owner(selector: Option<&Selector>, places: &Places, read_profile: &ReadProfil
             "several installations own this eon: {}",
             entries
                 .iter()
-                .map(|(profile, element, _)| format!(
+                .map(|(profile, _, element, _)| format!(
                     "{} entry {}",
                     profile.display(),
                     element.name
@@ -1115,7 +1141,7 @@ fn through_generation(launcher: &Path, generation: &Path) -> bool {
     })
 }
 
-fn any_launcher_hop(launcher: &Path, matches: impl Fn(&Path) -> bool) -> bool {
+fn any_launcher_hop(launcher: &Path, mut matches: impl FnMut(&Path) -> bool) -> bool {
     let mut hop = launcher.to_path_buf();
     for _ in 0..32 {
         if matches(&hop) {
@@ -1787,7 +1813,7 @@ fn inspect_route(
         };
     };
     let name_it = "Name the installation with --profile /ABS/PROFILE --entry ENTRY";
-    let (profile, element, others) = match owner(selector, places, read_profile) {
+    let (profile, location, element, others) = match owner(selector, places, read_profile) {
         Owner::Missing(message) => {
             report.outcome = "failed";
             report.error = Some(Failure {
@@ -1837,15 +1863,17 @@ fn inspect_route(
         }
         Owner::Entry {
             profile,
+            location,
             element,
             others,
-        } => (profile, element, others),
+        } => (profile, location, element, others),
     };
     report.target = Some(Selector {
         profile: profile.clone(),
         entry: element.name.clone(),
     });
-    report.snapshot = profile_location(&profile).ok().and_then(|location| {
+    let location = location.filter(|link| profile_location(&profile).ok().as_ref() == Some(link));
+    report.snapshot = location.and_then(|location| {
         let generation = fs::canonicalize(&profile).ok()?;
         Some(Snapshot {
             link: fs::read_link(&location).ok()?,
@@ -2116,8 +2144,8 @@ fn install_inner(request: &Request, invoked: Build, places: &Places, system: &Sy
     if report.error.is_some() {
         return report;
     }
-    eprintln!(
-        "eon update: install {} entry {:?} from {} ({})",
+    let displayed = show_consent(format_args!(
+        "eon update: install {} entry {:?} from {} ({})\n",
         target.profile.display(),
         target.entry,
         report
@@ -2130,8 +2158,8 @@ fn install_inner(request: &Request, invoked: Build, places: &Places, system: &Sy
             .as_ref()
             .and_then(|source| source.attribute.as_deref())
             .unwrap_or("unknown")
-    );
-    if !consent(request, &mut report) {
+    ));
+    if !consent(request, &mut report, displayed) {
         observe(&mut report, &before, &target, &invoked, places, system);
         return report;
     }
@@ -2172,7 +2200,10 @@ fn install_inner(request: &Request, invoked: Build, places: &Places, system: &Sy
                 "profile changed before Nix upgrade".into(),
             ));
         }
-        eprintln!("eon update: fetching/building and selecting with Nix; Ctrl+C cancels");
+        let _ = writeln!(
+            stderr(),
+            "eon update: fetching/building and selecting with Nix; Ctrl+C cancels"
+        );
         let mut command = Command::new("nix");
         let child = eon_process::die_with_parent(command.process_group(0))
             .args(["profile", "upgrade", "--profile"])
@@ -2295,7 +2326,16 @@ fn exact_entry(entry: &str) -> bool {
         && (digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
-fn consent(request: &Request, report: &mut Report) -> bool {
+// Stderr treats EBADF as success, which could accept an answer to an unseen question.
+fn show_consent(message: std::fmt::Arguments<'_>) -> std::io::Result<()> {
+    fs::File::from(stderr().as_fd().try_clone_to_owned()?).write_fmt(message)
+}
+
+fn consent(request: &Request, report: &mut Report, displayed: std::io::Result<()>) -> bool {
+    if let Err(error) = displayed {
+        report.fail("not-confirmed", "confirm", error.to_string());
+        return false;
+    }
     if request.yes {
         return true;
     }
@@ -2314,15 +2354,18 @@ fn consent(request: &Request, report: &mut Report) -> bool {
             return false;
         }
     };
-    eprint!(
+    let question = show_consent(format_args!(
         "Upgrade this {} for fresh launches? [y/N] ",
         if report.install_kind == "eon-install" {
             "installation"
         } else {
             "entry"
         }
-    );
-    let _ = std::io::stderr().flush();
+    ));
+    if let Err(error) = question {
+        report.fail("not-confirmed", "confirm", error.to_string());
+        return false;
+    }
     match confirmation(&terminal) {
         Ok(true) => true,
         Ok(false) => {
@@ -3929,6 +3972,72 @@ mod tests {
         assert_eq!(external_launcher(&rejected), None);
         let path = env::join_paths(directories.into_iter().chain([profile.join("bin")])).unwrap();
         assert_eq!(external_launcher(&path), Some(profile.join("bin/eon")));
+    }
+
+    #[test]
+    fn distinct_profile_links_sharing_a_generation_are_not_one_owner() {
+        let tree = Tree::new();
+        let (mut places, mut fake) = edge_install(&tree, receipt(Some(OLD), BUILD));
+        let home = &places.user_profiles[0];
+        let xdg = &places.user_profiles[1];
+        fs::create_dir_all(xdg.parent().unwrap()).unwrap();
+        symlink(
+            fs::canonicalize(home).unwrap(),
+            xdg.with_file_name("profile-1-link"),
+        )
+        .unwrap();
+        symlink("profile-1-link", xdg).unwrap();
+        fake.listings
+            .insert(xdg.clone(), fake.listings[home].clone());
+        places.launcher = Some(xdg.join("bin/eon"));
+
+        let original = fs::read_link(home).unwrap();
+        fs::remove_file(home).unwrap();
+        symlink(xdg, home).unwrap();
+        let alias = inspect(None, invoked(), &places, &fake, at(0));
+        assert!(alias.target.is_some() && alias.capability.install);
+
+        let swap = |profile: &Path, _: &Path| {
+            fs::remove_file(home).unwrap();
+            symlink(&original, home).unwrap();
+            profile_elements(&fake, profile)
+        };
+        let changed = inspect_route(None, None, invoked(), &places, &swap, at(0));
+        assert!(!changed.capability.install && changed.snapshot.is_none());
+
+        let report = inspect(None, invoked(), &places, &fake, at(0));
+        assert!(report.target.is_none(), "{:?}", report.target);
+        assert_eq!(report.capability.reason, Some("install-ambiguous"));
+        let owner = report.owner.unwrap();
+        for path in [home, xdg] {
+            assert!(
+                owner.contains(&format!("{} entry eon", path.display())),
+                "{owner}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_custom_profile_cannot_be_claimed_by_a_default_with_its_generation() {
+        let tree = Tree::new();
+        let (places, fake) = edge_install(&tree, receipt(Some(OLD), BUILD));
+        let home = &places.user_profiles[0];
+        let store = fs::canonicalize(home).unwrap();
+        let direct = tree.places(&store.join("bin/eon"));
+        let report = inspect(None, invoked(), &direct, &fake, at(0));
+        assert_eq!(report.target.unwrap().profile, *home);
+
+        let custom = tree.0.join("custom");
+        symlink(store, tree.0.join("custom-1-link")).unwrap();
+        symlink("custom-1-link", &custom).unwrap();
+        let launched = tree.places(&custom.join("bin/eon"));
+        let report = inspect(None, invoked(), &launched, &fake, at(0));
+        assert!(report.target.is_none(), "{:?}", report.target);
+        assert_eq!(report.capability.reason, Some("install-ambiguous"));
+        let owner = report.owner.unwrap();
+        for path in [home, &custom] {
+            assert!(owner.contains(path.to_str().unwrap()), "{owner}");
+        }
     }
 
     #[test]
