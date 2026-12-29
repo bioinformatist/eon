@@ -11,7 +11,8 @@ use crate::session::{self, SCHEMA, Session};
 use crate::{decision, readings, wait};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -297,11 +298,15 @@ enum Population {
 /// whatever their session, process group, parent or threads.
 pub struct Scope {
     pub unit: String,
-    /// The cgroup path below `/sys/fs/cgroup`, once bound.
+    /// Membership can be observed even when the directory cannot be pinned.
     path: Option<String>,
     cgroup: Option<PathBuf>,
+    directory: Option<File>,
+    root: PathBuf,
     /// Where process cgroups are read from: `/proc`, or a stand-in in tests.
     proc_dir: PathBuf,
+    #[cfg(test)]
+    before_recheck: Option<&'static str>,
 }
 
 /// Whether the run's leader is in the unit's cgroup, as far as rota can tell.
@@ -310,7 +315,7 @@ enum Joined {
     Yes,
     /// The leader's cgroup was read and is not the unit's.
     No,
-    /// The leader's cgroup could not be read.
+    /// Membership or ownership could not be confirmed.
     Unknown,
 }
 
@@ -319,7 +324,15 @@ enum Joined {
 pub(crate) fn cgroup_of(proc_dir: &Path, pid: i32) -> Option<String> {
     let cgroups = fs::read_to_string(proc_dir.join(format!("{pid}/cgroup"))).ok()?;
     let path = cgroups.lines().find_map(|line| line.strip_prefix("0::"))?;
-    Some(path.strip_suffix(" (deleted)").unwrap_or(path).to_string())
+    Some(path.to_owned())
+}
+
+pub(crate) fn unit_path<'a>(path: &'a str, unit: &str) -> Option<&'a str> {
+    Path::new(path)
+        .ancestors()
+        .filter(|p| p.file_name() == Some(unit.as_ref()))
+        .last()?
+        .to_str()
 }
 
 impl Scope {
@@ -328,7 +341,11 @@ impl Scope {
             unit,
             path: None,
             cgroup: None,
+            directory: None,
+            root: "/sys/fs/cgroup".into(),
             proc_dir: PathBuf::from("/proc"),
+            #[cfg(test)]
+            before_recheck: None,
         }
     }
 
@@ -339,15 +356,42 @@ impl Scope {
         if self.cgroup.is_some() {
             return Joined::Yes;
         }
+        if self.path.is_some() {
+            return Joined::Unknown;
+        }
         let Some(path) = cgroup_of(&self.proc_dir, leader) else {
             return Joined::Unknown;
         };
-        if !path.ends_with(&format!("/{}", self.unit)) {
+        let original = path.strip_suffix(" (deleted)").unwrap_or(&path);
+        let Some(root) = unit_path(original, &self.unit) else {
             return Joined::No;
+        };
+        self.path = Some(root.to_owned());
+        // A later unit with the same name must not inherit this run's signals.
+        if original != path {
+            return Joined::Unknown;
         }
-        self.cgroup = Some(Path::new("/sys/fs/cgroup").join(path.trim_start_matches('/')));
-        self.path = Some(path);
+        let Ok(fd) = File::open(self.root.join(root.trim_start_matches('/'))) else {
+            return Joined::Unknown;
+        };
+        #[cfg(test)]
+        if let Some(next) = self.before_recheck.take() {
+            fs::write(self.proc_dir.join(format!("{leader}/cgroup")), next).unwrap();
+        }
+        let Some(current) = cgroup_of(&self.proc_dir, leader) else {
+            return Joined::Unknown;
+        };
+        if current.ends_with(" (deleted)") || unit_path(&current, &self.unit) != Some(root) {
+            return Joined::Unknown;
+        }
+        self.cgroup = Some(format!("/proc/self/fd/{}", fd.as_raw_fd()).into());
+        self.directory = Some(fd);
         Joined::Yes
+    }
+
+    fn poll(&mut self, leader: i32) -> bool {
+        self.bind(leader);
+        leader_exited(leader)
     }
 
     /// Whether `pid` is in the scope or one of its child cgroups.
@@ -389,7 +433,7 @@ impl Scope {
 /// up to `phases.kill`. Signals go straight to the scope's processes, never through the
 /// systemd manager, so a stalled manager cannot delay them. Until the
 /// leader is bound to the scope (systemd-run still creating it), rota signals nothing but, in
-/// the kill phase, the leader itself: rota's unreaped child, whose PID cannot be reused.
+/// the kill phase, the leader itself through its pidfd, even if it left the scope.
 /// `Ok` when the run is confirmed over: the leader exited and the scope is empty, or the
 /// exited leader's cgroup was read and is not the unit's (nothing ran in it). Otherwise `Err`
 /// with the PIDs still seen, which may be none when the scope or the leader's cgroup cannot be
@@ -400,23 +444,57 @@ fn stop(
     phases: &Phases,
     signal: fn(&Scope, libc::c_int),
 ) -> Result<(), Vec<i32>> {
-    let term_until = Instant::now() + phases.grace;
+    let kill = |leader| {
+        if let Some(pid) = rustix::process::Pid::from_raw(leader)
+            && let Ok(fd) = rustix::process::pidfd_open(pid, rustix::process::PidfdFlags::empty())
+        {
+            crate::platform::pidfd_signal(&fd, libc::SIGKILL);
+        }
+    };
+    stop_with(
+        scope,
+        leader,
+        phases,
+        signal,
+        leader_exited,
+        Instant::now,
+        kill,
+    )
+}
+
+fn stop_with(
+    scope: &mut Scope,
+    leader: i32,
+    phases: &Phases,
+    signal: fn(&Scope, libc::c_int),
+    exited: impl Fn(i32) -> bool,
+    mut clock: impl FnMut() -> Instant,
+    kill_leader: impl Fn(i32),
+) -> Result<(), Vec<i32>> {
+    let term_until = clock() + phases.grace;
     let kill_until = term_until + phases.kill;
     let mut termed = false;
+    let mut last_kill_bound = None;
     loop {
-        let leader_alive = !leader_exited(leader);
+        let leader_alive = !exited(leader);
         let joined = scope.bind(leader);
         let bound = joined == Joined::Yes;
         let over = match joined {
             Joined::Yes => scope.population() == Population::Empty,
             Joined::No => true,
+            // An unpinned root can disappear during binding. Only its deletion proves
+            // the whole unit empty, since a deleted subgroup may have live siblings.
+            Joined::Unknown if !leader_alive => scope.path.as_deref().is_some_and(|root| {
+                cgroup_of(&scope.proc_dir, leader)
+                    .is_some_and(|path| path.strip_suffix(" (deleted)") == Some(root))
+            }),
             Joined::Unknown => false,
         };
         if !leader_alive && over {
             return Ok(());
         }
-        let now = Instant::now();
-        if now >= kill_until {
+        let now = clock();
+        if now >= kill_until && last_kill_bound == Some(bound) {
             let mut left = scope.pids();
             if leader_alive && !left.contains(&leader) {
                 left.push(leader);
@@ -424,13 +502,15 @@ fn stop(
             return Err(left);
         }
         if now >= term_until {
+            last_kill_bound = Some(bound);
             if bound {
                 signal(scope, libc::SIGKILL);
-            } else if leader_alive
-                && leader > 0
-                && let Some(pid) = rustix::process::Pid::from_raw(leader)
-            {
-                let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+            }
+            if leader_alive && leader > 0 && (!bound || !scope.holds(leader)) {
+                kill_leader(leader);
+            }
+            if now >= kill_until {
+                continue;
             }
         } else if bound && !termed {
             termed = true;
@@ -454,7 +534,7 @@ fn verdict(
         let pids: Vec<String> = left.iter().map(i32::to_string).collect();
         let message = match pids.is_empty() {
             true => "could not confirm that the run's processes ended".to_string(),
-            false => format!("left processes running after SIGKILL: {}", pids.join(" ")),
+            false => format!("could not confirm exit of PIDs: {}", pids.join(" ")),
         };
         return ("abandoned", ABANDONED, message);
     }
@@ -493,6 +573,10 @@ fn recorded((outcome, code, message): Verdict, result: std::io::Result<()>) -> V
 /// `argv` run by systemd-run in a new transient user scope, named `unit` if given. Arguments
 /// are passed literally (systemd 258 expands `$VAR` in scope arguments by default).
 fn scoped(unit: Option<&str>, argv: Vec<String>) -> Vec<String> {
+    #[cfg(test)]
+    if tests::FAKE_SCOPE.get() {
+        return vec!["true".into()];
+    }
     let mut wrapped: Vec<String> = [
         "systemd-run",
         "--user",
@@ -605,6 +689,9 @@ fn prepare(options: &RunOptions) -> Result<Prepared, Failure> {
         return Err((2, "--cwd must be a directory".into()));
     }
     let add_dirs = command::canonical_dirs(&options.add_dirs)?;
+    for path in [&brief, &cwd].into_iter().chain(&add_dirs) {
+        utf8(path)?;
+    }
     Ok(Prepared {
         brief,
         brief_file,
@@ -805,7 +892,7 @@ fn start(
         );
         return Err((1, message));
     }
-    let mut admitted = match (&project, &scanner) {
+    let admitted = match (&project, &scanner) {
         (Some(selected), Some(scanner)) => Some(projects::Admitted::write(
             &config.state_file,
             selected.name,
@@ -816,7 +903,39 @@ fn start(
         _ => None,
     };
     record_admission(&mut ledger, backend, options.role, &readings[pick.index])?;
+    // Another process of the same user can swap folders between mkdir and open or between
+    // the identity check and remove_dir, causing cleanup to remove an empty replacement.
+    struct Pending {
+        dir: Option<File>,
+        link: PathBuf,
+        logged: bool,
+    }
+    impl Drop for Pending {
+        fn drop(&mut self) {
+            let Some(dir) = &self.dir else { return };
+            if self.logged {
+                let _ = fs::remove_file(self.link.join("log"));
+            }
+            if let Ok(path) = fs::read_link(&self.link)
+                && let Ok(held) = dir.metadata()
+                && let Ok(found) = fs::symlink_metadata(&path)
+                && (held.dev(), held.ino()) == (found.dev(), found.ino())
+            {
+                let _ = fs::remove_dir(path);
+            }
+        }
+    }
     let (id, run_dir) = session::claim(&config.state_file, &options.name).map_err(io_failure)?;
+    let dir = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&run_dir)
+        .map_err(io_failure)?;
+    let mut pending = Pending {
+        link: format!("/proc/self/fd/{}", dir.as_raw_fd()).into(),
+        dir: Some(dir),
+        logged: false,
+    };
     let run_dir = fs::canonicalize(&run_dir).map_err(io_failure)?;
     let log_path = run_dir.join("log");
     let report = run_dir.join("report.md");
@@ -841,13 +960,20 @@ fn start(
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(&log_path)
+        .open(pending.link.join("log"))
         .map_err(io_failure)?;
+    pending.logged = true;
     let stdin = match run.stdin {
         Stdin::Brief => Stdio::from(brief_file),
         Stdin::Null => Stdio::null(),
     };
     // Taken before spawn, so the first record write never waits while the run is going.
+    #[cfg(test)]
+    if tests::REPLACE.get() {
+        fs::rename(&run_dir, run_dir.with_file_name("moved")).unwrap();
+        fs::create_dir(&run_dir).unwrap();
+        fs::write(run_dir.join("other"), "keep").unwrap();
+    }
     let registry = session::lock(&config.state_file).map_err(io_failure)?;
     crate::platform::install_run_signals();
     let spawned = command(&config.run, backend, &argv)
@@ -857,22 +983,11 @@ fn start(
         .stdout(output.try_clone().map_err(io_failure)?)
         .stderr(output)
         .spawn();
-    let mut child = match spawned {
-        Ok(child) => child,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&run_dir);
-            return Err((1, format!("could not start {}: {e}", backend.name)));
-        }
-    };
+    let mut child = spawned.map_err(|e| (1, format!("could not start {}: {e}", backend.name)))?;
+    pending.dir = None;
     let deadline = Instant::now() + Duration::from_secs(options.timeout);
     let leader = child.id() as i32;
-    // The leader keeps the slot live even if this supervisor dies first.
-    if let (Some(admitted), Some(scanner)) = (&mut admitted, &scanner)
-        && let Ok(process) = scanner.identity(child.id())
-        && let Err(e) = admitted.add(process)
-    {
-        let _ = writeln!(std::io::stderr(), "{}: {}", host.program, e.1);
-    }
+    scope.bind(leader);
     let record = Session {
         schema: SCHEMA,
         id: id.clone(),
@@ -899,22 +1014,23 @@ fn start(
         unit: Some(unit.clone()),
         extra: Default::default(),
     };
-    if let Err(e) = session::write(&registry, &config.state_file, &record) {
+    let cleanup = || {
         let stopped = stop(&mut scope, leader, &PHASES, signal_scope);
-        if leader_exited(leader) {
+        let exited = leader_exited(leader);
+        if exited {
             let _ = child.wait();
         }
-        let problem = format!("{id} cannot write session record: {e}");
-        let Err(left) = stopped else {
-            return Err((1, problem));
-        };
-        let (_, code, message) = verdict(None, Some(&left), None);
-        return Err((code, format!("{problem}; {message} (unit {unit})")));
-    }
-    drop(registry);
-    if let Some(admitted) = admitted {
-        admitted.keep();
-    }
+        (stopped, exited)
+    };
+    register(
+        registry,
+        &config.state_file,
+        &record,
+        admitted,
+        scanner.as_ref(),
+        host.program,
+        cleanup,
+    )?;
     drop(lock);
     // From here on a closed stdout must not unwind past the live run.
     let mut receipt = serde_json::json!({
@@ -922,28 +1038,17 @@ fn start(
         "backend": record.backend, "pid": record.pid, "log": log_path, "report": report,
     });
     crate::cli::write_json(&receipt);
-    let mut stopped = loop {
-        if leader_exited(leader) {
-            break None;
-        }
-        if STOP.load(Ordering::SeqCst) {
-            break Some(("interrupted", 130, "interrupted; run stopped".to_string()));
-        }
-        if Instant::now() >= deadline {
-            let message = format!("timed out after {}s", options.timeout);
-            break Some(("timeout", 124, message));
-        }
-        thread::sleep(Duration::from_millis(100));
-    };
-    // Also after a normal exit: no worker outlives the run.
-    let stopped_all = stop(&mut scope, leader, &PHASES, signal_scope);
+    let (mut stopped, stopped_all) =
+        supervise(&mut scope, leader, deadline, options.timeout, |s| {
+            stop(s, leader, &PHASES, signal_scope)
+        });
     // A leader that never joined its scope means systemd-run failed: the command never ran.
     stopped = stopped.or_else(|| {
         let failed = format!(
             "could not start the run's scope; see {}",
             log_path.display()
         );
-        scope.cgroup.is_none().then_some(("failed", 1, failed))
+        scope.path.is_none().then_some(("failed", 1, failed))
     });
     // A leader that survived SIGKILL cannot be waited for without hanging.
     let status = if leader_exited(leader) {
@@ -983,11 +1088,418 @@ fn start(
     Err((code, format!("{id} {message}")))
 }
 
+fn supervise(
+    scope: &mut Scope,
+    leader: i32,
+    deadline: Instant,
+    timeout: u64,
+    cleanup: impl FnOnce(&mut Scope) -> Result<(), Vec<i32>>,
+) -> (Option<Verdict>, Result<(), Vec<i32>>) {
+    let stopped = loop {
+        if scope.poll(leader) {
+            break None;
+        }
+        if STOP.load(Ordering::SeqCst) {
+            break Some(("interrupted", 130, "interrupted; run stopped".to_string()));
+        }
+        if Instant::now() >= deadline {
+            let message = format!("timed out after {timeout}s");
+            break Some(("timeout", 124, message));
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
+    // Also after a normal exit: no worker outlives the run.
+    (stopped, cleanup(scope))
+}
+
+fn register(
+    registry: File,
+    state_file: &Path,
+    record: &Session,
+    mut admitted: Option<projects::Admitted>,
+    scanner: Option<&projects::Scanner>,
+    program: &str,
+    cleanup: impl FnOnce() -> (Result<(), Vec<i32>>, bool),
+) -> Result<(), Failure> {
+    // The leader keeps the slot live even if this supervisor dies first.
+    if let (Some(admitted), Some(scanner)) = (&mut admitted, scanner)
+        && let Ok(process) = scanner.identity(record.pid)
+        && let Err(e) = admitted.add(process)
+    {
+        let _ = writeln!(std::io::stderr(), "{program}: {}", e.1);
+    }
+    let written = session::write(&registry, state_file, record);
+    drop(registry);
+    if let Err(e) = written {
+        let (stopped, exited) = cleanup();
+        if !exited && let Some(admitted) = admitted {
+            admitted.keep();
+        }
+        let problem = format!("{} cannot write session record: {e}", record.id);
+        let Err(left) = stopped else {
+            return Err((1, problem));
+        };
+        let (_, code, message) = verdict(None, Some(&left), None);
+        let unit = record.unit.as_deref().expect("run scope");
+        return Err((code, format!("{problem}; {message} (unit {unit})")));
+    }
+    if let Some(admitted) = admitted {
+        admitted.keep();
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn fake_scope(root: &Path) -> Scope {
+        let mut scope = Scope::new("owned.scope".into());
+        scope.proc_dir = root.join("proc");
+        scope.root = root.into();
+        fs::create_dir_all(scope.proc_dir.join("42")).unwrap();
+        fs::create_dir_all(root.join("owned.scope")).unwrap();
+        scope
+    }
+    #[test]
+    fn the_unit_parent_owns_sibling_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scope = fake_scope(dir.path());
+        let leader = scope.proc_dir.join("42/cgroup");
+        fs::write(&leader, "0::/other-owned.scope").unwrap();
+        assert_eq!(scope.bind(42), Joined::No);
+        fs::write(&leader, "0::/owned.scope/owned.scope/sub").unwrap();
+        fs::create_dir(scope.proc_dir.join("43")).unwrap();
+        fs::write(scope.proc_dir.join("43/cgroup"), "0::/owned.scope/other").unwrap();
+        assert_eq!(scope.bind(42), Joined::Yes);
+        assert!(scope.holds(43));
+    }
+    #[test]
+    fn a_move_during_binding_must_stay_in_the_same_live_unit() {
+        for (next, expected) in [
+            ("0::/owned.scope/sub (deleted)", Joined::Unknown),
+            ("0::/elsewhere/owned.scope/sub", Joined::Unknown),
+            ("0::/owned.scope/sub", Joined::Yes),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut scope = fake_scope(dir.path());
+            fs::write(scope.proc_dir.join("42/cgroup"), "0::/owned.scope").unwrap();
+            fs::create_dir(scope.proc_dir.join("43")).unwrap();
+            fs::write(scope.proc_dir.join("43/cgroup"), "0::/owned.scope/other").unwrap();
+            scope.before_recheck = Some(next);
+            assert_eq!(scope.bind(42), expected, "{next}");
+            if expected == Joined::Yes {
+                assert!(scope.holds(43));
+            } else {
+                assert!(scope.cgroup.is_none());
+            }
+        }
+    }
+    #[test]
+    fn deleted_membership_cannot_authorize_a_new_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scope = fake_scope(dir.path());
+        let member = scope.proc_dir.join("42/cgroup");
+        fs::write(&member, "0::/owned.scope (deleted)").unwrap();
+        assert_eq!(scope.bind(42), Joined::Unknown);
+        assert!(scope.cgroup.is_none());
+        for next in [
+            "0::/owned.scope/sub (deleted)",
+            "0::/other-owned.scope (deleted)",
+            "0::/elsewhere/owned.scope (deleted)",
+            "0::/owned.scope",
+        ] {
+            fs::write(&member, next).unwrap();
+            assert_eq!(stop_exited(&mut scope), Err(vec![]), "{next}");
+        }
+    }
+    fn stop_exited(scope: &mut Scope) -> Result<(), Vec<i32>> {
+        let mut ticks = 0;
+        let mut clock = jump();
+        let result = stop_with(
+            scope,
+            42,
+            &PHASES,
+            |_, _| panic!("signalled another scope"),
+            |_| true,
+            || {
+                ticks += 1;
+                clock()
+            },
+            |_| panic!("signalled an exited leader"),
+        );
+        assert!(scope.cgroup.is_none());
+        assert_eq!(scope.path.as_deref(), Some("/owned.scope"));
+        if result.is_ok() {
+            assert_eq!(ticks, 1);
+        }
+        result
+    }
+    #[test]
+    fn a_deleted_root_ends_the_exited_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scope = fake_scope(dir.path());
+        let member = scope.proc_dir.join("42/cgroup");
+        fs::write(member, "0::/owned.scope (deleted)").unwrap();
+        assert_eq!(stop_exited(&mut scope), Ok(()));
+    }
+    #[test]
+    fn root_deleted_during_binding_ends_the_exited_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scope = fake_scope(dir.path());
+        fs::write(scope.proc_dir.join("42/cgroup"), "0::/owned.scope").unwrap();
+        scope.before_recheck = Some("0::/owned.scope (deleted)");
+        assert_eq!(stop_exited(&mut scope), Ok(()));
+        assert!(scope.before_recheck.is_none());
+    }
+    #[test]
+    fn an_unopenable_group_is_still_a_join_after_a_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scope = fake_scope(dir.path());
+        let member = scope.proc_dir.join("42/cgroup");
+        fs::write(&member, "0::/owned.scope").unwrap();
+        let group = dir.path().join("owned.scope");
+        fs::remove_dir(&group).unwrap();
+        std::os::unix::fs::symlink("owned.scope", group).unwrap();
+        assert_eq!(scope.bind(42), Joined::Unknown);
+        fs::write(member, "0::/elsewhere").unwrap();
+        assert_eq!(scope.bind(42), Joined::Unknown);
+        assert!(scope.cgroup.is_none());
+    }
+    #[test]
+    fn supervision_remembers_a_scope_the_leader_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scope = fake_scope(dir.path());
+        let leader = scope.proc_dir.join("42/cgroup");
+        let group = dir.path().join("owned.scope");
+        fs::write(&leader, "0::/owned.scope").unwrap();
+        fs::write(group.join("cgroup.procs"), "43").unwrap();
+        fs::write(group.join("cgroup.events"), "populated 1").unwrap();
+        let exited = std::cell::Cell::new(false);
+        let cleanup = |s: &mut Scope| {
+            fs::write(&leader, "0::/elsewhere").unwrap();
+            fs::rename(&group, dir.path().join("old")).unwrap();
+            fs::create_dir(&group).unwrap();
+            fs::write(group.join("cgroup.procs"), "44").unwrap();
+            let kill = |pid| {
+                assert_eq!(pid, 42);
+                exited.set(true);
+            };
+            let signal = |s: &Scope, sig| {
+                assert_eq!(s.pids(), vec![43]);
+                empty_scope(s, sig);
+            };
+            stop_with(s, 42, &PHASES, signal, |_| exited.get(), jump(), kill)
+        };
+        let (_, stopped) = supervise(&mut scope, 42, Instant::now(), 0, cleanup);
+        assert_eq!(stopped, Ok(()));
+        assert!(exited.get());
+        assert_eq!(scope.pids(), vec![43]);
+    }
+    fn empty_scope(s: &Scope, sig: i32) {
+        assert_eq!(sig, libc::SIGKILL);
+        let events = s.cgroup.as_ref().unwrap().join("cgroup.events");
+        fs::write(events, "populated 0").unwrap();
+    }
+    fn jump() -> impl FnMut() -> Instant {
+        let mut now = Instant::now();
+        move || {
+            now += PHASES.grace + PHASES.kill;
+            now
+        }
+    }
+    #[test]
+    fn late_membership_still_gets_a_hard_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scope = fake_scope(dir.path());
+        let member = scope.proc_dir.join("42/cgroup");
+        let events = dir.path().join("owned.scope/cgroup.events");
+        fs::write(&events, "populated 1").unwrap();
+        let start = Instant::now();
+        let mut now = start;
+        let clock = || {
+            let tick = now;
+            if tick > start {
+                fs::write(&member, "0::/owned.scope").unwrap();
+            }
+            now += PHASES.grace + PHASES.kill;
+            tick
+        };
+        let result = stop_with(
+            &mut scope,
+            42,
+            &PHASES,
+            empty_scope,
+            |_| true,
+            clock,
+            |_| {},
+        );
+        assert_eq!(result, Ok(()));
+    }
+    #[test]
+    fn jump_over_both_deadlines_still_attempts_kill() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scope = fake_scope(dir.path());
+        let events = dir.path().join("owned.scope/cgroup.events");
+        fs::write(scope.proc_dir.join("42/cgroup"), "0::/owned.scope").unwrap();
+        fs::write(&events, "populated 1").unwrap();
+        let mut stop = |send| stop_with(&mut scope, 42, &PHASES, send, |_| true, jump(), |_| {});
+        assert_eq!(stop(empty_scope), Ok(()));
+        fs::write(&events, "populated 1").unwrap();
+        assert_eq!(stop(|_, _| {}), Err(vec![]));
+        fs::write(&events, "unreadable").unwrap();
+        assert_eq!(stop(|_, _| {}), Err(vec![]));
+    }
+    fn failed_write(exited: bool, check: impl FnOnce(&Path)) -> usize {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let text = r#"{"schema":1,"id":"n","name":"n",
+            "kind":"run","backend":"a","role":"implement","cwd":"/","brief":"/b",
+            "pid":42,"rota_pid":1,"started":5,"unit":"owned.scope"}"#;
+        let record: Session = serde_json::from_str(text).unwrap();
+        let scanner = projects::Scanner {
+            proc: dir.path().into(),
+            euid: 1,
+            pid_ns: 1,
+        };
+        std::os::unix::fs::symlink("1", scanner.proc.join("self")).unwrap();
+        for pid in [1, 42] {
+            let proc = scanner.proc.join(pid.to_string());
+            fs::create_dir(&proc).unwrap();
+            let stat = format!("{pid} (test) S {}1 0 {pid}", "0 ".repeat(16));
+            fs::write(proc.join("stat"), stat).unwrap();
+            fs::write(proc.join("status"), "Uid: 1 1 1 1").unwrap();
+        }
+        let admitted = projects::Admitted::write(&state, "p", record.role, "a", &scanner).unwrap();
+        let registry = session::lock(&state).unwrap();
+        fs::create_dir(session::record_path(&state, "n")).unwrap();
+        let cleanup = || {
+            check(&dir.path().join("sessions/.lock"));
+            (if exited { Ok(()) } else { Err(vec![42]) }, exited)
+        };
+        let result = register(
+            registry,
+            &state,
+            &record,
+            Some(admitted),
+            Some(&scanner),
+            "rota",
+            cleanup,
+        );
+        assert_eq!(result.unwrap_err().0, if exited { 1 } else { ABANDONED });
+        fs::remove_file(scanner.proc.join("1/stat")).unwrap();
+        let records = projects::records_dir(&state);
+        let live = projects::scan(&records, &scanner, true).unwrap();
+        if !exited {
+            assert_eq!(live[0].processes, [scanner.identity(42).unwrap()]);
+        }
+        live.len()
+    }
+    #[test]
+    fn failed_write_releases_registry_before_cleanup() {
+        let check = |p: &Path| File::open(p).unwrap().try_lock().unwrap();
+        assert_eq!(failed_write(true, check), 0);
+    }
+    #[test]
+    fn surviving_leader_keeps_its_place_after_write_failure() {
+        assert_eq!(failed_write(false, |_| {}), 1);
+    }
     fn args(line: &str) -> Vec<String> {
         line.split_whitespace().map(String::from).collect()
+    }
+    #[test]
+    fn invalid_resolved_inputs_never_reach_admission() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let bad = r.join(std::ffi::OsStr::from_bytes(b"\xff"));
+        fs::create_dir(&bad).unwrap();
+        fs::write(bad.join("brief"), "hello").unwrap();
+        std::os::unix::fs::symlink(&bad, r.join("link")).unwrap();
+        let host = crate::cli::Host::rota(&|_| Err("no facts".into()));
+        let mut o = parse(&args("--brief b --name n --timeout 5")).unwrap();
+        fs::write(r.join("b"), "hello").unwrap();
+        for input in ["cwd", "brief", "add"] {
+            o.cwd = Some(r.join(if input == "cwd" { "link" } else { "." }));
+            o.brief = r.join(if input == "brief" { "link/brief" } else { "b" });
+            o.add_dirs = vec![r.join(if input == "add" { "link" } else { "." })];
+            assert_eq!(run(&o, &host, &|| panic!("admission")).unwrap_err().0, 2);
+        }
+    }
+    #[test]
+    fn log_rejects_non_text_before_opening_the_file() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = Config::parse(include_str!("../config.example.toml"), "rota").unwrap();
+        c.log_file = dir.path().join("log");
+        let cwd = Path::new(std::ffi::OsStr::from_bytes(b"\xff"));
+        let entry = Entry {
+            role: Role::Implement,
+            level: None,
+            cwd,
+            project: None,
+        };
+        assert_eq!(log(&c, &entry, &[], None, None).unwrap_err().0, 2);
+        assert!(!c.log_file.exists());
+    }
+    thread_local! {
+        pub(super) static FAKE_SCOPE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(super) static REPLACE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    #[test]
+    fn registry_failure_releases_only_the_new_claim() {
+        let dir = registry_failure(false);
+        assert!(!dir.path().join("runs/n-2").exists());
+    }
+    #[test]
+    fn cleanup_follows_the_claim_and_spares_a_replacement() {
+        let dir = registry_failure(true);
+        assert!(dir.path().join("runs/n-2/other").exists());
+        assert!(!dir.path().join("runs/moved").exists());
+    }
+    fn registry_failure(replace: bool) -> tempfile::TempDir {
+        struct Restore(bool, bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                REPLACE.set(self.0);
+                FAKE_SCOPE.set(self.1);
+            }
+        }
+        let _restore = Restore(REPLACE.replace(replace), FAKE_SCOPE.replace(true));
+        let dir = tempfile::tempdir().unwrap();
+        let r = dir.path();
+        let mut c = Config::parse(include_str!("../config.example.toml"), "rota").unwrap();
+        c.state_file = r.join("state");
+        let (_, first) = session::claim(&c.state_file, "n").unwrap();
+        fs::create_dir_all(r.join("sessions/.lock")).unwrap();
+        let mut o = parse(&args("--brief b --name n --timeout 5")).unwrap();
+        o.brief = r.join("b");
+        fs::write(&o.brief, "hello").unwrap();
+        let host = crate::cli::Host::rota(&|_| Err("no facts".into()));
+        let mut readings = vec![decision::Reading::default(); 3];
+        readings[2].source = Some(decision::Source {
+            account: "code".into(),
+            observed_at_ms: Some(42),
+            via: None,
+            stale: None,
+        });
+        let ledger = crate::admissions::Ledger::load(&c.state_file);
+        let admission = Admission {
+            pick: decision::Pick {
+                index: 2,
+                fallback: false,
+            },
+            project: None,
+            readings,
+            ledger,
+            scanner: None,
+            lock: None,
+        };
+        let err = start(&c, &o, prepare(&o).unwrap(), &host, admission).unwrap_err();
+        assert_eq!(err.0, 1);
+        let ledger = crate::admissions::Ledger::load(&c.state_file);
+        assert_eq!(ledger.spent("code").unwrap(), Some(42), "{err:?}");
+        assert!(first.exists());
+        dir
     }
     #[test]
     fn a_checked_brief_reaches_the_provider_whole() {
@@ -1397,7 +1909,7 @@ mod tests {
         assert_eq!(verdict(None, None, ok).1, 0);
         assert_eq!(verdict(timeout.clone(), None, ok).1, 124);
         let abandoned = verdict(None, Some(&[41, 42]), ok);
-        let message = "left processes running after SIGKILL: 41 42".to_string();
+        let message = "could not confirm exit of PIDs: 41 42".to_string();
         assert_eq!(abandoned, ("abandoned", 125, message));
         assert_eq!(verdict(timeout, Some(&[41]), None).0, "abandoned");
         assert_eq!(verdict(None, None, Some(ExitStatus::from_raw(9))).1, 137);

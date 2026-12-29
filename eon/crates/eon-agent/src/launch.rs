@@ -296,6 +296,7 @@ pub fn log(
         cwd,
         project,
     } = *entry;
+    let cwd = utf8_path(cwd, "working directory")?;
     ensure_parent(&config.log_file).map_err(io_failure)?;
     let mut file = OpenOptions::new()
         .create(true)

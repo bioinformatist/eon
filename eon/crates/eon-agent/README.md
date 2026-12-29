@@ -155,20 +155,29 @@ session, rota starts a throwaway scope that checks its own `cgroup.events` and
 always gets rota's own `XDG_RUNTIME_DIR` and `DBUS_SESSION_BUS_ADDRESS`, the
 variables that reach the manager, and `[run]` may not unset or set them.
 
-rota acts on the unit only once it has seen the run's main process inside it,
-so a name that was already taken is never signalled. When the run's main
+rota verifies that the run's main process belongs to the unit or a subgroup
+and keeps the unit directory open. It can then stop workers even if the main
+process moves elsewhere. A unit name alone never authorizes a signal.
+If rota sees the process join but cannot verify ownership of the directory,
+it leaves the unit alone. Cleanup then remains unconfirmed unless the main
+process has exited and its cgroup entry shows the unit root itself as deleted.
+A deleted subgroup alone tells rota nothing about workers in other subgroups.
+When the run's main
 process exits, at the timeout, or when rota gets SIGINT, SIGTERM or SIGHUP, rota
 sends SIGTERM and SIGCONT to every process in the unit's cgroup, waits up to 5
 seconds for it to empty, then sends SIGKILL (and writes `cgroup.kill`) for up to
 10 seconds. rota signals the processes directly through pidfds, never through
-the systemd manager, so a stalled manager cannot delay cleanup, and it skips any
-listed PID that has since left the unit. The run ends only when
-`cgroup.events` confirms the cgroup is empty. If rota cannot confirm that by
+the systemd manager, so a stalled manager cannot delay cleanup. It skips listed
+PIDs that have since left the unit. The main process is rota's own child,
+so rota also sends it SIGKILL through its pidfd if it is still alive outside
+the unit. Cleanup requires the child to exit and the unit to empty.
+If rota cannot confirm that by
 then (processes stuck in uninterruptible I/O, or a cgroup or process membership
 it cannot read) the run is abandoned: rota prints the PIDs it can see, records
-them, and exits 125, never 0. If systemd-run fails before the command starts
-(rota read the main process's cgroup and it is not the unit's), the outcome is
-`failed` and rota exits 1; the log says why.
+them, and exits 125, never 0. Unless a timeout or interruption already ended
+the wait, rota treats it as a systemd-run startup failure if it never saw the
+main process join and can confirm it exited outside the unit. The outcome is
+`failed` and rota exits 1. The log says why.
 rota exits with the run's status: 128+N when a signal N ended it, 124 after a
 timeout, 130 after an interruption and 125 when it abandoned processes. If the
 final record write fails, rota exits 1 or retains 125 if cleanup is unknown.

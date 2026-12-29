@@ -10,6 +10,10 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon agent run` now rejects non-UTF-8 input paths before admission and removes
+  the new run folder if startup fails before the program starts (eon-6g8tq).
+- `eon agent run` now tracks nested workers, tries a hard stop even after a clock jump,
+  and keeps a surviving leader's project slot if recording the run fails (eon-4yvtp).
 - At fractional display scales, very narrow windows now request enough width for a column and wait for the width correction before rejecting the initial size (`eon-tasv0`).
 - The Linux installer drops the 900-second total limit on archive downloads, stops stalled transfers after 60 seconds below 1,024 bytes per second, and shows curl's progress bar when stderr is a terminal (eon-w0m6i).
 - Reinstalling a retained Linux version now keeps the previous selection if a required Venus or Orbit program is missing or lacks owner execute permission (eon-s6xlv).

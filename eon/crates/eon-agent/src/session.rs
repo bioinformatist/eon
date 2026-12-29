@@ -2,7 +2,7 @@
 //! `<state dir>/sessions/<id>.json`, where the state dir holds `state_file`.
 use crate::config::Role;
 use crate::launch::atomic_write;
-use crate::run::cgroup_of;
+use crate::run::{cgroup_of, unit_path};
 use crate::slots::private;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -185,7 +185,8 @@ pub fn alive(proc_dir: &Path, session: &Session) -> bool {
         return false;
     };
     if let Some(unit) = &session.unit {
-        return cgroup_of(proc_dir, pid).is_some_and(|path| path.ends_with(&format!("/{unit}")));
+        return cgroup_of(proc_dir, pid)
+            .is_some_and(|path| !path.ends_with(" (deleted)") && unit_path(&path, unit).is_some());
     }
     proc_dir.join(pid.to_string()).exists()
 }
@@ -303,6 +304,11 @@ mod tests {
         let mut session: Session = serde_json::from_str(text).unwrap();
         session.pid = 42;
         session.unit = Some("rota-t-1-ab.scope".into());
+        assert!(alive(proc, &session));
+        let member = proc.join("42/cgroup");
+        fs::write(&member, "0::/rota-t-1-ab.scope/sub (deleted)").unwrap();
+        assert!(!alive(proc, &session));
+        fs::write(member, "0::/rota-t-1-ab.scope/sub\n").unwrap();
         assert!(alive(proc, &session));
         session.unit = Some("rota-t-2-cd.scope".into());
         assert!(!alive(proc, &session));
