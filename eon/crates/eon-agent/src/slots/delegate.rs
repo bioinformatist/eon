@@ -113,7 +113,7 @@ pub(crate) fn execute(
     fs::rename(path, directory.join("consumed.json")).map_err(failure)?;
     std::env::set_current_dir(&payload.cwd).map_err(failure)?;
     if let Some(source) = &payload.source {
-        super::verify(route, source).map_err(failure)?;
+        super::Verification::default().verify(route, source)?;
     }
     let mut command = Command::new(&payload.argv[0]);
     command.args(&payload.argv[1..]);

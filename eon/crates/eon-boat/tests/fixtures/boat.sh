@@ -71,6 +71,13 @@ else
   if [ "$verb" = deletion ]; then id=$(cat "$root/delete-target"); fi
 fi
 mode=$(cat "$root/mode" 2>/dev/null || true)
+if [[ "$mode" == wrong-vm* && ( "$verb" == stop || "$verb" == delete ) ]]; then
+  printf '%s %s\n' "$verb" "$*" >> "$root/retirement"
+fi
+hold_check() {
+  mkfifo "$root/preflight"
+  read -r _ < "$root/preflight"
+}
 deletion_report() {
   status=$(cat "$root/delete-status" 2>/dev/null || echo completed)
   operation=$(cat "$root/delete-operation") target=$id
@@ -147,8 +154,8 @@ new)
 info)
   [ "$1" = "$id" ] || { echo '{"ok":false}'; exit 1; }
   if [ "$mode" = info-hold ] && [ ! -e "$root/held" ]; then
-    touch "$root/held" "$root/preflight"
-    while :; do sleep 1; done
+    touch "$root/held"
+    hold_check
   fi
   state=$(cat "$root/state")
   if [ "$state" = stopping ]; then
@@ -160,6 +167,10 @@ info)
   [ "$mode" != wrong-type ] || type=small
   # vm-inactive: the first report after the start shows a state work cannot run in.
   if [ "$mode" = vm-inactive ] && [ ! -e "$root/info-read" ]; then state=error; fi
+  if [[ "$mode" == wrong-vm* && ! -e "$root/info-read" ]]; then
+    id=bx_other
+    [ "$mode" != wrong-vm-inactive ] || state=error
+  fi
   touch "$root/info-read"
   version=',"environmentVersion":2'
   [ "$mode" != identity-missing ] || version=
@@ -209,6 +220,7 @@ exec)
       esac
       if [ "$mode" = headroom ]; then headroom='{"available":1073741824,"total":8589934592,"ceiling":0}'; fi
       printf '{"run_id":"%s","tree":"%s","gate_ran":%s,"source_verified":%s,"build_identity_absent":%s,"log_complete":%s,"exit_code":%s,"preparation_started":%s,"memory":%s,"headroom_failed":%s}\n' "$run_id" "$tree" "$gate" "$source" "$identity_absent" "$complete" "$code" "$prepared" "$memory" "$headroom" > "$root/result.json"
+      if [ "$mode" = large-result ]; then printf '%1048576s' '' >> "$root/result.json"; fi
       head -c 1100000 /dev/zero | tr '\0' x > "$root/output.log"
       echo '{"processId":123}'
       ;;
@@ -241,6 +253,7 @@ exec)
         case "$mode" in
           marker-absent) exit 94 ;;
           marker-mismatch) exit 95 ;;
+          marker-hold) hold_check ;;
         esac
         touch "$root/marker-verified"
       else
@@ -318,6 +331,7 @@ list)
   echo '{"sandboxes":[]}'
   ;;
 snapshots)
+  if [[ "$mode" == snapshots-hold && -e "$root/new-args" ]]; then hold_check; fi
   # The pinned image's named row; modes change it before or after the start.
   id_field=9c882067-a76c-4580-9a53-c90ad574441e
   [ "$mode" != image-wrong-id ] || id_field=9c882067-0000-4000-8000-000000000000

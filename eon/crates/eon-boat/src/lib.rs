@@ -43,6 +43,7 @@ use tests::sim::{now, pause, terminal};
 /// Boat's noun in private-state error tokens (`unsafe-boat-state-directory`, ...).
 pub(crate) const NOUN: &str = "boat";
 const CONTROL: u64 = 30;
+const JSON_LIMIT: usize = 1 << 20;
 const CREATE_UNSUBMITTED: &str = "boat-create-not-submitted";
 /// Sizes the run deadline (`timeout_seconds - CLEANUP`) and the `timeout` envelope.
 const CLEANUP: u64 = 60;
@@ -204,35 +205,7 @@ impl Client {
             command.spawn().map_err(|_| "boat-unreachable")?
         };
         if let Output::Saved = output {
-            // A control call is short and bounded: a signal or its CONTROL deadline stops it.
-            let interrupted = Cell::new(false);
-            #[cfg(test)]
-            let group = child.id();
-            let deadline = self.deadline.min(now() + Duration::from_secs(CONTROL));
-            let cancel = || {
-                #[cfg(test)]
-                if tests::sim::polled(group) {
-                    return true;
-                }
-                interrupted.set(self.canceled());
-                interrupted.get() || now() >= deadline
-            };
-            let limits = eon_process::Limits {
-                deadline: None,
-                max_output: 1 << 20,
-                grace: None,
-                cancel: &cancel,
-                eof: false,
-                keep_group: false,
-            };
-            let saved = eon_process::collect(child, &limits).map_err(|error| match error {
-                eon_process::Error::Cancelled if interrupted.get() => "interrupted",
-                eon_process::Error::Cancelled | eon_process::Error::Timeout => {
-                    "boat-client-timeout"
-                }
-                eon_process::Error::TooLarge => "boat-client-output",
-                eon_process::Error::Spawn(_) | eon_process::Error::Io(_) => "boat-client-wait",
-            })?;
+            let saved = collect(child, Some(self), JSON_LIMIT)?;
             return Ok((exit_code(saved.status), saved.stdout));
         }
         let stdout = child.stdout.take().unwrap();
@@ -285,6 +258,45 @@ impl Client {
         let guard = attach::Guard::new(patience);
         status_ok(self.invoke(false, args, Output::Log(live, &guard))?.0)
     }
+}
+
+fn collect(
+    child: std::process::Child,
+    client: Option<&Client>,
+    max_output: usize,
+) -> Result<std::process::Output, String> {
+    let interrupted = Cell::new(false);
+    #[cfg(test)]
+    let group = child.id();
+    #[cfg(test)]
+    let now = || client.map_or_else(Instant::now, |_| now());
+    let deadline = now() + Duration::from_secs(CONTROL);
+    let deadline = client.map_or(deadline, |c| c.deadline.min(deadline));
+    let cancel = || {
+        #[cfg(test)]
+        if client.is_some() && tests::sim::polled(group) {
+            return true;
+        }
+        interrupted.set(client.map_or_else(|| Signals::caught() != 0, Client::canceled));
+        interrupted.get() || now() >= deadline
+    };
+    let limits = eon_process::Limits {
+        deadline: None,
+        max_output,
+        grace: None,
+        cancel: &cancel,
+        eof: false,
+        keep_group: false,
+    };
+    eon_process::collect(child, &limits).map_err(|error| {
+        match error {
+            eon_process::Error::Cancelled if interrupted.get() => "interrupted",
+            eon_process::Error::Cancelled | eon_process::Error::Timeout => "boat-client-timeout",
+            eon_process::Error::TooLarge => "boat-client-output",
+            eon_process::Error::Spawn(_) | eon_process::Error::Io(_) => "boat-client-wait",
+        }
+        .to_owned()
+    })
 }
 
 fn spawn_create<T>(
@@ -431,7 +443,7 @@ fn environment(value: &Value) -> Result<u64, String> {
 fn pinned_row(client: &Client, image: &Image) -> Result<(), String> {
     let list = client
         .json(&["snapshots"])
-        .map_err(|_| Refusal::Unverified("snapshot-unreadable"))?;
+        .map_err(|error| image::unreadable("snapshot-unreadable", error))?;
     image::verify(&list, image).map_err(Into::into)
 }
 
@@ -783,6 +795,18 @@ pub(crate) enum Outcome {
     Uncertain(String, Option<Report>),
 }
 
+fn read_result(reader: impl Read) -> Result<Value, &'static str> {
+    let mut bytes = Vec::new();
+    reader
+        .take(JSON_LIMIT as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| "remote-result-read")?;
+    if bytes.len() > JSON_LIMIT {
+        return Err("remote-result-too-large");
+    }
+    serde_json::from_slice(&bytes).map_err(|_| "remote-result-format")
+}
+
 fn fallback(reason: String) -> Result<Outcome, String> {
     if matches!(
         reason.as_str(),
@@ -795,12 +819,7 @@ fn fallback(reason: String) -> Result<Outcome, String> {
             "REQUEST: Boat compute credit/plan needs owner attention ({reason}); using queued local admission, no billing action"
         );
     }
-    let signal = Signals::caught();
-    Ok(if signal == 0 {
-        Outcome::Local(reason)
-    } else {
-        Outcome::Complete((128 + signal) as u8, None)
-    })
+    Ok(Outcome::Local(reason))
 }
 
 fn run(
@@ -833,7 +852,8 @@ fn run(
         Ok(siblings) => siblings,
         Err(reason) => return fallback(reason),
     };
-    let source = match tree::Source::capture(&std::env::current_dir().map_err(|_| "source-cwd")?) {
+    let cwd = std::env::current_dir().map_err(|_| "source-cwd")?;
+    let source = match tree::Source::capture(&cwd, Some(&client)) {
         Ok(source) => source,
         Err(reason) => return fallback(reason),
     };
@@ -999,8 +1019,11 @@ fn run(
         // Nothing but these reads and the marker check runs before the image is verified.
         let info = client
             .json(&["info", &id])
-            .map_err(|_| Refusal::Unverified("vm-state"))?;
+            .map_err(|error| image::unreadable("vm-state", error))?;
         let info = sandbox(&info);
+        if info["id"] != id {
+            return Err(Refusal::Mismatch("vm-identity").into());
+        }
         if !matches!(info["state"].as_str(), Some("ready" | "idle" | "running")) {
             return Err(Refusal::Unverified("vm-state").into());
         }
@@ -1190,9 +1213,7 @@ fn run(
                 result_path.to_str().ok_or("result-path")?,
             ],
         )?;
-        let result: Value =
-            serde_json::from_slice(&fs::read(&result_path).map_err(|_| "remote-result-read")?)
-                .map_err(|_| "remote-result-format")?;
+        let result = read_result(File::open(&result_path).map_err(|_| "remote-result-read")?)?;
         if result["tree"].as_str() != Some(&source.tree)
             || result["run_id"].as_str() != Some(&run_id)
         {
@@ -1925,6 +1946,14 @@ impl Route for Boat {
                 memory: None,
             },
             Ok(Outcome::Local(reason)) => {
+                // run has now dropped the temporary tree and restored the signal handlers.
+                let signal = Signals::caught();
+                if signal != 0 {
+                    return Remote::Exit {
+                        code: (128 + signal) as u8,
+                        memory: None,
+                    };
+                }
                 match prepared.map(serde_json::to_value).transpose() {
                     Ok(value) => *source = value,
                     Err(_) => {
@@ -1958,9 +1987,8 @@ impl Route for Boat {
     }
 
     fn verify(&self, source: &Value) -> Result<(), String> {
-        identity(Some(source))?
-            .ok_or_else(|| "boat-source-format".to_owned())?
-            .verify()
+        let source = identity(Some(source))?.ok_or("boat-source-format")?;
+        source.verify()
     }
 
     fn listing(
@@ -1981,6 +2009,14 @@ mod tests {
     use eon_test_support::poll_until;
     use rustix::process::Signal;
     use serde_json::json;
+
+    #[test]
+    fn result_reader_stops_at_the_first_excess_byte() {
+        let bytes = io::repeat(b' ').take(JSON_LIMIT as u64 + 1);
+        // Reading past the allowance reaches a directory and fails.
+        let input = bytes.chain(File::open("/").unwrap());
+        assert_eq!(read_result(input), Err("remote-result-too-large"));
+    }
 
     #[test]
     fn finished_stream_drains_only_the_queued_tail() {

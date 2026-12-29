@@ -1,11 +1,13 @@
 //! Capture through a temporary index, then export verified raw blobs without checkout filters.
 
+use super::Client;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -22,7 +24,7 @@ impl Identity {
     }
     pub fn verify(&self) -> Result<(), String> {
         let cwd = std::env::current_dir().map_err(|_| "source-cwd")?;
-        let actual = Source::capture(&cwd)?;
+        let actual = Source::capture(&cwd, None)?;
         if actual.root != self.root || actual.tree != self.tree || actual.cwd != self.cwd {
             return Err("local-source-mismatch".into());
         }
@@ -39,7 +41,13 @@ pub(super) struct Source {
     root: PathBuf,
 }
 
-fn git_command(root: &Path, index: Option<&Path>, args: &[&OsStr]) -> Command {
+fn git_output(
+    client: Option<&Client>,
+    root: &Path,
+    index: Option<&Path>,
+    args: &[&OsStr],
+    stdin: Stdio,
+) -> Result<std::process::Output, String> {
     let mut command = Command::new("git");
     for (key, _) in std::env::vars_os() {
         if key.as_bytes().starts_with(b"GIT_") {
@@ -58,25 +66,45 @@ fn git_command(root: &Path, index: Option<&Path>, args: &[&OsStr]) -> Command {
             "core.hooksPath=/dev/null",
         ])
         .args(args)
-        .stdin(Stdio::null());
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);
     }
-    command
+    let child = command.spawn().map_err(|_| "git-unavailable")?;
+    // Git returns raw blobs, not control JSON.
+    super::collect(child, client, usize::MAX)
 }
 
-fn git(root: &Path, index: Option<&Path>, args: &[&OsStr]) -> Result<Vec<u8>, String> {
-    let output = git_command(root, index, args)
-        .output()
-        .map_err(|_| "git-unavailable")?;
+fn git(
+    client: Option<&Client>,
+    root: &Path,
+    index: Option<&Path>,
+    args: &[&OsStr],
+) -> Result<Vec<u8>, String> {
+    let output = git_output(client, root, index, args, Stdio::null())?;
     if !output.status.success() {
         return Err("tree-not-exportable".into());
     }
     Ok(output.stdout)
 }
 
-fn verify_blob(root: &Path, data: &[u8], expected: &str) -> Result<(), String> {
-    let mut child = git_command(
+fn verify_blob(
+    client: Option<&Client>,
+    root: &Path,
+    data: &[u8],
+    expected: &str,
+) -> Result<(), String> {
+    // A pipe write could block before the collector can observe cancellation.
+    let mut input = tempfile::tempfile().map_err(|_| "source-blob-verify")?;
+    input
+        .write_all(data)
+        .and_then(|()| input.rewind())
+        .map_err(|_| "source-blob-verify")?;
+    let output = git_output(
+        client,
         root,
         None,
         &[
@@ -84,15 +112,9 @@ fn verify_blob(root: &Path, data: &[u8], expected: &str) -> Result<(), String> {
             "--no-filters".as_ref(),
             "--stdin".as_ref(),
         ],
-    )
-    .stdin(Stdio::piped())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .spawn()
-    .map_err(|_| "git-unavailable")?;
-    let written = child.stdin.take().unwrap().write_all(data);
-    let output = child.wait_with_output().map_err(|_| "source-blob-verify")?;
-    if written.is_err() || !output.status.success() || text(output.stdout)? != expected {
+        input.into(),
+    )?;
+    if !output.status.success() || text(output.stdout)? != expected {
         return Err("source-blob-verify".into());
     }
     Ok(())
@@ -113,7 +135,9 @@ impl Source {
         }
     }
 
-    pub fn capture(cwd: &Path) -> Result<Self, String> {
+    pub fn capture(cwd: &Path, client: Option<&Client>) -> Result<Self, String> {
+        let git =
+            |root: &Path, index: Option<&Path>, args: &[&OsStr]| git(client, root, index, args);
         let root = PathBuf::from(text(git(
             cwd,
             None,
@@ -207,7 +231,7 @@ impl Source {
                 None,
                 &["cat-file".as_ref(), "blob".as_ref(), oid.as_ref()],
             )?;
-            verify_blob(&root, &data, oid)?;
+            verify_blob(client, &root, &data, oid)?;
             let path = directory.join(relative);
             fs::create_dir_all(path.parent().ok_or("source-index-path")?)
                 .map_err(|_| "source-directory")?;
@@ -271,6 +295,7 @@ mod tests {
         fs::write(secret.path(), "PRIVATE-ABSENT-FROM-TREE").unwrap();
         let run = |args: &[&str]| {
             git(
+                None,
                 root.path(),
                 None,
                 &args.iter().map(OsStr::new).collect::<Vec<_>>(),
@@ -306,7 +331,7 @@ mod tests {
             secret.path().display().to_string().replace('\'', "'\\''")
         );
         run(&["config", "filter.decrypt.smudge", &filter]);
-        let source = Source::capture(root.path()).unwrap();
+        let source = Source::capture(root.path(), None).unwrap();
         assert_eq!(
             fs::read(source.directory.join("encrypted")).unwrap(),
             b"ciphertext"
@@ -331,6 +356,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let run = |args: &[&str]| {
             git(
+                None,
                 root.path(),
                 None,
                 &args.iter().map(OsStr::new).collect::<Vec<_>>(),
@@ -357,7 +383,7 @@ mod tests {
         run(&["add", "added"]);
         fs::write(root.path().join("secret"), "DO-NOT-TRANSFER").unwrap();
         let before = fs::read(root.path().join(".git/index")).unwrap();
-        let source = Source::capture(root.path()).unwrap();
+        let source = Source::capture(root.path(), None).unwrap();
         assert_eq!(
             fs::read(source.directory.join("tracked")).unwrap(),
             b"dirty"
@@ -368,6 +394,6 @@ mod tests {
         assert!(!source.directory.join("secret").exists());
         assert_eq!(fs::read(root.path().join(".git/index")).unwrap(), before);
         fs::write(root.path().join("unstaged"), "unproven").unwrap();
-        assert!(Source::capture(root.path()).is_err());
+        assert!(Source::capture(root.path(), None).is_err());
     }
 }

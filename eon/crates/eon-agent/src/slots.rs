@@ -18,6 +18,7 @@ use crate::launch::{Failure, atomic_write, io_failure};
 use crate::run::random;
 use crate::session::state_dir;
 use private::Access;
+use rustix::process::{Signal, getpid, kill_process};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -1063,6 +1064,8 @@ fn write_slot_stderr(
 }
 
 fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Failure> {
+    // Drop last so signal delivery follows ticket and holder cleanup on every return.
+    let mut check = Verification::default();
     let (class, memory_class) = class_for(&slots.config.classes, options.class, options.argv)?;
     let cwd = std::env::current_dir().map_err(io_failure)?;
     let memory = memory::Request::from_env(
@@ -1230,11 +1233,11 @@ fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Fail
                         ticket.remote = false;
                         ticket.set_fallback(Some(fallback));
                         if let Some(source) = &source
-                            && let Err(reason) = verify(slots.route, source)
+                            && let Err((code, reason)) = check.verify(slots.route, source)
                         {
                             ticket.fallback_reason = Some(reason.clone());
-                            slots.log("exit", &ticket, None, Some(125));
-                            return Err((125, reason));
+                            slots.log("exit", &ticket, None, Some(code));
+                            return Err((code, reason));
                         }
                         let _queue = slots
                             .queue_lock(Access::Create)
@@ -1325,9 +1328,7 @@ fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Fail
     let mut child = command(slots.config, options, slot, &nesting_token);
     let mut status = source
         .as_ref()
-        .map_or(Ok(()), |source| {
-            verify(slots.route, source).map_err(|e| (125, e))
-        })
+        .map_or(Ok(()), |source| check.verify(slots.route, source))
         .and_then(|()| {
             let fallback = holder.ticket.fallback();
             match (&fallback, slots.route, &mut local) {
@@ -1399,7 +1400,6 @@ fn run_queued(mut slots: Slots<'_>, options: &RunOptions<'_>) -> Result<u8, Fail
             .as_ref()
             .is_ok_and(|st| st.signal() == Some(libc::SIGINT))
     {
-        use rustix::process::{Signal, getpid, kill_process};
         drop(local);
         let _ = kill_process(getpid(), Signal::INT);
     }
@@ -1492,15 +1492,44 @@ fn list(
 /// A route handed back a `null` source, which the payload file cannot tell from none.
 const NULL_SOURCE: &str = "route-source-null";
 
-/// Checks a prepared source through the route that made it. A source only exists when a
-/// route handed one back, so a missing route or a `null` source is refused.
-pub(crate) fn verify(route: Option<&dyn Route>, source: &Value) -> Result<(), String> {
-    if source.is_null() {
-        return Err(NULL_SOURCE.into());
+#[derive(Default)]
+struct Verification {
+    guard: Option<Signals>,
+    signal: Option<Signal>,
+}
+
+impl Verification {
+    fn verify(&mut self, route: Option<&dyn Route>, source: &Value) -> Result<(), Failure> {
+        if source.is_null() {
+            return Err((125, NULL_SOURCE.into()));
+        }
+        let route =
+            route.ok_or_else(|| (125, "local source needs the host's slot route".into()))?;
+        self.guarded(|| route.verify(source))
     }
-    route
-        .ok_or("local source needs the host's slot route")?
-        .verify(source)
+
+    fn guarded(&mut self, verify: impl FnOnce() -> Result<(), String>) -> Result<(), Failure> {
+        let guard = Signals::install();
+        let result = verify();
+        // Keep catching repeated interrupts through cleanup. Otherwise disarm before the last check.
+        self.guard = (Signals::caught() != 0).then_some(guard);
+        self.signal = Signal::from_named_raw(Signals::caught());
+        if let Some(sig) = self.signal {
+            return Err(((128 + sig.as_raw()) as u8, "interrupted".into()));
+        }
+        result.map_err(|e| (125, e))
+    }
+}
+
+impl Drop for Verification {
+    fn drop(&mut self) {
+        if let Some(sig) = self.signal
+            && (sig != Signal::INT || local::arm().is_some_and(|s| s.terminal))
+        {
+            self.guard.take();
+            let _ = kill_process(getpid(), sig);
+        }
+    }
 }
 
 fn describe(ticket: &Ticket, age_ns: u64) -> String {
@@ -1573,6 +1602,35 @@ pub(crate) fn run_with_config_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cancellation_after_the_last_git_poll_refuses_fallback() {
+        const CHILD: &str = "EON_TEST_BOAT_LATE_TERM";
+        if std::env::var_os(CHILD).is_none() {
+            let thread = std::thread::current();
+            let test = thread.name().unwrap();
+            let child = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", test])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let output = String::from_utf8_lossy(&child.stdout);
+            assert!(child.status.success() && output.contains(test), "{child:?}");
+            return;
+        }
+        let mut check = Verification::default();
+        let result = check.guarded(|| {
+            kill_process(getpid(), Signal::TERM).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while Signals::caught() == 0 {
+                assert!(Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            Ok(())
+        });
+        assert_eq!(check.signal.take(), Some(Signal::TERM));
+        assert_eq!(result, Err((143, "interrupted".into())));
+    }
 
     const GOOD: &[u8] = b"{\"event\":\"exit\"}\n";
 

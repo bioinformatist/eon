@@ -125,12 +125,21 @@ pub(super) fn verify(list: &Value, image: &Image) -> Result<(), Refusal> {
     Ok(())
 }
 
+pub(super) fn unreadable(check: &'static str, error: String) -> String {
+    if error == "interrupted" {
+        error
+    } else {
+        Refusal::Unverified(check).into()
+    }
+}
+
 /// Classify the guest marker check's exit status; anything unexpected is unverified.
-pub(super) fn marker_status(code: Result<u8, String>) -> Result<(), Refusal> {
+pub(super) fn marker_status(code: Result<u8, String>) -> Result<(), String> {
     match code {
         Ok(0) => Ok(()),
-        Ok(95) => Err(Refusal::Mismatch("recipe-marker")),
-        _ => Err(Refusal::Unverified("recipe-marker")),
+        Ok(95) => Err(Refusal::Mismatch("recipe-marker").into()),
+        Ok(_) => Err(Refusal::Unverified("recipe-marker").into()),
+        Err(error) => Err(unreadable("recipe-marker", error)),
     }
 }
 
@@ -278,12 +287,12 @@ mod tests {
         assert_eq!(marker_status(Ok(0)), Ok(()));
         assert_eq!(
             marker_status(Ok(95)),
-            Err(Refusal::Mismatch("recipe-marker"))
+            Err(Refusal::Mismatch("recipe-marker").into())
         );
         for code in [Ok(1), Ok(94), Ok(255), Err("boat-client-timeout".into())] {
             assert_eq!(
                 marker_status(code.clone()),
-                Err(Refusal::Unverified("recipe-marker")),
+                Err(Refusal::Unverified("recipe-marker").into()),
                 "{code:?}"
             );
         }
@@ -334,6 +343,16 @@ mod tests {
         assert_eq!(run(), Some(94), "absent");
         write(&format!("{}\n", LARGE.recipe_sha256), 0o444);
         assert_eq!(run(), Some(0), "verified");
+        let digest = LARGE.recipe_sha256;
+        for damaged in [
+            "\0".repeat(65),
+            format!("{}\0{}\n", &digest[..32], &digest[32..]),
+            format!("{digest}\n{}", "\0".repeat(65536)),
+        ] {
+            write(&damaged, 0o444);
+            assert_eq!(run(), Some(95), "damaged marker of {} bytes", damaged.len());
+        }
+        write(&format!("{digest}\n"), 0o444);
         let other_user = expecting(&format!("{}:{gid}:444", uid.wrapping_add(1)));
         assert_eq!(run_script(&other_user), Some(95), "other owner");
         let other_group = expecting(&format!("{uid}:{}:444", gid.wrapping_add(1)));

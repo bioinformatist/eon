@@ -1,5 +1,6 @@
 #![cfg(target_os = "linux")]
 
+use rustix::fs::{Mode, OFlags, open};
 use rustix::process::{Pid, Signal};
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
@@ -518,22 +519,8 @@ fn delegated_terminal_signals_stop_foreground_group_and_keep_input() {
             ),
         )
         .unwrap();
-        let flags = rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY;
-        let master = rustix::pty::openpt(flags).unwrap();
-        rustix::pty::grantpt(&master).unwrap();
-        rustix::pty::unlockpt(&master).unwrap();
-        let name = rustix::pty::ptsname(&master, Vec::new()).unwrap();
-        let slave =
-            File::from(rustix::fs::open(&name, flags.into(), rustix::fs::Mode::empty()).unwrap());
-        let mut master = File::from(master);
-        let tty = slave.try_clone().unwrap();
-        let mut command = Command::new("sh");
-        command.args(["-c", "\"$@\" <&0 & owner=$!; echo $owner > provider/wrapper-pid; wait $owner; echo $? > provider/wrapper-status; while :; do sleep 1; done", "sh", env!("CARGO_BIN_EXE_rota-test-host"), "slot", "run", "--", "sh", "-c", "read token; test \"$token\" = start || exit 42; echo $$ > provider/command-pid; exec sleep 120"])
-            .env("ROTA_CONFIG", f.dir.path().join("config.toml"))
-            .env("ROTA_TEST_PROC_ROOT", f.dir.path().join("proc"))
-            .current_dir(f.dir.path()).stdin(slave.try_clone().unwrap()).stdout(slave.try_clone().unwrap()).stderr(slave);
-        scrub(&mut command);
-        platform::session_on_exec(&mut command, tty);
+        let mut command = f.program("sh", &["-c", "\"$@\" <&0 & owner=$!; echo $owner > provider/wrapper-pid; wait $owner; echo $? > provider/wrapper-status; while :; do sleep 1; done", "sh", env!("CARGO_BIN_EXE_rota-test-host"), "slot", "run", "--", "sh", "-c", "read token; test \"$token\" = start || exit 42; echo $$ > provider/command-pid; exec sleep 120"]);
+        let mut master = platform::terminal(&mut command);
         let _session = Session {
             child: command.spawn().unwrap(),
             root: f.dir.path().join("provider"),
@@ -771,16 +758,14 @@ high = ['never-start-this', '{{prompt}}']
     }
 
     fn boat_command(&self, args: &[&str]) -> Command {
-        let mut command = self.rota(args);
+        self.with_boat(self.rota(args))
+    }
+
+    fn with_boat(&self, mut command: Command) -> Command {
+        let fake = self.dir.path().join("fake");
+        let path = std::env::var("PATH").unwrap();
         command
-            .env(
-                "PATH",
-                format!(
-                    "{}:{}",
-                    self.dir.path().join("fake").display(),
-                    std::env::var("PATH").unwrap()
-                ),
-            )
+            .env("PATH", format!("{}:{path}", fake.display()))
             .env("BOAT_TEST_ROOT", self.dir.path().join("provider"));
         command
     }
@@ -1343,6 +1328,22 @@ fn review_missing_build_identity_proof_retires_vm_without_a_local_duplicate() {
 }
 
 #[test]
+fn boat_rejects_oversized_valid_result_and_retires_vm() {
+    let f = Fixture::boat_fixture();
+    fs::write(f.dir.path().join("provider/mode"), "large-result").unwrap();
+    let out = f
+        .boat_command(&["slot", "run", "--", "nix", "build", ".#default"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(125));
+    let listing = f.list();
+    assert_eq!(listing["boat"]["reason"], "remote-result-too-large");
+    assert_eq!(listing["boat"]["phase"], "stopped");
+    assert!(f.dir.path().join("provider/deleted").exists());
+    assert!(!f.dir.path().join("local-ran").exists());
+}
+
+#[test]
 fn review_incomplete_remote_log_is_not_accepted_as_a_successful_gate() {
     let f = Fixture::boat_fixture();
     fs::write(f.dir.path().join("provider/mode"), "incomplete-log").unwrap();
@@ -1398,10 +1399,212 @@ fn review_crash_recovery_deletes_uncertain_vm_instead_of_reviving_old_work() {
 }
 
 #[test]
+fn canceling_hash_object_and_fallback_filter_stops_the_stalled_child() {
+    use std::os::unix::process::ExitStatusExt;
+    let mut exits = Vec::new();
+    for (mode, signal, granted, repeat) in [
+        ("hash", Signal::TERM, false, false),
+        ("image-absent", Signal::TERM, false, false),
+        ("image-absent", Signal::INT, false, false),
+        ("image-absent", Signal::TERM, true, false),
+        ("image-absent", Signal::INT, true, false),
+        ("image-absent", Signal::HUP, false, false),
+        ("image-absent", Signal::INT, true, true),
+    ] {
+        if repeat {
+            assert_eq!(exits, [(true, false); 5], "(signaled, second job)");
+        }
+        let f = Fixture::boat_fixture();
+        let path = |name: &str| f.dir.path().join(name);
+        if granted {
+            f.policy("priority-roots", f.dir.path().to_str().unwrap());
+        }
+        fs::write(path("provider/mode"), mode).unwrap();
+        let rules = fs::read_to_string(path(".gitignore")).unwrap();
+        let large = format!("{rules}#{}\n", "x".repeat(2 << 20));
+        fs::write(path(".gitignore"), large).unwrap();
+        fs::write(path(".git/info/attributes"), ".gitignore filter=x\n").unwrap();
+        let git = path("fake/git");
+        let script = r#"#!/bin/sh
+case "$*" in
+  filter)
+    grep -qx snapshots provider/calls 2>/dev/null || exec cat
+    if test -f legacy/priority-roots && ! test -f state/slots/holders/1.json; then exec cat; fi ;;
+  *" hash-object "*) grep -qx hash provider/mode || PATH=${PATH#*:} exec git "$@" ;;
+  *) PATH=${PATH#*:} exec git -c 'filter.x.clean=exec fake/git filter' "$@" ;;
+esac
+mkfifo provider/live
+exec bash -c 'exec 3<>provider/live; read -r -t 15 <&3 || touch provider/watchdog'
+"#;
+        fs::write(&git, script).unwrap();
+        fs::set_permissions(git, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut tty = None;
+        let mut run = if signal == Signal::INT {
+            let script = r#"for job in first second; do "$@"; set -- touch second; done"#;
+            let mut bash = f.with_boat(f.program("bash", &["-c", script, "bash"]));
+            let slot = f.pool_command();
+            bash.arg(slot.get_program()).args(slot.get_args());
+            tty = Some(platform::terminal(&mut bash));
+            Running(bash.spawn().unwrap())
+        } else {
+            f.pool_start(mode)
+        };
+        let fifo = path("provider/live");
+        let mut live = until(|| {
+            let fd = open(&fifo, OFlags::RDONLY | OFlags::NONBLOCK, Mode::empty()).ok()?;
+            let mut file = File::from(fd);
+            // An empty FIFO returns EOF before the writer opens and WouldBlock while it lives.
+            (file.read(&mut [0]).err()?.kind() == std::io::ErrorKind::WouldBlock).then_some(file)
+        });
+        let holder = f.root().join("holders/1.json");
+        assert_eq!(holder.exists(), granted);
+        let queue = f.root().join("queue/.lock");
+        if let Some(master) = &mut tty {
+            let lock = File::open(&queue).unwrap();
+            lock.lock().unwrap();
+            master.write_all(b"\x03").unwrap();
+            if repeat {
+                let pid = f.events()[0]["pid"].as_i64().unwrap() as i32;
+                // The wrapper has reached cleanup and cannot finish until we release the queue.
+                until(|| {
+                    fs::read_dir(format!("/proc/{pid}/fd"))
+                        .unwrap()
+                        .flatten()
+                        .find(|fd| fs::read_link(fd.path()).ok().as_ref() == Some(&queue))
+                });
+                platform::trace(pid, 0x4206, 0); // PTRACE_SEIZE
+                master.write_all(b"\x03").unwrap();
+                platform::interrupt_stop(pid);
+                platform::trace(pid, 7, signal.as_raw()); // PTRACE_CONT
+                drop(lock);
+                platform::interrupt_stop(pid); // stopped at self-delivery, still alive
+                assert!(!holder.exists());
+                drop(f.hold(1));
+                File::open(&queue).unwrap().try_lock().unwrap();
+                platform::trace(pid, 17, signal.as_raw()); // PTRACE_DETACH
+            }
+        } else {
+            rustix::process::kill_process(Pid::from_child(&run.0), signal).unwrap();
+        }
+        assert_eq!(until(|| live.read(&mut [0]).ok()), 0);
+        let status = run.wait();
+        let code = 128 + signal.as_raw();
+        if mode == "hash" {
+            assert_eq!(status.code(), Some(code));
+        } else {
+            let signaled = status.signal() == Some(signal.as_raw());
+            exits.push((signaled, path("second").exists()));
+        }
+        assert_eq!(f.events().last().unwrap()["exit_code"], code);
+        assert!(!holder.exists());
+        if granted {
+            let audit = fs::read_to_string(path("legacy/quarry-quiet-pass.jsonl")).unwrap();
+            let rows: Vec<Value> = audit
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect();
+            assert_eq!(rows.len(), 2);
+            assert_eq!(rows[0]["event"], "start");
+            assert_eq!(rows[1]["event"], "end");
+            assert_eq!(rows[0]["run_key"], rows[1]["run_key"]);
+        }
+        assert!(!path("provider/watchdog").exists(), "{mode}");
+        assert!(!path("local-ran").exists());
+    }
+    assert_eq!(exits, [(true, false); 6]);
+}
+
+#[test]
+fn canceling_git_capture_releases_the_queue_and_preserves_the_source() {
+    let f = Fixture::boat_fixture();
+    let root = f.dir.path();
+    let args = ["slot", "run", "--", "nix", "build", ".#default"];
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(root)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    git(&["config", "filter.test.clean", "exec bash fake/clean"]);
+    git(&["config", "filter.test.required", "true"]);
+    fs::write(root.join(".git/info/attributes"), "source filter=test\n").unwrap();
+    let input = vec![b'a'; 2 << 20];
+    fs::write(root.join("source"), &input).unwrap();
+    let index = fs::read(root.join(".git/index")).unwrap();
+    let filter = root.join("fake/clean");
+    // The timeout only frees a broken implementation and always fails the test.
+    fs::write(
+        &filter,
+        r#"set -eu
+mkfifo provider/live
+exec 3<>provider/live
+echo "$PPID" > provider/git-pid
+read -r -t 15 <&3 || touch provider/watchdog
+exit 1
+"#,
+    )
+    .unwrap();
+    let mut run = Running(
+        f.boat_command(&args)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = until(|| {
+        let pid = fs::read_to_string(root.join("provider/git-pid")).ok()?;
+        Pid::from_raw(pid.trim().parse().ok()?)
+    });
+    let mut live = File::from(
+        open(
+            root.join("provider/live"),
+            OFlags::RDONLY | OFlags::NONBLOCK,
+            Mode::empty(),
+        )
+        .unwrap(),
+    );
+    rustix::process::kill_process(Pid::from_raw(run.pid() as i32).unwrap(), Signal::TERM).unwrap();
+    assert_eq!(run.wait().code(), Some(143));
+    assert_eq!(
+        rustix::process::getpgid(Some(pid)),
+        Err(rustix::io::Errno::SRCH)
+    );
+    until(|| (live.read(&mut [0]).ok() == Some(0)).then_some(()));
+    assert!(!root.join("provider/watchdog").exists(), "filter timed out");
+    assert_eq!(fs::read(root.join(".git/index")).unwrap(), index);
+    assert!(!root.join(".git/index.lock").exists());
+    assert_eq!(fs::read(root.join("source")).unwrap(), input);
+    assert!(f.list()["holders"].as_array().unwrap().is_empty());
+    assert!(!root.join("local-ran").exists());
+    assert!(!root.join("provider/new-args").exists());
+
+    fs::write(filter, "tr a b\n").unwrap();
+    let out = f.boat_command(&args).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let uploaded = fs::read(root.join("provider/upload/source")).unwrap();
+    assert_eq!(uploaded.len(), input.len());
+    assert!(uploaded.iter().all(|&byte| byte == b'b'));
+    let result: Value =
+        serde_json::from_slice(&fs::read(root.join("provider/result.json")).unwrap()).unwrap();
+    git(&["add", "-u"]);
+    assert_eq!(result["tree"], git(&["write-tree"]).trim());
+}
+
+#[test]
 fn review_canceled_preparation_returns_signal_status_after_cleanup() {
+    for mode in ["info-hold", "snapshots-hold", "marker-hold"] {
+        cancel_preparation(mode);
+    }
+}
+
+fn cancel_preparation(mode: &str) {
     let f = Fixture::boat_fixture();
     let args = ["slot", "run", "--", "nix", "build", ".#default"];
-    fs::write(f.dir.path().join("provider/mode"), "info-hold").unwrap();
+    fs::write(f.dir.path().join("provider/mode"), mode).unwrap();
     let mut run = Running(
         f.boat_command(&args)
             .stderr(Stdio::piped())
@@ -1418,6 +1621,7 @@ fn review_canceled_preparation_returns_signal_status_after_cleanup() {
     rustix::process::kill_process(Pid::from_raw(run.pid() as i32).unwrap(), Signal::TERM).unwrap();
     assert_eq!(run.wait().code(), Some(143));
     assert_eq!(f.list()["boat"]["phase"], "stopped");
+    assert_eq!(f.list()["boat"]["reason"], "interrupted", "{mode}");
     assert!(f.dir.path().join("provider/deleted").exists());
     assert!(!f.dir.path().join("local-ran").exists());
 }
@@ -2067,6 +2271,8 @@ fn boat_unverified_or_mismatched_image_before_start_stays_local_with_its_reason(
 #[test]
 fn boat_image_refused_after_start_retires_the_vm_without_reading_from_it() {
     for (mode, reason) in [
+        ("wrong-vm", "boat-image-mismatch check=vm-identity"),
+        ("wrong-vm-inactive", "boat-image-mismatch check=vm-identity"),
         ("marker-absent", "boat-image-unverified check=recipe-marker"),
         ("marker-mismatch", "boat-image-mismatch check=recipe-marker"),
         ("image-drift", "boat-image-mismatch check=snapshot-id"),
@@ -2092,6 +2298,13 @@ fn boat_image_refused_after_start_retires_the_vm_without_reading_from_it() {
         assert!(f.dir.path().join("local-ran").exists(), "{mode}");
         let calls = calls(&f);
         let start = position(&calls, "new", 0).unwrap();
+        if mode.starts_with("wrong-vm") {
+            assert!(!calls.iter().any(|verb| verb == "exec"), "{calls:?}");
+            assert_eq!(
+                fs::read_to_string(f.dir.path().join("provider/retirement")).unwrap(),
+                "stop bx_test\ndelete --yes bx_test\n"
+            );
+        }
         for verb in ["push", "scp"] {
             assert!(
                 !calls.contains(&verb.to_owned()),
@@ -3540,12 +3753,40 @@ fn built_in_nix_inference_and_read_only_commands() {
     assert_eq!(f.grants(), [(heavy.pid(), 2), (forced.pid(), 2)]);
 }
 
-#[allow(unsafe_code, reason = "the test sets up a terminal before exec")]
+#[allow(unsafe_code, reason = "terminal setup and child signal delivery stops")]
 mod platform {
     use super::{Command, File};
     use std::os::unix::process::CommandExt;
 
-    pub(super) fn session_on_exec(command: &mut Command, tty: File) {
+    pub(super) fn trace(pid: i32, request: usize, signal: i32) {
+        assert!(matches!(request, 0x4206 | 7 | 17));
+        // SAFETY: the declaration matches `ptrace` of the C library that std links on Linux.
+        unsafe extern "C" {
+            fn ptrace(request: usize, ...) -> isize;
+        }
+        // SAFETY: these three requests take no pointers and target only our fixture child.
+        assert_eq!(unsafe { ptrace(request, pid, 0usize, signal as usize) }, 0);
+    }
+
+    pub(super) fn interrupt_stop(pid: i32) {
+        use rustix::process::{Pid, Signal, WaitOptions, waitpid};
+        let (_, status) =
+            super::until(|| waitpid(Pid::from_raw(pid), WaitOptions::NOHANG).unwrap());
+        assert_eq!(status.stopping_signal(), Some(Signal::INT.as_raw()));
+    }
+
+    pub(super) fn terminal(command: &mut Command) -> File {
+        let flags = rustix::pty::OpenptFlags::RDWR | rustix::pty::OpenptFlags::NOCTTY;
+        let master = rustix::pty::openpt(flags).unwrap();
+        rustix::pty::grantpt(&master).unwrap();
+        rustix::pty::unlockpt(&master).unwrap();
+        let name = rustix::pty::ptsname(&master, Vec::new()).unwrap();
+        let tty =
+            File::from(rustix::fs::open(&name, flags.into(), rustix::fs::Mode::empty()).unwrap());
+        command
+            .stdin(tty.try_clone().unwrap())
+            .stdout(tty.try_clone().unwrap())
+            .stderr(tty.try_clone().unwrap());
         // SAFETY: pre_exec has no safe registration equivalent; the closure owns
         // its tty and calls only async-signal-safe setsid/ioctl wrappers after fork.
         unsafe {
@@ -3555,6 +3796,7 @@ mod platform {
                 Ok(())
             });
         }
+        File::from(master)
     }
 }
 
