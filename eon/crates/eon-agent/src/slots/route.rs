@@ -4,9 +4,9 @@
 //! through [`crate::cli::Host::route`]; the queue then asks it where each command goes,
 //! lets it take a command when that command heads the remote queue, and runs the
 //! commands it keeps local through it.
-use super::memory::Limit;
+use super::{local::LocalSignals, memory::Limit};
 use crate::config::SlotConfig;
-use crate::platform::{ROUTE_SIGNAL, RouteSignals};
+use crate::platform::{ROUTE_SIGNAL, RouteSignals, session};
 use rustix::process::Pid;
 use serde_json::Value;
 use std::fs::{self, File};
@@ -182,6 +182,18 @@ pub struct Signals {
 }
 
 impl Signals {
+    /// Arm before preparing local output, while the wrapper still has a single thread.
+    pub fn local() -> io::Result<LocalSignals> {
+        let Some(mut signals) = super::local::try_arm().transpose()? else {
+            return Ok(LocalSignals(None));
+        };
+        signals.route_session = Some(session(0)?);
+        if signals.terminal {
+            rustix::process::set_child_subreaper(Some(Pid::INIT))?;
+        }
+        Ok(LocalSignals(Some(signals)))
+    }
+
     pub fn install() -> Self {
         Self {
             _installed: RouteSignals::install(),

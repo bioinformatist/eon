@@ -477,6 +477,265 @@ fn remote_without_legacy_policy_requires_state_boat_on() {
     assert!(f.dir.path().join("provider/attached").exists());
 }
 
+fn local_job(mode: &str) {
+    let f = Fixture::boat_fixture();
+    fs::write(f.dir.path().join("provider/mode"), "exhausted").unwrap();
+    if mode == "reaped_interrupt" {
+        delegate(&f, false);
+    } else if matches!(mode, "delegate" | "flock_interrupt") {
+        delegate(&f, false);
+        let helper = f.dir.path().join("fake/local.sh");
+        let script = fs::read_to_string(&helper).unwrap();
+        let run = if mode == "delegate" {
+            "trap ':' TERM\n\"$@\""
+        } else {
+            "exec flock provider/guard-lock \"$@\""
+        };
+        fs::write(helper, script.replace("exec \"$@\"", run)).unwrap();
+    }
+    let script = r#"
+import fcntl, json, os, select, signal, socket, subprocess, sys, termios
+from pathlib import Path
+from signal import SIGHUP
+mode, host = sys.argv[1:]
+os.setsid()
+os.environ['PATH'] = os.path.abspath('fake') + ':' + os.environ['PATH']
+control, child = socket.socketpair()
+Path('fake/nix').write_text(f'''#!{sys.executable}
+import os, signal
+from signal import SIGHUP, SIGTERM
+fd, mode = {child.fileno()}, {mode!r}
+def term(*_): os.write(fd, b't')
+if mode == 'inherited_term': signal.signal(SIGTERM, term)
+if mode == 'inherited_log':
+    os.write(1, b'out')
+    os.write(2, b'err')
+if mode == 'reaped_interrupt': signal.signal(signal.SIGINT, signal.SIG_IGN)
+def spawn(*_):
+    signal.signal(SIGTERM, term)
+    if os.fork(): os._exit(0)
+def move(*_):
+    os.setpgid(0, 0)
+    os.write(fd, b'i')
+if mode == 'newborn': signal.signal(SIGTERM, spawn)
+if mode == 'off_group': os.setpgid(0, 0)
+if mode == 'rejoin': os.setpgid(0, os.getppid())
+if mode in ('signals', 'survivor', 'repeat', 'timeout', 'moving'):
+    signal.signal(SIGHUP, lambda *_: os.write(fd, b'h'))
+    if mode != 'signals':
+        if os.fork(): os.read(fd, 1); os._exit(0)
+        signal.signal(SIGTERM, signal.SIG_IGN)
+    if mode in ('signals', 'moving'): signal.signal(SIGTERM, term)
+if mode == 'moving': signal.signal(signal.SIGINT, move)
+if mode == 'flock_interrupt':
+    # Delay adoption until the worker has handled the broadcast, so two INTs cannot coalesce.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    signal.signal(SIGTERM, signal.SIG_IGN)
+    reader, writer = os.pipe()
+    if os.fork():
+        os.close(writer)
+        os.read(reader, 1)
+        os._exit(0)
+    def interrupt(*_):
+        os.write(fd, b'i')
+        os.write(writer, b'x')
+    signal.signal(signal.SIGINT, interrupt)
+    signal.signal(SIGTERM, term)
+if mode in ('timeout', 'interrupt', 'off_group'):
+    signal.signal(signal.SIGINT, lambda *_: os.write(fd, b'i'))
+if mode in ('delegate', 'rejoin'): signal.signal(SIGTERM, term)
+os.write(fd, str(os.getpid()).encode())
+if mode in ('timeout', 'repeat'):
+    os.read(fd, 1)
+    signal.signal(SIGTERM, term)
+    os.write(fd, b'r')
+os.read(fd, 1)
+exit(37)
+''')
+terminal = mode in ('suspend', 'background', 'pipeline', 'timeout', 'interrupt', 'off_group', 'moving',
+                    'inherited_tty', 'reaped_interrupt')
+gated = mode in ('before', 'blocked', 'pending')
+stdin = stderr = subprocess.DEVNULL
+if terminal:
+    master, stderr = os.openpty()
+    fcntl.ioctl(stderr, termios.TIOCSCTTY, 0)
+    stdin = subprocess.PIPE if mode == 'pipeline' else stderr
+if gated:
+    # A recursive interpreter makes any exec attempt fail without searching PATH further.
+    Path('fake/nix').write_text('#!' + os.path.abspath('fake/nix') + '\n')
+    # One packet fills this pipe. Leave the grant in it to block the log notice.
+    reader, stderr = os.pipe2(os.O_DIRECT)
+    fcntl.fcntl(stderr, fcntl.F_SETPIPE_SZ, 4096)
+def start():
+    os.setpgid(0, 0)
+    if mode == 'reaped_interrupt': signal.signal(signal.SIGINT, signal.SIG_DFL)
+    # Leave an unreaped child across exec, as with shell process substitution.
+    if mode.startswith('inherited_') and not os.fork(): os._exit(0)
+    if terminal and mode != 'background':
+        signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+        os.tcsetpgrp(2, os.getpgrp())
+        signal.signal(signal.SIGTTOU, signal.SIG_DFL)
+args = ['nohup'] if mode == 'nohup' else []
+args += [host, 'slot', 'run', '--']
+if mode == 'timeout': args += ['timeout', '60s']
+stdout = subprocess.DEVNULL
+if mode == 'inherited_log': stdout = stderr = subprocess.PIPE
+p = subprocess.Popen(args + ['nix', 'build', '.#default'],
+    stdin=stdin, stderr=stderr, stdout=stdout, preexec_fn=start, pass_fds=[child.fileno()])
+child.close()
+def timeout(*_):
+    raise TimeoutError(mode)
+signal.signal(signal.SIGALRM, timeout)
+signal.alarm(30)
+try:
+    if gated:
+        os.close(stderr)
+        notice = b''
+        while b'where=local' not in notice or not notice.endswith(b'\n'):
+            assert p.poll() is None
+            notice += os.read(reader, 4096)
+        while not list(Path('state/slots/runs').glob('*/receipt.json')):
+            assert p.poll() is None
+            os.sched_yield()
+        if mode == 'pending':
+            p.send_signal(signal.SIGSTOP)
+            os.waitid(os.P_PID, p.pid, os.WSTOPPED)
+            p.send_signal(SIGHUP)
+        p.terminate()
+        if mode == 'pending': p.send_signal(signal.SIGCONT)
+        if mode != 'blocked':
+            while os.read(reader, 4096): pass
+        expected = 129 if mode == 'pending' else 143
+        assert p.wait() == expected, p.returncode
+        receipt = next(Path('state/slots/runs').glob('*/receipt.json'))
+        assert json.loads(receipt.read_text())['exit_code'] == expected
+        sys.exit()
+    ready = control.recv(32)
+    assert ready, p.wait()
+    pid = int(ready)
+    if mode == 'inherited_term':
+        assert os.getpgid(pid) == p.pid
+        os.killpg(p.pid, signal.SIGTERM)
+        assert control.recv(1) == b't'
+        sys.exit()
+    if mode == 'reaped_interrupt':
+        os.write(master, b'\x03')
+        assert p.wait() == 130, p.returncode
+        assert not Path(f'/proc/{pid}').exists(), 'worker survived delegate'
+        sys.exit()
+    if terminal:
+        assert (os.getpgid(pid) != p.pid) == (mode in ('timeout', 'off_group'))
+        assert os.tcgetpgrp(master) == (os.getpgrp() if mode == 'background' else p.pid)
+        if mode in ('interrupt', 'off_group'):
+            os.write(master, b'\x03')
+            assert control.recv(1) == b'i'
+        if mode == 'suspend':
+            signal.signal(signal.SIGTTOU, signal.SIG_IGN)
+            for fg in (True, False):
+                os.write(master, b'\x1a')
+                assert os.waitid(os.P_PID, p.pid, os.WSTOPPED).si_status == signal.SIGTSTP
+                while Path(f'/proc/{pid}/stat').read_text().split()[2] != 'T': os.sched_yield()
+                os.tcsetpgrp(stderr, os.getpgrp())
+                if fg: os.tcsetpgrp(stderr, p.pid)
+                os.killpg(p.pid, signal.SIGCONT)
+                os.waitid(os.P_PID, p.pid, os.WCONTINUED)
+                while Path(f'/proc/{pid}/stat').read_text().split()[2] == 'T': os.sched_yield()
+    if mode == 'nohup':
+        p.send_signal(SIGHUP)
+        assert int(Path(f'/proc/{p.pid}/status').read_text().split('SigIgn:')[1].split()[0],16) & 1
+    interrupted = mode in ('signals', 'survivor', 'repeat', 'timeout')
+    if mode == 'flock_interrupt':
+        assert os.getpgid(pid) not in (pid, p.pid)
+        p.send_signal(signal.SIGINT)
+        received = control.recv(1) + control.recv(1)
+        assert received == b'it', received
+    elif mode in ('delegate', 'newborn', 'moving', 'rejoin'):
+        if mode == 'delegate': assert os.getpgid(pid) not in (pid, p.pid)
+        if mode == 'rejoin': assert os.getpgid(pid) == p.pid
+        p.terminate()
+        assert control.recv(1) == b't'
+        if mode == 'moving':
+            # Wait for reap, then move before the wrapper sees VINTR.
+            children = Path(f'/proc/{p.pid}/task/{p.pid}/children')
+            while children.read_text().split() != [str(pid)]: os.sched_yield()
+            p.send_signal(signal.SIGSTOP)
+            os.waitid(os.P_PID, p.pid, os.WSTOPPED)
+            os.write(master, b'\x03')
+            assert control.recv(1) == b'i'
+            p.send_signal(signal.SIGCONT)
+            assert control.recv(1) == b't'
+        interrupted = True
+    elif interrupted:
+        leader = os.getpgid(pid)
+        p.terminate()
+        if mode == 'signals':
+            assert control.recv(1) == b't'
+        else:
+            while Path(f'/proc/{leader}').exists(): os.sched_yield()
+            with open('legacy/old-1.lock') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    raise AssertionError('released before worker exit')
+                except BlockingIOError: pass
+            if mode in ('timeout', 'repeat'):
+                # Finish adoption before counting. Its TERM can overlap the broadcast.
+                p.send_signal(SIGHUP)
+                assert control.recv(1) == b'h'
+                control.sendall(b'a')
+                assert control.recv(1) == b'r'
+                for _ in range(2):
+                    if mode == 'timeout': os.write(master, b'\x03')
+                    else: p.terminate()
+                    assert control.recv(1) == b't'
+        p.send_signal(SIGHUP)
+        assert control in select.select([control, os.pidfd_open(p.pid)], [], [])[0]
+        assert control.recv(1) == b'h'
+    control.sendall(b'x')
+    expected = 130 if mode in ('off_group', 'flock_interrupt') else 143 if interrupted else 37
+    assert p.wait() == expected, p.returncode
+    if mode == 'inherited_log':
+        assert p.stdout.read() == b'out' and b'err' in p.stderr.read()
+        path = next(Path('state/slots/runs').glob('*/receipt.json'))
+        receipt = json.loads(path.read_text())
+        assert receipt['exit_code'] == 37 and receipt['output_complete']
+        assert path.with_name('output.log').read_bytes() in (b'outerr', b'errout')
+    if mode == 'flock_interrupt':
+        assert control.recv(1) == b''
+        with open('provider/guard-lock') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+finally:
+    signal.alarm(0)
+    control.close()
+    p.kill()
+    p.wait()
+"#;
+    let mut job = f.program(
+        "python3",
+        &["-c", script, mode, env!("CARGO_BIN_EXE_rota-test-host")],
+    );
+    job.env("BOAT_TEST_ROOT", f.dir.path().join("provider"));
+    assert!(job.status().unwrap().success(), "{mode}");
+}
+
+macro_rules! local_cases {
+    ($($name:ident => $mode:literal),*) => { $(
+        #[test]
+        fn $name() { local_job($mode); }
+    )* };
+}
+local_cases! {
+    soak_local_inherited_tty => "inherited_tty", soak_local_inherited_log => "inherited_log",
+    soak_local_inherited_term => "inherited_term", soak_local_reaped_interrupt => "reaped_interrupt",
+    soak_local_suspend => "suspend", soak_local_background => "background",
+    soak_local_pipeline => "pipeline", soak_local_nohup => "nohup",
+    soak_local_before_spawn => "before", soak_local_signals => "signals",
+    soak_local_survivor => "survivor", soak_local_timeout => "timeout",
+    soak_local_repeat => "repeat", soak_local_blocked => "blocked", soak_local_pending => "pending",
+    soak_local_delegate => "delegate", soak_local_interrupt => "interrupt",
+    soak_local_off_group => "off_group", soak_local_moving => "moving", soak_local_newborn => "newborn",
+    soak_local_rejoin => "rejoin", soak_local_flock_interrupt => "flock_interrupt"
+}
+
 #[test]
 fn delegated_terminal_signals_stop_foreground_group_and_keep_input() {
     struct Session {
@@ -519,7 +778,7 @@ fn delegated_terminal_signals_stop_foreground_group_and_keep_input() {
             ),
         )
         .unwrap();
-        let mut command = f.program("sh", &["-c", "\"$@\" <&0 & owner=$!; echo $owner > provider/wrapper-pid; wait $owner; echo $? > provider/wrapper-status; while :; do sleep 1; done", "sh", env!("CARGO_BIN_EXE_rota-test-host"), "slot", "run", "--", "sh", "-c", "read token; test \"$token\" = start || exit 42; echo $$ > provider/command-pid; exec sleep 120"]);
+        let mut command = f.program("sh", &["-c", "\"$@\" <&0 & owner=$!; echo $owner > provider/wrapper-pid; wait $owner; echo $? > provider/wrapper-status; while :; do sleep 1; done", "sh", "env", "--default-signal=INT", env!("CARGO_BIN_EXE_rota-test-host"), "slot", "run", "--", "sh", "-c", "read token; test \"$token\" = start || exit 42; echo $$ > provider/command-pid; exec sleep 120"]);
         let mut master = platform::terminal(&mut command);
         let _session = Session {
             child: command.spawn().unwrap(),

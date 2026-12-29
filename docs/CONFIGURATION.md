@@ -455,10 +455,20 @@ removed before execution. A missing delegate fails rather than running unqueued.
 Use private0700 state/queue/holders/boat/runs directories and0600 records;
 unsafe existing state is refused, never repaired by changing shared Rota modes.
 Delegated commands retain token-checked, locked ownership evidence so a nested
-slot call reuses admission rather than waiting on its own target. Cancellation
-is forwarded to the delegate's own process group. Terminal calls give that
-group foreground access before exec and restore the caller's foreground group
-on completion or cancellation, so terminal input remains usable.
+slot call reuses admission rather than waiting on its own target.
+With a terminal, the shell controls the delegate's process group.
+Otherwise Eon creates a private group and forwards cancellation while its
+leader remains. Cancellation also reaches the delegate and adopted children
+in the same session across group changes. Even after a supervised command
+exits normally, Eon stops the processes it leaves in its session. A new
+session detaches.
+If a waiting shell traps TERM sent to the wrapper on a terminal, Eon kills
+it after 60 seconds if necessary, then adopts and stops surviving commands.
+Eon holds native slots through cleanup. With `slots.local_runner`, the
+delegate controls admission and release.
+If the wrapper already has a child or opening `/dev/tty` fails (except
+`ENXIO`), the command runs unsupervised in the wrapper's group and
+receives no TERM sent only to the wrapper.
 With `legacy_dir`, remote admission requires its `boat-on` marker (absent by
 default). Removing it moves waiting remote requests to local admission before
 their next lease claim; it does not interrupt an already-started remote command.

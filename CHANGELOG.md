@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Boat's local fallback respects shell job control and `nohup`, forwards
+  successive signals and, for a supervised command, holds the slot through
+  cleanup of same-session workers even after normal exit (eon-h1mvx).
 - Boat picks up rapid edits, preserves stored line endings, accepts safe links
   under linked temporary directories, runs locally when the working folder is
   missing from the copy, and avoids a second full copy on fallback (eon-3oz4e).

@@ -1,7 +1,7 @@
 //! Operations without a behavior-equivalent safe std/rustix 1.1.4 API.
 use rustix::process::{Pid, Signal, getpgid, getpgrp};
 use std::fs::File;
-use std::io;
+use std::io::{self, Error};
 use std::os::fd::{AsFd, AsRawFd, IntoRawFd};
 use std::os::unix::process::CommandExt;
 use std::process::Command;
@@ -25,19 +25,30 @@ pub(crate) fn install_run_signals() {
     }
 }
 
-pub(crate) struct SlotSignals {
+pub struct SlotSignals {
     set: libc::sigset_t,
     mask: libc::sigset_t,
     child: libc::sigaction,
     previous: Option<Pid>,
     pub(crate) terminal: bool,
+    pub(crate) route_session: Option<libc::pid_t>,
     pub(crate) started: bool,
     session_leader: bool,
     pub(crate) direct: Option<Pid>,
     pub(crate) first: Option<Signal>,
 }
 
+pub(crate) fn session(pid: libc::pid_t) -> io::Result<libc::pid_t> {
+    // SAFETY: getsid takes only a number. A session leader outside the PID namespace yields zero.
+    let sid = unsafe { libc::getsid(pid) };
+    (sid >= 0).then_some(sid).ok_or_else(Error::last_os_error)
+}
+
 impl SlotSignals {
+    pub(crate) fn routed(&self) -> bool {
+        self.route_session.is_some()
+    }
+
     pub(crate) fn block(terminal: bool) -> Option<Self> {
         use std::mem::zeroed;
         use std::ptr::{null, null_mut};
@@ -53,6 +64,7 @@ impl SlotSignals {
                 set: zeroed(),
                 first: None,
                 terminal,
+                route_session: None,
                 started: false,
                 session_leader: terminal && libc::getsid(0) == libc::getpid(),
                 direct: None,
@@ -76,6 +88,10 @@ impl SlotSignals {
     }
 
     pub(crate) fn next(&self, nanos: Option<libc::c_long>) -> Option<Signal> {
+        self.next_event(nanos).map(|(signal, _)| signal)
+    }
+
+    pub(crate) fn next_event(&self, nanos: Option<libc::c_long>) -> Option<(Signal, bool)> {
         let timeout = nanos.map(|tv_nsec| libc::timespec { tv_sec: 0, tv_nsec });
         let limit = timeout.as_ref().map_or(std::ptr::null(), |t| t);
         loop {
@@ -85,11 +101,11 @@ impl SlotSignals {
             let signal = Signal::from_named_raw(sig)?;
             // SAFETY: sigtimedwait filled info on success.
             let code = unsafe { info.assume_init() }.si_code;
+            let kernel = self.terminal && self.started && code == libc::SI_KERNEL;
+            let key = kernel && signal == Signal::INT;
+            let routed_key = key && self.routed();
             // VINTR reaches only the foreground group. HUP can target the session leader alone.
-            if self.terminal
-                && self.started
-                && code == libc::SI_KERNEL
-                && (sig == libc::SIGINT || (sig == libc::SIGHUP && !self.session_leader))
+            if (key || (kernel && sig == libc::SIGHUP && !self.session_leader))
                 && self
                     .direct
                     .is_none_or(|pid| getpgid(Some(pid)) == Ok(getpgrp()))
@@ -97,9 +113,12 @@ impl SlotSignals {
                 if nanos == Some(0) {
                     continue;
                 }
-                return None;
+                // After reap a new key requests cleanup, never a replay of VINTR.
+                if !routed_key || self.direct.is_some() {
+                    return None;
+                }
             }
-            return (signal != Signal::CHILD).then_some(signal);
+            return (signal != Signal::CHILD).then_some((signal, routed_key));
         }
     }
 
@@ -125,6 +144,8 @@ impl SlotSignals {
 impl Drop for SlotSignals {
     fn drop(&mut self) {
         let _ = rustix::process::set_child_subreaper(self.previous);
+        // The route has finished its receipt. Don't redeliver later stops on unmask.
+        while self.routed() && self.next(Some(0)).is_some() {}
         let _ = Self::restore(&self.mask, &self.child);
     }
 }
@@ -250,6 +271,14 @@ pub(crate) fn pidfd_signal(fd: impl AsFd, signal: i32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn zero_session_is_routed() {
+        let mut signals = SlotSignals::block(true).unwrap();
+        assert!(!signals.routed());
+        signals.route_session = Some(0);
+        assert!(signals.routed());
+    }
 
     #[test]
     fn effective_access_fallback_keeps_success_and_directory_errors() {
