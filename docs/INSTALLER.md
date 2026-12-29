@@ -89,7 +89,7 @@ network access, and the installer does not run it. To inspect before
 installing, read the source in `installer/src/`; run the downloaded
 installer's `--help` only after both checks pass.
 
-The v0.2.0 installer used above and the v0.2.1 installer download the archive
+The v0.2.0 installer and the v0.2.1 installer used above download the archive
 before locking the prefix, even on reinstall. They do not check retained
 Venus and Orbit executables or distinguish a full disk from a damaged archive
 when unpacking. They also apply a 900-second total limit to the archive
