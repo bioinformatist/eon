@@ -144,6 +144,12 @@ names the old key and its replacement.
 
 - An unannounced quiet window that ended while the scheduler was down stays expired when it restarts (eon-9j83z).
 
+- After an interruption, the quiet scheduler finishes a release or manual extension and
+  removes any extra wait from a grant that never took effect (eon-xrbte).
+
+- If a quiet grant fails before its journal entry becomes visible, the scheduler restores
+  the previous deadline and keeps manual holds, even with a matching owner and deadline (eon-fhp2z).
+
 - `slot quiet grant` reports `booking-repair-pending` during booking repair and keeps a
   matching queued wait after a temporary inbox read failure. If a folder sync fails during
   rebooking, the scheduler retries and wakes the agent once. It also releases orphaned

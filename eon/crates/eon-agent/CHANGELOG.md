@@ -5,6 +5,10 @@ see.
 
 ## Unreleased
 
+- After an interruption, the quiet scheduler finishes a release or manual extension and
+  removes any extra wait from a grant that never took effect (eon-xrbte).
+- If a quiet grant fails before its journal entry becomes visible, the scheduler restores
+  the previous deadline and keeps manual holds, even with a matching owner and deadline (eon-fhp2z).
 - If a folder sync fails while a busy quiet window is rebooked, the scheduler retries
   on the next tick and wakes the agent once (eon-jeihv).
 - `rota retire NAME` stops if `NAME-work` or `NAME-target` has an unfinished
