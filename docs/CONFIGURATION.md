@@ -124,8 +124,10 @@ In that case, `eon agent` stops before reading ROTA_CONFIG if HOME is unset, emp
 Start from the [example](../eon/crates/eon-agent/config.example.toml), replacing
 its placeholder paths and commands. Paths are literal; `~` and environment
 variables inside TOML are not expanded. `state_file` and `log_file` are required
-distinct paths; keep them outside repositories. Backend array order is
-admission order: each launch takes the first available backend. Each backend
+distinct paths; keep them outside repositories. For `launch --pane`, the parent
+folder of `state_file` must be a private directory you own and cannot be a
+symlink. Backend array order is admission order: each launch takes the first
+available backend. Each backend
 specifies roles (`implement`, `review`, and `lead` to accept lead launches), a
 guard and argv commands; quota, account
 checks, caps, preparation, trust settings and headless run commands retain

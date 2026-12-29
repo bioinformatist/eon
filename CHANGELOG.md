@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon agent launch --pane` now names an unsafe state folder and tells you how to respond when an agent requests input without a message or title (eon-en2ki).
 - When a short window ID matches no running window after its supervisor died, `unknown-window` errors now name up to three matching full IDs that Eon finds and can select, and `eon window attach FULL-ID` to recover surviving terminals (`eon-f5bds`).
 - When Detach has no shortcut, `eon tutor` now shows how to detach from the Window menu and return from another shell (eon-zslor).
 - Terminal failures take priority over earlier action refusals and omitted images, and a fresh “No agent needs attention” answer can appear after a connection loss (eon-64dmq).

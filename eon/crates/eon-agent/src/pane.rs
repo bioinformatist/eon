@@ -7,7 +7,8 @@ use crate::launch::{self, AdmitMode, Failure, InnerOutcome, Options, io_failure,
 use crate::{child, cli::Host, command, decision::Reading, readings, session, slots, wait};
 use readings::QuotaMode;
 use serde_json::{Value, json};
-use std::os::unix::{ffi::OsStringExt, fs::PermissionsExt};
+use std::os::unix::ffi::OsStringExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use std::{ffi::OsString, fs, io::Write, process::Command};
@@ -216,8 +217,19 @@ fn verdict(pane: &Value, id: &str) -> Result<Poll, String> {
                 .into_iter()
                 .flatten()
                 .map(|s| readings::reason_line(s.as_bytes()))
-                .find(|s| !s.is_empty())
-                .unwrap_or_else(|| state.into());
+                .find(|s| !s.is_empty());
+            let why = match why.as_deref() {
+                Some(text) => text,
+                None if state == "needs-input" => match att["kind"].as_str() {
+                    Some("permission") => {
+                        "the agent asks for a permission in that pane, and a person must answer it"
+                    }
+                    Some("question") => "answer the agent's question in that pane",
+                    Some("auth") => "sign in through that pane",
+                    _ => "provide input in that pane",
+                },
+                None => return Ok(Poll::Fatal(format!("pane {id} {state}"))),
+            };
             Ok(Poll::Fatal(format!("pane {id} {state}: {why}")))
         }
         other => Err(other.into()),
@@ -380,6 +392,7 @@ fn run_with(o: &Options, host: &Host<'_>, mut io: Io<'_>) -> Result<(), Failure>
     let base_s = utf8_path(io.caller, "working directory")?;
     let prep = launch::prepare(o, Some(io.caller))?;
     let mut pre_r = Vec::new();
+    let mut raw_sd = PathBuf::new();
     let pre = wait::retry_with(
         o.wait.as_ref(),
         host.program,
@@ -389,7 +402,7 @@ fn run_with(o: &Options, host: &Host<'_>, mut io: Io<'_>) -> Result<(), Failure>
         |a| {
             let (mut cfg, path) = (io.load)()?;
             cfg.anchor_relative_paths(io.caller);
-            let raw_sd = session::state_dir(&cfg.state_file);
+            raw_sd = session::state_dir(&cfg.state_file);
             slots::private::directory(&raw_sd, "pane").map_err(|m| (1, m))?;
             let sd = fs::canonicalize(&raw_sd).map_err(io_failure)?;
             a.retry_every(cfg.wait_retry());
@@ -402,9 +415,18 @@ fn run_with(o: &Options, host: &Host<'_>, mut io: Io<'_>) -> Result<(), Failure>
     );
     let (cfg, cfg_path, sd) = match pre {
         Ok((c, p, s, _)) => (c, p, s),
-        Err((c, d)) => {
+        Err((c, mut d)) => {
             match (c, d.as_str()) {
                 (1, "unsafe-pane-state-directory") => {
+                    d = format!(
+                        "Use an owner-only state folder at {raw_sd:?}. You must own it and it cannot be a symlink"
+                    );
+                    let uid = rustix::process::geteuid().as_raw();
+                    if fs::symlink_metadata(&raw_sd)
+                        .is_ok_and(|m| m.is_dir() && m.uid() == uid && m.mode() & 0o077 != 0)
+                    {
+                        d.push_str(". Use chmod 700 on this folder");
+                    }
                     let v = json!({"error":{"code":"unsafe-pane-state-directory","detail":d}});
                     io.out_json(v, None);
                 }
@@ -1221,25 +1243,45 @@ mod tests {
             .0
             .unwrap();
 
-        let att = json!({"state":"needs-input","message":"  \t\n","title":"\x1bapprove"});
-        let mut mf = Mock::new(&p[1], vec![s1("t2", &p[1], json!([pj("p9", true, att)]))]);
-        let (rf, outf, _, _) = run_m(&p, "--pane --project eon --name f1 --json", &mut mf);
-        let ef = rf.unwrap_err();
-        assert_eq!((ef.0, mf.closes, outf.len()), (1, 0, 1));
-        assert!(
-            ef.1.contains("needs-input:") && ef.1.contains("approve") && !ef.1.contains('\x1b')
-        );
-        for (pane, dead) in [
-            (pj("p9", false, Value::Null), true),
-            (pj("p9", true, json!({"state":"error","title":"x"})), false),
-            (pj("p9", true, json!({"state":"finished"})), false),
+        let permission = Some("permission");
+        for (kind, title, message, action) in [
+            (
+                permission,
+                None,
+                None,
+                "a permission in that pane, and a person must answer it",
+            ),
+            (Some("question"), None, None, "answer the agent's question"),
+            (Some("auth"), None, None, "sign in"),
+            (None, None, None, "provide input"),
+            (permission, Some("\x1bapprove"), Some("  \t\n"), "approve"),
+            (permission, Some("approve"), Some("choose"), "choose"),
         ] {
-            let v = verdict(&pane, "p9");
-            assert!(if dead {
-                matches!(v, Ok(Poll::Dead(_)))
-            } else {
-                matches!(v, Ok(Poll::Fatal(_)))
-            });
+            let att = json!({"state":"needs-input","kind":kind,"title":title,"message":message});
+            let mut mf = Mock::new(&p[1], vec![s1("t2", &p[1], json!([pj("p9", true, att)]))]);
+            let (rf, outf, _, _) = run_m(&p, "--pane --project eon --name f1 --json", &mut mf);
+            let (code, detail) = rf.unwrap_err();
+            assert_eq!((code, mf.closes, outf.len()), (1, 0, 1));
+            let e = &jv(&outf[0])["error"];
+            assert_eq!(e["code"], "agent-not-working");
+            assert_eq!(e["pane"], "p9");
+            assert_eq!(e["detail"], detail);
+            assert!(detail.starts_with("pane p9 needs-input: ") && !detail.contains('\x1b'));
+            assert_eq!(detail.matches("needs-input").count(), 1, "{detail}");
+            assert!(detail.contains(action), "{detail}");
+            if title == Some("approve") {
+                assert!(!detail.contains("approve"));
+            }
+        }
+        let dead = pj("p9", false, Value::Null);
+        assert!(matches!(verdict(&dead, "p9"), Ok(Poll::Dead(_))));
+        for (att, expected) in [
+            (json!({"state":"error","title":"x"}), "pane p9 error: x"),
+            (json!({"state":"error"}), "pane p9 error"),
+            (json!({"state":"finished"}), "pane p9 finished"),
+        ] {
+            let v = verdict(&pj("p9", true, att), "p9");
+            assert!(matches!(v, Ok(Poll::Fatal(d)) if d == expected));
         }
 
         let mut ce = |_: &[String], _: Duration| errj(4, "supervisor-unavailable", "down");
@@ -1461,23 +1503,30 @@ mod tests {
         let sd = dl.path().join("s");
         fs::create_dir_all(&sd).unwrap();
         fs::set_permissions(&sd, fs::Permissions::from_mode(0o755)).unwrap();
-        let (rl, ol, _, _) = drive(
-            &pl,
-            "--pane --project missing --name s1 --json",
-            &no_rd,
-            &mut no_cli,
-        );
-        assert_eq!(rl.unwrap_err(), (1, "unsafe-pane-state-directory".into()));
-        assert_eq!(jv(&ol[0])["error"]["code"], "unsafe-pane-state-directory");
+        let refused = |paths, cmd, dir: &Path| {
+            let (result, out, _, _) = drive(paths, cmd, &no_rd, &mut no_cli);
+            let (code, detail) = result.unwrap_err();
+            let e = &jv(&out[0])["error"];
+            assert_eq!(code, 1);
+            assert_eq!(e["code"], "unsafe-pane-state-directory");
+            assert_eq!(e["detail"], detail);
+            assert!(detail.contains(dir.to_str().unwrap()), "{detail}");
+            detail
+        };
+        let loose = refused(&pl, "--pane --project missing --name s1 --json", &sd);
+        assert!(loose.contains("owner-only") && loose.contains("chmod 700"));
+        let mode = fs::metadata(&sd).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o755);
         assert!(!sd.join("a.lock").exists() && !sd.join("d").exists());
 
         let (ds, ps) = mk_env(OK_B, false);
         let real = ds.path().join("real");
         fs::create_dir_all(&real).unwrap();
-        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
-        std::os::unix::fs::symlink(&real, ds.path().join("s")).unwrap();
-        let rs = drive(&ps, "--pane --project eon --name s2", &no_rd, &mut no_cli).0;
-        assert_eq!(rs.unwrap_err(), (1, "unsafe-pane-state-directory".into()));
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o755)).unwrap();
+        let link = ds.path().join("s");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let linked = refused(&ps, "--pane --project eon --name s2 --json", &link);
+        assert!(!linked.contains("chmod"));
         assert!(!real.join("a.lock").exists());
 
         for pre in [true, false] {
