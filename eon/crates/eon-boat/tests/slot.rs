@@ -1514,6 +1514,164 @@ exec bash -c 'exec 3<>provider/live; read -r -t 15 <&3 || touch provider/watchdo
     assert_eq!(exits, [(true, false); 6]);
 }
 
+fn source_git(root: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .current_dir(root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+#[test]
+fn soak_boat_uploads_same_size_edits_at_the_index_timestamp() {
+    let f = Fixture::boat_fixture();
+    let root = f.dir.path();
+    let source = root.join("source");
+    let index = root.join(".git/index");
+    let time = UNIX_EPOCH + Duration::from_secs(1_500_000_000);
+    let stamp = |path: &Path| File::open(path).unwrap().set_modified(time).unwrap();
+    source_git(root, &["config", "core.trustctime", "false"]);
+    fs::write(&source, "before").unwrap();
+    stamp(&source);
+    source_git(root, &["add", "source"]);
+    stamp(&index);
+    let before = fs::read(&index).unwrap();
+    fs::write(&source, "edited").unwrap();
+    stamp(&source);
+    let out = f.pool_command().output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(fs::read(&index).unwrap(), before);
+    for path in [&index, &source] {
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), time);
+    }
+    assert_eq!(fs::read(source).unwrap(), b"edited");
+    assert_eq!(
+        fs::read(root.join("provider/upload/source")).unwrap(),
+        b"edited"
+    );
+}
+
+#[test]
+fn soak_boat_requires_the_exact_working_directory_in_the_tree() {
+    for name in ["empty", "ignored", "nested", "Nested"] {
+        let f = Fixture::boat_fixture();
+        let root = f.dir.path();
+        fs::create_dir(root.join("Nested")).unwrap();
+        fs::write(root.join("Nested/file"), "tracked").unwrap();
+        source_git(root, &["add", "Nested"]);
+        let cwd = root.join(name);
+        fs::create_dir_all(&cwd).unwrap();
+        if name == "ignored" {
+            fs::write(root.join(".git/info/exclude"), "ignored/\n").unwrap();
+            fs::write(cwd.join("file"), "ignored").unwrap();
+        }
+        let out = f.pool_command().current_dir(&cwd).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let remote = name == "Nested";
+        assert_eq!(root.join("provider/new-args").exists(), remote, "{name}");
+        if !remote {
+            assert!(cwd.join("local-ran").exists());
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("where=local reason=source-cwd"),
+                "{out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn soak_boat_checks_link_containment_under_a_linked_temp_root() {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+    for target in [None, Some(".."), Some("source")] {
+        let f = Fixture::boat_fixture();
+        let root = f.dir.path();
+        let tmp = tempfile::tempdir().unwrap();
+        let alias = tmp.path().join("alias");
+        let physical = tmp.path().join(std::ffi::OsStr::from_bytes(b"temp-\xff"));
+        fs::create_dir(&physical).unwrap();
+        symlink(physical, &alias).unwrap();
+        if let Some(target) = target {
+            symlink(target, root.join("link")).unwrap();
+            source_git(root, &["add", "link"]);
+        }
+        let out = f.pool_command().env("TMPDIR", alias).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        if target == Some("..") {
+            assert!(!root.join("provider/new-args").exists());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("escaping-source-symlink"));
+        } else if let Some(target) = target {
+            assert_eq!(
+                fs::read_link(root.join("provider/upload/link")).unwrap(),
+                Path::new(target)
+            );
+        } else {
+            assert!(root.join("provider/upload/source").is_file(), "{out:?}");
+        }
+    }
+}
+
+#[test]
+fn soak_boat_upload_uses_the_physical_path_for_a_non_utf8_temp_alias() {
+    use std::os::unix::ffi::OsStrExt;
+    let f = Fixture::boat_fixture();
+    let tmp = tempfile::tempdir().unwrap();
+    let alias = tmp.path().join(std::ffi::OsStr::from_bytes(b"alias-\xff"));
+    let physical = tmp.path().join("physical");
+    fs::create_dir(&physical).unwrap();
+    std::os::unix::fs::symlink(physical, &alias).unwrap();
+    let out = f.pool_command().env("TMPDIR", alias).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        f.dir.path().join("provider/upload/source").is_file(),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn soak_boat_machine_indexes_raw_bytes_and_checks_the_expected_tree() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let name = "-old file\nname";
+    let path = root.join(name);
+    fs::write(&path, "original\r\n").unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(name, root.join("link")).unwrap();
+    source_git(root, &["init", "-q"]);
+    source_git(root, &["add", "."]);
+    fs::write(root.join(".gitattributes"), "* text\n").unwrap();
+    source_git(root, &["add", ".gitattributes"]);
+    let tree = source_git(root, &["write-tree"]);
+    fs::remove_dir_all(root.join(".git")).unwrap();
+    let (_, script) = include_str!("../src/run.sh")
+        .split_once("cd /home/user/eon\n")
+        .unwrap();
+    let (prepare, _) = script
+        .split_once("touch /home/user/eon-run/workload/source-verified")
+        .unwrap();
+    let run = || {
+        Command::new("bash")
+            .current_dir(root)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("tree", tree.trim())
+            .args(["-euc", prepare])
+            .output()
+            .unwrap()
+    };
+    let out = run();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(source_git(root, &["write-tree"]), tree);
+    assert_eq!(fs::read(&path).unwrap(), b"original\r\n");
+    fs::remove_dir_all(root.join(".git")).unwrap();
+    fs::write(path, "tampered\r\n").unwrap();
+    assert_eq!(run().status.code(), Some(98));
+}
+
 #[test]
 fn canceling_git_capture_releases_the_queue_and_preserves_the_source() {
     let f = Fixture::boat_fixture();

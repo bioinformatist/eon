@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Boat picks up rapid edits, preserves stored line endings, accepts safe links
+  under linked temporary directories, runs locally when the working folder is
+  missing from the copy, and avoids a second full copy on fallback (eon-3oz4e).
 - Boat stops Git on cancellation or timeout, preserves the signal exit code during
   local source checks and releases the machine if the result exceeds 1 MiB (eon-htjht).
 - Boat checks the machine ID and exact image marker before uploading source and

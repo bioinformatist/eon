@@ -4,7 +4,7 @@ use super::Client;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs;
-use std::io::{Seek, Write};
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::process::CommandExt;
@@ -24,7 +24,7 @@ impl Identity {
     }
     pub fn verify(&self) -> Result<(), String> {
         let cwd = std::env::current_dir().map_err(|_| "source-cwd")?;
-        let actual = Source::capture(&cwd, None)?;
+        let actual = Source::prepare(&cwd, None, false)?;
         if actual.root != self.root || actual.tree != self.tree || actual.cwd != self.cwd {
             return Err("local-source-mismatch".into());
         }
@@ -97,23 +97,28 @@ fn verify_blob(
     data: &[u8],
     expected: &str,
 ) -> Result<(), String> {
-    // A pipe write could block before the collector can observe cancellation.
-    let mut input = tempfile::tempfile().map_err(|_| "source-blob-verify")?;
-    input
-        .write_all(data)
-        .and_then(|()| input.rewind())
-        .map_err(|_| "source-blob-verify")?;
-    let output = git_output(
-        client,
-        root,
-        None,
-        &[
-            "hash-object".as_ref(),
-            "--no-filters".as_ref(),
-            "--stdin".as_ref(),
-        ],
-        input.into(),
-    )?;
+    // Keep the collector polling cancellation even when Git stops reading.
+    let (input, mut writer) = std::io::pipe().map_err(|_| "source-blob-verify")?;
+    let output = std::thread::scope(|scope| {
+        let feed = std::thread::Builder::new()
+            .spawn_scoped(scope, move || writer.write_all(data))
+            .map_err(|_| "source-blob-verify")?;
+        let output = git_output(
+            client,
+            root,
+            None,
+            &[
+                "hash-object".as_ref(),
+                "--no-filters".as_ref(),
+                "--stdin".as_ref(),
+            ],
+            input.into(),
+        );
+        let written = feed.join().map_err(|_| "source-blob-verify")?;
+        let output = output?;
+        written.map_err(|_| "source-blob-verify")?;
+        Ok::<_, String>(output)
+    })?;
     if !output.status.success() || text(output.stdout)? != expected {
         return Err("source-blob-verify".into());
     }
@@ -136,6 +141,10 @@ impl Source {
     }
 
     pub fn capture(cwd: &Path, client: Option<&Client>) -> Result<Self, String> {
+        Self::prepare(cwd, client, true)
+    }
+
+    fn prepare(cwd: &Path, client: Option<&Client>, export: bool) -> Result<Self, String> {
         let git =
             |root: &Path, index: Option<&Path>, args: &[&OsStr]| git(client, root, index, args);
         let root = PathBuf::from(text(git(
@@ -171,7 +180,15 @@ impl Source {
                 "index".as_ref(),
             ],
         )?)?;
-        fs::copy(root.join(actual_index), &index).map_err(|_| "source-index")?;
+        // Git rechecks same-stat edits only when they may be as recent as the index.
+        let copy_index = || -> std::io::Result<()> {
+            let mut original = fs::File::open(root.join(actual_index))?;
+            let modified = original.metadata()?.modified()?;
+            let mut copy = fs::File::create_new(&index)?;
+            std::io::copy(&mut original, &mut copy)?;
+            copy.set_modified(modified)
+        };
+        copy_index().map_err(|_| "source-index")?;
         if !git(
             &root,
             Some(&index),
@@ -194,11 +211,15 @@ impl Source {
         )?;
         let directory = temporary.path().join("eon");
         fs::create_dir(&directory).map_err(|_| "source-directory")?;
+        let canonical_root = directory.canonicalize().map_err(|_| "source-directory")?;
+        let cwd = cwd.strip_prefix(&root).map_err(|_| "source-cwd")?;
+        let mut has_cwd = cwd.as_os_str().is_empty();
         let mut links = Vec::new();
-        for entry in entries
+        let entries = entries
             .split(|byte| *byte == 0)
-            .filter(|entry| !entry.is_empty())
-        {
+            .filter(|entry| !entry.is_empty());
+        let needs_paths = export || entries.clone().any(|entry| entry.starts_with(b"120000 "));
+        for entry in entries {
             if entry.starts_with(b"160000 ") {
                 return Err("gitlinks-not-exportable".into());
             }
@@ -220,6 +241,9 @@ impl Source {
                 return Err("source-index".into());
             }
             let relative = Path::new(OsStr::from_bytes(&entry[tab + 1..]));
+            has_cwd |= relative
+                .parent()
+                .is_some_and(|parent| parent.starts_with(cwd));
             if !relative
                 .components()
                 .all(|part| matches!(part, Component::Normal(name) if name != ".git"))
@@ -232,6 +256,9 @@ impl Source {
                 &["cat-file".as_ref(), "blob".as_ref(), oid.as_ref()],
             )?;
             verify_blob(client, &root, &data, oid)?;
+            if !needs_paths {
+                continue;
+            }
             let path = directory.join(relative);
             fs::create_dir_all(path.parent().ok_or("source-index-path")?)
                 .map_err(|_| "source-directory")?;
@@ -246,6 +273,9 @@ impl Source {
                     return Err("source-blob-verify".into());
                 }
                 links.push(path);
+            } else if !export {
+                // Only names are needed to resolve links in the verified tree.
+                fs::File::create_new(path).map_err(|_| "source-blob-write")?;
             } else {
                 let permissions = if *mode == "100755" { 0o755 } else { 0o644 };
                 fs::write(&path, &data).map_err(|_| "source-blob-write")?;
@@ -265,17 +295,23 @@ impl Source {
         }
         for path in links {
             let target = fs::canonicalize(path).map_err(|_| "source-symlink")?;
-            if !target.starts_with(&directory) {
+            if !target.starts_with(&canonical_root) {
                 return Err("escaping-source-symlink".into());
             }
         }
-        let relative = cwd.strip_prefix(&root).map_err(|_| "source-cwd")?;
-        let cwd = relative.to_str().ok_or("source-cwd-not-utf8")?.to_owned();
+        if !has_cwd {
+            return Err("source-cwd".into());
+        }
+        let cwd = cwd.to_str().ok_or("source-cwd-not-utf8")?.to_owned();
         let base = text(git(&root, None, &["rev-parse".as_ref(), "HEAD".as_ref()])?)?;
         Ok(Self {
             root,
             _temporary: temporary,
-            directory,
+            directory: if directory.to_str().is_some() {
+                directory
+            } else {
+                canonical_root
+            },
             tree,
             base,
             cwd,
@@ -286,6 +322,69 @@ impl Source {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn soak_fallback_verifies_without_a_second_full_export() {
+        if let Ok(json) = std::env::var("BOAT_TEST_IDENTITY") {
+            let expected: Identity = serde_json::from_str(&json).unwrap();
+            let result = expected.verify();
+            if std::env::var("BOAT_TEST_CHANGE").unwrap() == "none" {
+                result.unwrap();
+            } else {
+                assert_eq!(result.unwrap_err(), "local-source-mismatch");
+            }
+            return;
+        }
+        for change in ["none", "byte", "mode", "link", "extra"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let run = |args: &[&str]| {
+                let args: Vec<_> = args.iter().map(OsStr::new).collect();
+                git(None, &root, None, &args).unwrap()
+            };
+            run(&["init", "-q"]);
+            run(&["config", "core.filemode", "true"]);
+            let file = root.join("file");
+            let link = root.join("link");
+            fs::write(&file, "a").unwrap();
+            fs::write(root.join("large"), vec![0; 1 << 20]).unwrap();
+            symlink("file", &link).unwrap();
+            run(&["add", "."]);
+            run(&["config", "user.name", "Build"]);
+            run(&["config", "user.email", "build@invalid"]);
+            run(&["commit", "-qm", "source"]);
+            let identity = Source::capture(&root, None).unwrap().identity();
+            match change {
+                "none" => {}
+                "byte" => fs::write(&file, "b").unwrap(),
+                "mode" => fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap(),
+                "link" => {
+                    fs::remove_file(&link).unwrap();
+                    symlink("large", &link).unwrap();
+                }
+                "extra" => fs::write(root.join("extra"), "new").unwrap(),
+                _ => unreachable!(),
+            }
+            run(&["add", "."]);
+            // Bound only the verifier's files, never the test runner or the shared volume.
+            let json = serde_json::to_string(&identity).unwrap();
+            let out = Command::new("bash")
+                .current_dir(&root)
+                .env("BOAT_TEST_IDENTITY", json)
+                .env("BOAT_TEST_CHANGE", change)
+                .args(["-ec", "ulimit -f 512; trap '' XFSZ; exec \"$@\"", "verify"])
+                .arg(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tree::tests::soak_fallback_verifies_without_a_second_full_export",
+                    "--nocapture",
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{change}: {out:?}");
+            assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        }
+    }
 
     #[test]
     fn review_export_never_runs_a_local_smudge_filter_or_uploads_its_plaintext() {

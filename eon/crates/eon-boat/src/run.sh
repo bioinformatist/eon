@@ -89,7 +89,36 @@ boat_workload() {
 export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
 cd /home/user/eon
 git init -q
-git -c core.hooksPath=/dev/null add -f --all
+# Uploaded files are already Git blobs. Hash them in batches without applying clean filters.
+git ls-files --others -z > .git/paths
+files=()
+: > .git/links
+: > .git/oids
+while IFS= read -r -d '' path; do
+  if [ -L "$path" ]; then
+    printf '%s\0' "$path" >> .git/links
+  else
+    files+=("$path")
+    if (( ${#files[@]} == 128 )); then
+      git hash-object -w --no-filters -- "${files[@]}" >> .git/oids
+      files=()
+    fi
+  fi
+done < .git/paths
+if (( ${#files[@]} )); then
+  git hash-object -w --no-filters -- "${files[@]}" >> .git/oids
+fi
+git -c core.hooksPath=/dev/null update-index --add -z --stdin < .git/links
+while IFS= read -r -d '' path; do
+  if [ ! -L "$path" ]; then
+    IFS= read -r oid <&3
+    mode=100644
+    if [ -x "$path" ]; then mode=100755; fi
+    printf '%s %s\t%s\0' "$mode" "$oid" "$path"
+  fi
+done < .git/paths 3< .git/oids > .git/entries
+git -c core.hooksPath=/dev/null update-index -z --index-info < .git/entries
+rm .git/paths .git/links .git/oids .git/entries
 [ "$(git write-tree)" = "$tree" ] || { echo 'source tree mismatch'; exit 98; }
 touch /home/user/eon-run/workload/source-verified
 GIT_AUTHOR_DATE=2000-01-01T00:00:00Z GIT_COMMITTER_DATE=2000-01-01T00:00:00Z \
