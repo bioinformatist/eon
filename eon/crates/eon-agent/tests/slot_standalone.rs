@@ -896,10 +896,22 @@ fn survivor_warning_arrives_intact() {
     survivor_warning(WarningPipe::Writable);
 }
 
+#[test]
+fn full_terminal_cannot_hold_slot_after_a_survivor_exits() {
+    survivor_warning(WarningPipe::Terminal);
+}
+
+#[test]
+fn denied_terminal_probe_cannot_stall_survivor_warning() {
+    survivor_warning(WarningPipe::DeniedProbe);
+}
+
 enum WarningPipe {
     Writable,
     Fill,
     RestoreBlockingAndFill,
+    Terminal,
+    DeniedProbe,
 }
 
 fn survivor_warning(pipe: WarningPipe) {
@@ -911,12 +923,22 @@ fn survivor_warning(pipe: WarningPipe) {
         }
     }
 
-    // Deny kill and let a peer pause write at syscall entry, after any readiness probe.
+    // Pause the write or the terminal probe after the warning's readiness poll.
+    let denied = matches!(pipe, WarningPipe::DeniedProbe);
+    let terminal = denied || matches!(pipe, WarningPipe::Terminal);
     let setup = format!(
         r#"import ctypes as c, struct, socket
+tty = []
+if {}:
+    master, slave = os.openpty()
+    os.dup2(slave, 2)
+    tty = [master, slave]
 prctl = c.CDLL(None).prctl
 rules = [(0x20,0,0,0), (0x15,0,1,{}), (6,0,0,0x50001),
          (0x15,0,1,{}), (6,0,0,0x7fc00000), (6,0,0,0x7fff0000)]
+if {}:
+    # Notify only for ioctl on fd 2, so setup can open 'ready' before passing the listener.
+    rules[3:4] = [(0x15,0,3,{}), (0x20,0,0,16), (0x15,0,1,2)]
 code = c.create_string_buffer(b''.join(struct.pack('HBBI', *r) for r in rules))
 assert prctl(38, 1, 0, 0, 0) == 0
 fd = c.CDLL(None).syscall({}, 1, 8, struct.pack('HP', len(rules), c.addressof(code)))
@@ -925,10 +947,13 @@ s = socket.socket(socket.AF_UNIX)
 s.bind('notify')
 s.listen()
 open('ready','w').close()
-socket.send_fds(s.accept()[0], [b'x'], [fd])
+socket.send_fds(s.accept()[0], [b'x'], [fd, *tty])
 os.close(fd)"#,
+        u8::from(terminal),
         libc::SYS_kill,
         libc::SYS_write,
+        u8::from(denied),
+        libc::SYS_ioctl,
         libc::SYS_seccomp
     );
     let script = r#"import os
@@ -954,26 +979,50 @@ os.read(0,1)"#;
 from pathlib import Path
 s = socket.socket(socket.AF_UNIX)
 s.connect('notify')
-fd, = socket.recv_fds(s,1,1)[1]
+fd, *tty = socket.recv_fds(s,1,3)[1]
+deny_probe = sys.argv[2] == 'true'
 p = select.poll()
 p.register(fd, select.POLLIN)
 observed = False
 while p.poll()[0][1] & select.POLLIN:
     buf = bytearray(80)
     fcntl.ioctl(fd, 0xc0502100, buf) # SECCOMP_IOCTL_NOTIF_RECV
-    token, pid, out, size = struct.unpack_from('QI20xQ8xQ', buf)
-    pause = (not observed and str(pid) == sys.argv[1] and Path('pid').exists() and
+    token, pid, out, request, size = struct.unpack_from('QI20xQQQ', buf)
+    target = str(pid) == sys.argv[1] and Path('pid').exists()
+    deny = deny_probe and target and str(request) in sys.argv[3:]
+    pause = (not observed and target and (not deny_probe or deny) and
              os.path.samefile(f'/proc/{pid}/fd/{out}', f'/proc/{pid}/fd/2'))
     if pause:
         observed = True
-        Path('paused').write_text(str(size))
+        if tty:
+            import termios
+            master, slave = tty
+            assert os.get_blocking(slave)
+            fill = os.open(os.ttyname(slave), os.O_WRONLY | os.O_NONBLOCK | os.O_NOCTTY)
+            # Linux N_TTY can still drain the slave until its 4095-byte input queue fills.
+            while True:
+                try:
+                    os.write(fill, b'x')
+                except BlockingIOError:
+                    queued = fcntl.ioctl(master, termios.FIONREAD, bytes(4))
+                    if struct.unpack('I', queued)[0] >= 4095:
+                        break
+                    os.sched_yield()
+            os.close(fill)
+        Path('paused').write_text(str(request if deny_probe else size))
         sys.stdin.read()
-    fcntl.ioctl(fd, 0xc0182101, struct.pack('QqiI', token, 0, 0, 1)) # CONTINUE
+    # Deny both TCGETS2 and a possible TCGETS fallback after the poll.
+    error, flags = (-1, 0) if deny else (0, 1)
+    fcntl.ioctl(fd, 0xc0182101, struct.pack('QqiI', token, 0, error, flags))
     if pause:
-        Path('resumed').touch()"#;
+        Path('resumed').touch()
+if tty:
+    assert os.get_blocking(slave)"#;
     let mut peer = Peer(
         command(job.root.path(), "python3")
             .args(["-c", peer, &job.host.id().to_string()])
+            .arg(denied.to_string())
+            .args([libc::TCGETS.to_string(), libc::TCGETS2.to_string()])
             .stdin(Stdio::piped())
             .spawn()
             .unwrap(),
@@ -991,15 +1040,17 @@ while p.poll()[0][1] & select.POLLIN:
     if restore {
         rustix::io::ioctl_fionbio(&write, false).unwrap();
     }
-    if !matches!(pipe, WarningPipe::Writable) {
+    if !terminal && !matches!(pipe, WarningPipe::Writable) {
         fill(&write);
     }
     drop(peer.0.stdin.take());
     job.until(|j| j.file("resumed").exists());
-    assert_eq!(
-        fs::read_to_string(job.file("paused")).unwrap(),
-        line.len().to_string()
-    );
+    if !denied {
+        assert_eq!(
+            fs::read_to_string(job.file("paused")).unwrap(),
+            line.len().to_string()
+        );
+    }
     job.held();
     drop(job.host.stdin.take());
     job.completes();
@@ -1096,6 +1147,7 @@ else:
         if mode == 'held':
             import errno
             path = f'/proc/{pid}/syscall'
+            holder = 'state/slots/holders/1.json'
             first_poll = True
             while True:
                 try:
@@ -1103,13 +1155,13 @@ else:
                     if first_poll:
                         first_poll = False
                         raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), path)
-                    if open(path).read().startswith('WAIT_NR '):
+                    if os.path.exists(holder) and open(path).read().startswith('WAIT_NR '):
                         break
                 except PermissionError:
                     pass
                 assert not select.select([control, wrapper], [], [], 0)[0]
                 os.sched_yield()
-            assert os.path.exists('state/slots/holders/1.json')
+            assert os.path.exists(holder)
             assert len(open('state/slots/log.jsonl').readlines()) == 2
             assert not open(f'/proc/{pid}/task/{pid}/children').read().strip()
             os.tcsetpgrp(slave, pid)

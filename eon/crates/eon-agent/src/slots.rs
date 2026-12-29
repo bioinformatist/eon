@@ -1002,7 +1002,11 @@ fn write_slot_stderr(
     }
     // Another writer can clear O_NONBLOCK on the shared description before write.
     let pipe = kind == FileType::Fifo;
-    let tty = signals.is_some() && err.is_terminal();
+    let tty = err.is_terminal();
+    // A denied terminal probe can hide a blocking TTY.
+    if kind == FileType::CharacterDevice && !tty {
+        return None;
+    }
     // Reopening a PTY master would allocate another PTY.
     if tty && stat.st_rdev == libc::makedev(5, 2) {
         return None;

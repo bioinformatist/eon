@@ -5,6 +5,8 @@ see.
 
 ## Unreleased
 
+- On Linux, rota can now release a slot even when a full terminal cuts off
+  the warning that a process survived KILL (eon-f396u).
 - Heavy jobs now use the queue’s command matching and resolved paths for memory
   limits, keep Rune throttling, and report memory helper output failures (eon-fdyeb).
 - Quiet grants return `unknown` on final slot read errors, status shows mismatched

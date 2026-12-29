@@ -249,9 +249,11 @@ A stop can also end a server that the job itself started.
 Sending the same signal to the wrapper again does not reach the command a
 second time. Send another of the three signals, or wait for KILL.
 A stop can take up to 60 seconds before the wrapper sends KILL. Wait longer
-than that before sending KILL to the wrapper itself. The wrapper keeps waiting and reports
-children still present five seconds after KILL when stderr is writable. If
-stderr is a pipe that rota cannot reopen, it skips the report.
+than that before sending KILL to the wrapper itself. The wrapper keeps waiting
+and tries to report children still present five seconds after KILL. A full
+terminal can cut off or drop the report. Rota skips it if stderr is a
+pseudo-terminal master, a character device it cannot identify as a terminal,
+or a pipe or terminal it cannot reopen for nonblocking writes.
 A job running as another user may hold the slot until it ends on its own.
 After the command exits, the wrapper can still wait for the queue lock to
 finish cleanup. Ctrl+C and TERM do not end that wait.
