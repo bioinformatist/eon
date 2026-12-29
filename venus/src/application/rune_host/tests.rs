@@ -242,15 +242,25 @@ fn macos_quit_follows_the_close_policy_and_quits_only_an_exiting_venus() {
         assert_eq!(on_quit_request(&mut host, &mut tx), QuitResponse::Defer);
         assert!(quit_prompt_open(&host.app));
     }
-    // Idle: the next snapshot decides, and a repeat meanwhile waits for it too.
+    // Before admission, Quit waits for the worker's first Inspect.
     let mut idle = busy_window_snapshot(b"p1.sock".to_vec());
     idle.busy.as_mut().unwrap().terminals.clear();
     let mut host = busy_host(|| panic!("an idle window quit before its Stop"));
+    host.app.handle_workspace(snapshot_event(idle.clone()));
+    assert_eq!(on_quit_request(&mut host, &mut tx), QuitResponse::Defer);
+    assert_eq!(host.app.quit, QuitProgress::Pending);
+    // Repeated requests share one Inspect while idle.
+    let mut host = busy_host(|| panic!("an idle window quit before its Stop"));
     host.app.handle_workspace(snapshot_event(idle));
+    let (workspace, queued) = WorkspaceTransport::capture();
+    host.app.workspace_transport = Some(workspace);
     for _ in 0..2 {
         assert_eq!(on_quit_request(&mut host, &mut tx), QuitResponse::Defer);
-        assert_eq!(host.app.quit, QuitProgress::Pending);
+        assert_eq!(host.app.quit, QuitProgress::Inspecting(0, false));
     }
+    let inspect = Outgoing::Action(WorkspaceAction::Workspace(CommonAction::Inspect));
+    assert_eq!(queued.try_recv().unwrap(), (inspect, Some(0)));
+    assert!(queued.try_recv().is_err());
     // A failed Stop leaves the window, and the next Quit detaches and ends Venus.
     let ended = Recorder::default();
     let mut host = busy_host({
@@ -9301,7 +9311,8 @@ fn close_shortcuts_wait_for_the_selection_answer() {
             let waiting = (app.selection_ticket, app.close_barrier);
             app.handle_window_event(WindowEvent::CloseRequested);
             assert_eq!((app.selection_ticket, app.close_barrier), waiting);
-            assert_eq!(app.quit, QuitProgress::Pending);
+            assert_eq!(next(), Some(common(Inspect)));
+            assert!(matches!(app.quit, QuitProgress::Inspecting(..)));
         }
         if matches!(case, "lost" | "lost first") {
             app.handle_workspace(link_down());

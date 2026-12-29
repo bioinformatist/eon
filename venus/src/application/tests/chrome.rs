@@ -1845,6 +1845,83 @@ fn a_link_result_stays_newer_than_a_notice_shown_again_after_the_slow_notice() {
 }
 
 #[test]
+fn close_before_workspace_start_waits_for_the_first_snapshot() {
+    for busy in [true, false] {
+        let mut rig = JumpRig::new();
+        let app = &mut rig.app;
+        let transport = app.workspace_transport.take();
+        app.request_close();
+        assert_eq!(app.quit, QuitProgress::Pending);
+        app.workspace_transport = transport;
+        let mut reply = app.workspace_model.snapshot().unwrap().clone();
+        if busy {
+            reply.busy = Some(busy_p1());
+        }
+        app.handle_workspace(WorkspaceEvent::Response(Response::Snapshot(reply)));
+        assert_eq!(app.close_prompt.is_some(), busy);
+        if !busy {
+            assert_eq!(rig.queued.try_recv().unwrap().0, stop_g7());
+        }
+        assert!(rig.queued.try_recv().is_err());
+    }
+}
+
+#[test]
+fn quit_does_not_wait_for_a_refused_inspect() {
+    for closed in [true, false] {
+        let mut rig = JumpRig::new();
+        if closed {
+            drop(rig.queued);
+        } else {
+            let transport = rig.app.workspace_transport.as_ref().unwrap();
+            let inspect = WorkspaceAction::Workspace(CommonAction::Inspect);
+            while transport.send(inspect.clone()).is_ok() {}
+        }
+        rig.app.request_close();
+        assert_eq!(rig.app.quit, QuitProgress::Idle);
+        assert!(rig.app.workspace_model.notice().is_some());
+    }
+}
+
+#[test]
+fn quit_waits_for_its_own_inspect_before_stopping() {
+    for busy in [true, false] {
+        let mut rig = JumpRig::new();
+        let app = &mut rig.app;
+        let mut reply = app.workspace_model.snapshot().unwrap().clone();
+        let inspect = WorkspaceAction::Workspace(CommonAction::Inspect);
+        assert!(app.queue_workspace(inspect.clone()));
+        let (_, old) = rig.queued.try_recv().unwrap();
+
+        app.begin_quit();
+        let request = rig.queued.try_recv().ok();
+        app.begin_quit();
+        app.handle_workspace(WorkspaceEvent::Response(Response::Snapshot(reply.clone())));
+        app.handle_workspace(WorkspaceEvent::answered(old.unwrap(), true, true));
+        assert_eq!(rig.queued.try_recv().ok(), None, "pre-Quit idle reply");
+        assert!(app.close_prompt.is_none());
+        let (action, ticket) = request.unwrap();
+        assert_eq!(action, Outgoing::Action(inspect));
+
+        if busy {
+            reply.busy = Some(busy_p1());
+        }
+        app.handle_workspace(WorkspaceEvent::Response(Response::Snapshot(reply)));
+        app.handle_workspace(WorkspaceEvent::answered(ticket.unwrap(), true, true));
+        if busy {
+            assert!(matches!(
+                app.close_prompt.as_ref().map(|prompt| &prompt.target),
+                Some(PromptTarget::QuitWindow)
+            ));
+        } else {
+            assert!(app.close_prompt.is_none());
+            assert_eq!(rig.queued.try_recv().unwrap().0, stop_g7());
+        }
+        assert!(rig.queued.try_recv().is_err());
+    }
+}
+
+#[test]
 fn quit_progress_follows_workspace_events() {
     use eon_workspace_protocol::v52::{Failure, Response};
 
@@ -1864,7 +1941,7 @@ fn quit_progress_follows_workspace_events() {
     // A busy window asks at once.
     assert_eq!(quit.begin(Some(&busy)), Some(QuitStep::Ask));
     assert_eq!(quit, QuitProgress::Idle);
-    // An idle one waits, and the next snapshot decides: a command started since asks.
+    // A command started between the last snapshot and Quit asks.
     assert_eq!(quit.begin(Some(&idle)), None);
     assert_eq!(quit, QuitProgress::Pending);
     assert_eq!(quit.begin(Some(&idle)), None);
@@ -1908,13 +1985,31 @@ fn quit_progress_follows_workspace_events() {
         Some(QuitStep::Stop(stop_g7()))
     );
 
-    // Any other failure, such as an attention jump's no-attention answer, says nothing about
-    // what runs: the quit waits for a snapshot, and a command started since still asks.
-    assert_eq!(quit.begin(Some(&idle)), None);
+    // Only Quit's own stop-incomplete answer can authorize retry on the retained snapshot.
+    quit = QuitProgress::Inspecting(7, false);
+    assert_eq!(quit.on_workspace(Some(&idle), &failure()), None);
+    assert_eq!(quit.on_workspace(Some(&idle), &answered(6)), None);
     let no_attention = WorkspaceEvent::Response(Response::Failure(Failure {
         code: "no-attention".into(),
         detail: "no agent needs attention".into(),
     }));
+    let mut refused = quit;
+    assert_eq!(refused.on_workspace(Some(&idle), &no_attention), None);
+    assert_eq!(refused.on_workspace(Some(&idle), &answered(7)), None);
+    assert_eq!(refused, QuitProgress::Pending);
+    assert_eq!(quit.on_workspace(Some(&idle), &failure()), None);
+    assert_eq!(
+        quit.on_workspace(Some(&idle), &answered(7)),
+        Some(QuitStep::Stop(stop_g7()))
+    );
+    // A suppressed Inspect cannot reuse the retained idle snapshot.
+    quit = QuitProgress::Inspecting(8, false);
+    let suppressed = WorkspaceEvent::answered(8, true, false);
+    assert_eq!(quit.on_workspace(Some(&idle), &suppressed), None);
+    assert_eq!(quit, QuitProgress::Pending);
+
+    // A refused action says nothing about what runs.
+    assert_eq!(quit.begin(Some(&idle)), None);
     assert_eq!(quit.on_workspace(Some(&idle), &no_attention), None);
     assert_eq!(quit, QuitProgress::Pending);
     assert_eq!(
@@ -1923,19 +2018,15 @@ fn quit_progress_follows_workspace_events() {
     );
 
     // Losing the workspace drops a pending quit; a later snapshot decides nothing.
-    quit.begin(Some(&idle));
-    assert_eq!(
-        quit.on_workspace(
-            Some(&idle),
-            &WorkspaceEvent::Unavailable {
-                notice: "Eon is not answering.".into(),
-                detail: None,
-            }
-        ),
-        None
-    );
-    assert_eq!(quit, QuitProgress::Idle);
-    assert_eq!(quit.on_workspace(Some(&idle), &snapshot(&idle)), None);
+    let unavailable = WorkspaceEvent::Unavailable {
+        notice: "Eon is not answering.".into(),
+        detail: None,
+    };
+    for mut waiting in [QuitProgress::Pending, QuitProgress::Inspecting(10, false)] {
+        assert_eq!(waiting.on_workspace(Some(&idle), &unavailable), None);
+        assert_eq!(waiting, QuitProgress::Idle);
+        assert_eq!(waiting.on_workspace(Some(&idle), &snapshot(&idle)), None);
+    }
     // eonbase has no running window to quit.
     let mut eonbase = idle.clone();
     eonbase.running = None;

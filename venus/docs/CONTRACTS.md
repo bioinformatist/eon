@@ -1148,13 +1148,13 @@ automated proof. Later proof records retain their own exact scope.
     key answers, scrolling, admitted Alt+Shift+D shortcut, self-closing on
     workspace loss and AccessKit alert dialog, and is worded from the current snapshot,
     again whenever only `busy` or `running.this` changes. While `busy` is empty,
-    Venus decides on the next workspace response, then asks or sends Stop as
-    that response's snapshot says; a `stop-incomplete` failure leaves the
+    Venus requests an Inspect when Quit begins. It asks or sends Stop
+    according to that reply's snapshot. A `stop-incomplete` failure leaves the
     retained snapshot to decide, because the supervisor refuses refreshes
-    after a failed Stop, and any other failure leaves the decision to the
-    next snapshot. Enter sends EON-C11's Reserved Stop for
-    `running.this.generation`; Venus reads its reply: `Stopped` exits as
-    `Ended` does (VEN-C14), and
+    after a failed Stop. Any other failure or a suppressed snapshot leaves
+    the decision to the next snapshot after that reply. Enter sends EON-C11's
+    Reserved Stop for `running.this.generation`; Venus reads its reply:
+    `Stopped` exits as `Ended` does (VEN-C14), and
     `Failure` shows as a refused action's notice. Until the Stop is answered,
     Alt+Shift+Q does nothing, and Venus consumes each unmodified Enter press
     and its matching release without forwarding either to the selected

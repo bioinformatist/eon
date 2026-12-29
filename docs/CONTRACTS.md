@@ -967,8 +967,13 @@ names its socket. CLI JSON names a session `session` and a terminal
     works while the prompt is open. N counts the window's live terminals
     (EON-C23); without that count the subtitle reads "This stops every
     terminal of this window.". While no terminal is busy it quits without
-    asking, as `eon quit` does, deciding on the next snapshot so that a
-    command started since the last one still asks;
+    asking, as `eon quit` does. With no busy terminal listed, the window
+    decides on the first snapshot it receives from a request made for Quit or
+    later. Only when the supervisor answers `stop-incomplete`, because it
+    refuses refreshes until a Stop succeeds, does it decide on the snapshot it
+    holds (VEN-C8). A fresh snapshot holds the busy state Runtime saw last
+    (EON-C11), so a command started just before Quit, or in a terminal that
+    is still starting, can end without a question.
     `[session] warning_close_last_tab` does not apply. While a Stop is in
     flight, Alt+Shift+Q and Enter do nothing. A failed Stop keeps the window
     and shows the failure, and Alt+Shift+Q then tries again.

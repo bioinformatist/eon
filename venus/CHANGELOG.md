@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- VEN-C8: an idle Quit waits for its own or a later Inspect (eon-9wrk2).
+
 - VEN-C8: after automatic dismissal of the final-close prompt, Venus consumes
   Enter for 400 ms and through release (eon-6wcyj, approved by eon-desk 2026-12-26).
 

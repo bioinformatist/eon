@@ -1476,8 +1476,9 @@ fn quit_prompt_changed(
 enum QuitProgress {
     #[default]
     Idle,
-    /// The last snapshot was idle; the next workspace response decides, so a command started
-    /// since still asks.
+    /// Wait for Quit's ticket. Remember whether the preceding reply was stop-incomplete.
+    Inspecting(u64, bool),
+    /// An idle Quit needs a snapshot, initially from its own Inspect.
     Pending,
     /// A Stop is in flight under this ticket; quitting again does nothing until it is answered.
     Stopping(u64),
@@ -1499,9 +1500,7 @@ enum QuitStep {
 }
 
 impl QuitProgress {
-    /// Alt+Shift+Q, or another way to quit: a busy snapshot asks at once; an idle one waits for
-    /// the next workspace response. Nothing happens without a running window or while a quit is
-    /// already under way.
+    /// A busy window asks at once. An idle one needs a fresh snapshot.
     fn begin(
         &mut self,
         snapshot: Option<&eon_workspace_protocol::v52::Snapshot>,
@@ -1525,51 +1524,53 @@ impl QuitProgress {
         current: Option<&eon_workspace_protocol::v52::Snapshot>,
         event: &WorkspaceEvent,
     ) -> Option<QuitStep> {
+        use WorkspaceEvent as E;
         use eon_workspace_protocol::v52::Response;
-        let decides_on = match event {
-            WorkspaceEvent::Response(Response::Snapshot(snapshot)) => Some(snapshot),
-            // After a failed Stop the supervisor refuses every refresh, so a pending quit
-            // decides on the snapshot it keeps. Another failure says nothing about what runs,
-            // so the quit waits for a snapshot.
-            WorkspaceEvent::Response(Response::Failure(failure))
-                if failure.code == "stop-incomplete" =>
-            {
+        // After a failed Stop the supervisor refuses every refresh. Only that failure
+        // permits a decision on the retained snapshot.
+        let retry =
+            matches!(event, E::Response(Response::Failure(f)) if f.code == "stop-incomplete");
+        let decides_on = match (*self, event) {
+            (Self::Inspecting(t, _), E::Response(_)) => {
+                *self = Self::Inspecting(t, retry);
+                return None;
+            }
+            (
+                Self::Inspecting(t, incomplete),
+                E::Answered {
+                    ticket,
+                    accepted,
+                    delivered,
+                    ..
+                },
+            ) if t == *ticket => {
+                // A suppressed snapshot is accepted but never reached the model.
+                if !delivered && (*accepted || !incomplete) {
+                    *self = Self::Pending;
+                    return None;
+                }
                 current
             }
-            WorkspaceEvent::Answered { ticket, .. }
-            | WorkspaceEvent::AnswersLostThrough(ticket) => {
-                // An answer that reaches here did not end the window, so quitting may retry.
-                let lost = matches!(event, WorkspaceEvent::AnswersLostThrough(_));
-                if matches!(*self, Self::Stopping(t) if t == *ticket || (lost && t <= *ticket)) {
-                    *self = Self::Idle;
-                }
-                return None;
+            (Self::Pending, E::Response(Response::Snapshot(snapshot))) => Some(snapshot),
+            (Self::Pending, _) if retry => current,
+            (Self::Stopping(t), E::Answered { ticket, .. }) if t == *ticket => None,
+            (Self::Stopping(t) | Self::Inspecting(t, _), E::AnswersLostThrough(n)) if t <= *n => {
+                None
             }
-            WorkspaceEvent::Unavailable { .. } | WorkspaceEvent::NoWorker { .. } => {
-                if *self == Self::Pending {
-                    *self = Self::Idle;
-                }
-                return None;
+            (Self::Pending | Self::Inspecting(..), E::Unavailable { .. } | E::NoWorker { .. }) => {
+                None
             }
-            WorkspaceEvent::Slow | WorkspaceEvent::Degraded { .. } => {
+            (_, E::Slow | E::Degraded { .. }) => {
                 unreachable!("handle_workspace returns before a slow or degraded report")
             }
-            WorkspaceEvent::Response(_)
-            | WorkspaceEvent::PopupHidden(_)
-            | WorkspaceEvent::PopupClosed(..)
-            | WorkspaceEvent::PopupCloseInspected(_) => return None,
+            _ => return None,
         };
-        if *self == Self::Pending {
-            *self = Self::Idle;
-            decides_on.and_then(|snapshot| {
-                if quit_asks(snapshot) {
-                    Some(QuitStep::Ask)
-                } else {
-                    quit_action(snapshot).map(QuitStep::Stop)
-                }
-            })
+        *self = Self::Idle;
+        let snapshot = decides_on?;
+        if quit_asks(snapshot) {
+            Some(QuitStep::Ask)
         } else {
-            None
+            quit_action(snapshot).map(QuitStep::Stop)
         }
     }
 
@@ -3153,11 +3154,19 @@ impl Application {
         });
     }
 
-    /// Quit this window (EON-C8): the prompt while a terminal is busy, else Stop once the next
-    /// workspace response confirms that none is.
+    /// A response already in flight can predate a command started just before Quit.
     fn begin_quit(&mut self) {
         self.pending_close = None;
+        let starting = self.quit == QuitProgress::Idle;
         let step = self.quit.begin(self.workspace_model.snapshot());
+        // Before the worker starts, its initial Inspect will already be fresh enough.
+        if starting && self.quit == QuitProgress::Pending && self.workspace_transport.is_some() {
+            self.quit = self
+                .send_workspace_ticket(WorkspaceAction::Workspace(CommonAction::Inspect).into())
+                .map_or(QuitProgress::Idle, |ticket| {
+                    QuitProgress::Inspecting(ticket, false)
+                });
+        }
         self.take_quit_step(step);
     }
 
@@ -4831,6 +4840,7 @@ impl Application {
             } else if renewed {
                 self.refresh_client_view();
             }
+            self.take_quit_step(quit);
             return;
         }
         let current = self.workspace_model.snapshot();
@@ -5196,23 +5206,28 @@ impl Application {
             }) => *id == p.id,
             _ => false,
         });
+        let ticket = self.send_workspace_ticket(action)?;
+        if let Some(id) = target {
+            self.closing_targets.push((Some(ticket), id));
+        }
+        if selects {
+            self.selection_ticket = Some(ticket);
+        }
+        // A later removal can make the held close the final one.
+        if self.selection_ticket.is_some() {
+            self.close_barrier = Some(ticket);
+        }
+        if closing {
+            self.closing_popup.get_or_insert_default().ticket = Some(ticket);
+        }
+        Some(ticket)
+    }
+
+    fn send_workspace_ticket(&mut self, action: Outgoing) -> Option<u64> {
         let transport = self.workspace_transport.as_ref()?;
         bench_trace("workspace_queue", "attempt");
         match transport.send(action) {
             Ok(ticket) => {
-                if let Some(id) = target {
-                    self.closing_targets.push((Some(ticket), id));
-                }
-                if selects {
-                    self.selection_ticket = Some(ticket);
-                }
-                // A later removal can make the held close the final one.
-                if self.selection_ticket.is_some() {
-                    self.close_barrier = Some(ticket);
-                }
-                if closing {
-                    self.closing_popup.get_or_insert_default().ticket = Some(ticket);
-                }
                 bench_trace("workspace_queued", ticket);
                 Some(ticket)
             }

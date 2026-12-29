@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Quitting a window that shows no busy terminal now asks Runtime for the latest busy state first, instead of trusting the last update the window had (eon-9wrk2).
 - In Linux archive installations, `eon doctor` now reports when a pane’s shell clears or redirects `TERMINFO_DIRS` and can no longer find the `eon` terminal entry (eon-p1ma2).
 - In Linux archive installations, `eon update` and `eon doctor` now find the installed update route when an older shell remembers the window’s launcher after an upgrade (eon-23fyv).
 - Venus can recover missing pictures again after a successful upload and takes one picture at a time during bursts (`eon-cxpav`).

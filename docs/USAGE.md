@@ -635,7 +635,8 @@ supervising build.
 **Save your work first.** Stop and Quit end every terminal in the window.
 Eon cannot restore them. To keep them running, detach with Alt+Shift+D.
 Quit can act without asking. It cannot see background jobs in an idle
-shell and treats Files, Git and an idle Agent popup as idle.
+shell, can miss a command started in the last moment, and treats Files, Git
+and an idle Agent popup as idle.
 With `--json`, `eon window stop` and `eon quit` never ask.
 
 To stop just one run, even on a cleanup retry, run `eon window ls --json`.
