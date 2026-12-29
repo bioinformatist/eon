@@ -410,18 +410,17 @@ mod linux {
         mem::MaybeUninit,
         os::{
             fd::{AsFd, BorrowedFd, OwnedFd},
-            linux::net::SocketAddrExt,
-            unix::net::{SocketAddr, UnixStream},
+            unix::net::UnixStream,
         },
         pin::pin,
         sync::{
-            Arc, Mutex, MutexGuard,
+            Arc, Mutex, MutexGuard, Weak,
             atomic::{AtomicUsize, Ordering::Relaxed},
             mpsc,
         },
         task::{Context, Wake, Waker},
         thread,
-        time::Duration,
+        time::{Duration, Instant},
     };
     use zbus::{
         Address, Message,
@@ -934,6 +933,10 @@ mod linux {
         }
 
         fn carry_out(&mut self, server: &dyn Server, command: Command) {
+            self.try_command(server, command, true);
+        }
+
+        fn try_command(&mut self, server: &dyn Server, command: Command, retry: bool) {
             let show = matches!(command, Command::Show(_));
             // Only the detach notice depends on the capability; the server's
             // is read once, and again after that server leaves.
@@ -969,12 +972,14 @@ mod linux {
                     }
                     // The issuing server left before its owner change
                     // arrived: show the notification afresh.
-                    Err(failure) if failure.gone && notification.replaces != 0 => {
-                        self.notice.forget(&notification.destination);
-                        self.carry_out(server, command);
-                    }
                     Err(failure) => {
-                        if failure.gone && notification.destination == SERVICE {
+                        if failure.gone {
+                            if notification.destination != SERVICE {
+                                self.notice.forget(&notification.destination);
+                                if retry {
+                                    return self.try_command(server, command, false);
+                                }
+                            }
                             self.epoch.set_available(false);
                         }
                         self.unavailable(&failure);
@@ -1078,24 +1083,12 @@ mod linux {
         }
 
         fn connect_on(
-            connection: zbus::Connection,
+            (connection, messages): (Connection, MessageIterator),
             application_id: &str,
             inputs: InputSender,
         ) -> zbus::Result<Self> {
-            let reader = BusReader::start(connection.clone())
+            let reader = BusReader::start(connection.inner().clone())
                 .map_err(|error| zbus::Error::Failure(error.to_string()))?;
-            let connection = Connection::from(connection);
-            // Subscribed before the match rules, so nothing they admit is
-            // missed.
-            let messages = MessageIterator::from(&connection);
-            for rule in [
-                format!("type='signal',sender='{SERVICE}',interface='{SERVICE}'"),
-                format!(
-                    "type='signal',sender='{BUS}',interface='{BUS}',member='NameOwnerChanged',arg0='{SERVICE}'"
-                ),
-            ] {
-                connection.call_method(Some(BUS), BUS_PATH, Some(BUS), "AddMatch", &rule)?;
-            }
             thread::Builder::new()
                 .name("eon-detach-notice-signals".into())
                 .spawn(move || listen(messages, &inputs))
@@ -1113,45 +1106,105 @@ mod linux {
         {
             self.connection
                 .call_method(Some(destination), SERVICE_PATH, Some(SERVICE), method, body)
-                .map_err(|error| Failure {
-                    gone: matches!(
-                        &error,
-                        zbus::Error::MethodError(name, ..) if matches!(
-                            name.as_str(),
-                            "org.freedesktop.DBus.Error.ServiceUnknown"
-                                | "org.freedesktop.DBus.Error.NameHasNoOwner"
-                        )
-                    ),
-                    detail: error.to_string(),
-                })
+                .map_err(call_failure)
+        }
+    }
+
+    fn call_failure(error: zbus::Error) -> Failure {
+        Failure {
+            gone: matches!(
+                &error,
+                zbus::Error::MethodError(name, _, reply)
+                    if reply.header().sender().is_some_and(|sender| sender.as_str() == BUS)
+                    && matches!(
+                        name.as_str(),
+                        "org.freedesktop.DBus.Error.ServiceUnknown"
+                            | "org.freedesktop.DBus.Error.NameHasNoOwner"
+                    )
+            ),
+            detail: error.to_string(),
         }
     }
 
     /// Connects to the bus at `address` with zbus's executor left to
     /// [`BusReader`]. An `ibus:` address resolves one level, as zbus's own
     /// does, and a GUID the address names must match the server's.
-    fn open(address: Address, timeout: Duration) -> zbus::Result<zbus::Connection> {
+    fn open(address: Address, timeout: Duration) -> zbus::Result<(Connection, MessageIterator)> {
+        let deadline = Arc::new(Instant::now() + timeout);
         let address = match address.transport() {
-            Transport::Ibus(_) => ibus_address()?,
+            Transport::Ibus(_) => ibus_address(*deadline)?,
             _ => address,
         };
-        let builder = bus_builder(&address)?
+        let builder = bus_builder(&address, Arc::downgrade(&deadline))?
             .method_timeout(timeout)
             .internal_executor(false);
-        let connection = zbus::block_on(builder.build())?;
-        match address.guid() {
-            Some(guid) if connection.server_guid() != guid => Err(zbus::Error::Handshake(format!(
-                "Server GUID mismatch: expected {guid}, got {}",
-                connection.server_guid()
-            ))),
-            _ => Ok(connection),
+        let mut setup = pin!(async {
+            let connection = builder.build().await?;
+            if let Some(guid) = address.guid()
+                && connection.server_guid() != guid
+            {
+                return Err(zbus::Error::Handshake(format!(
+                    "Server GUID mismatch: expected {guid}, got {}",
+                    connection.server_guid()
+                )));
+            }
+            let connection = Connection::from(connection);
+            let messages = MessageIterator::from(&connection);
+            subscribe(connection.inner()).await?;
+            Ok((connection, messages))
+        });
+        let mut timer = pin!(async_io::Timer::at(*deadline));
+        zbus::block_on(std::future::poll_fn(|cx| {
+            if timer.as_mut().poll(cx).is_ready() {
+                return std::task::Poll::Ready(
+                    Err(io::Error::from(io::ErrorKind::TimedOut).into()),
+                );
+            }
+            setup.as_mut().poll(cx)
+        }))
+    }
+
+    async fn subscribe(connection: &zbus::Connection) -> zbus::Result<()> {
+        // Drive the reader here until both rules succeed, before starting any threads.
+        let mut tick = pin!(connection.executor().tick());
+        for rule in [
+            format!("type='signal',sender='{SERVICE}',interface='{SERVICE}'"),
+            format!(
+                "type='signal',sender='{BUS}',interface='{BUS}',member='NameOwnerChanged',arg0='{SERVICE}'"
+            ),
+        ] {
+            let mut call =
+                pin!(connection.call_method(Some(BUS), BUS_PATH, Some(BUS), "AddMatch", &rule));
+            std::future::poll_fn(|cx| {
+                let result = call.as_mut().poll(cx);
+                if result.is_pending() && tick.as_mut().poll(cx).is_ready() {
+                    tick.set(connection.executor().tick());
+                    cx.waker().wake_by_ref();
+                }
+                result
+            })
+            .await?;
         }
+        Ok(())
     }
 
     /// The address `ibus address` prints, as zbus 5.19's private resolver
     /// takes it.
-    fn ibus_address() -> zbus::Result<Address> {
-        let output = std::process::Command::new("ibus").arg("address").output()?;
+    fn ibus_address(deadline: Instant) -> zbus::Result<Address> {
+        use std::process::Stdio;
+
+        let mut limits = eon_process::Limits::new(Duration::ZERO, 64 * 1024);
+        limits.deadline = Some(deadline);
+        limits.eof = true;
+        let output = eon_process::run(
+            eon_process::die_with_parent(&mut std::process::Command::new("ibus"))
+                .arg("address")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped()),
+            &limits,
+        )
+        .map_err(|error| zbus::Error::Address(format!("ibus: {error:?}")))?;
         if !output.status.success() {
             return Err(zbus::Error::Address(format!("ibus: {}", output.status)));
         }
@@ -1163,22 +1216,35 @@ mod linux {
     /// Unix sockets read through [`CloexecReader`]. TCP and `unixexec`'s
     /// stdio pipes cannot carry descriptors, so zbus keeps them. Every other
     /// transport, including one a later zbus adds, is refused.
-    fn bus_builder(address: &Address) -> zbus::Result<Builder<'static>> {
+    fn bus_builder(address: &Address, deadline: Weak<Instant>) -> zbus::Result<Builder<'static>> {
+        use rustix::net::{
+            AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect, socket_with,
+        };
+
         let socket = match address.transport() {
             Transport::Unix(unix) => match unix.path() {
-                UnixSocket::File(path) => SocketAddr::from_pathname(path)?,
+                UnixSocket::File(path) => SocketAddrUnix::new(path.as_path()),
                 UnixSocket::Abstract(name) => {
-                    SocketAddr::from_abstract_name(name.as_encoded_bytes())?
+                    SocketAddrUnix::new_abstract_name(name.as_encoded_bytes())
                 }
                 _ => return Err(zbus::Error::Unsupported),
-            },
+            }
+            .map_err(io::Error::from)?,
+            // Only async setup is timed here. zbus owns DNS, nonce reads and unixexec children.
             Transport::Tcp(_) | Transport::Unixexec(_) => return Builder::address(address.clone()),
             _ => return Err(zbus::Error::Unsupported),
         };
-        let stream = UnixStream::connect_addr(&socket)
-            .map_err(|error| zbus::Error::Connection(Arc::new(error), address.clone()))?;
-        let stream = Arc::new(Async::new(stream)?);
-        let read: Box<dyn ReadHalf> = Box::new(CloexecReader(Arc::clone(&stream)));
+        let fd = socket_with(
+            AddressFamily::UNIX,
+            SocketType::STREAM,
+            SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+            None,
+        )
+        .map_err(io::Error::from)?;
+        connect(&fd, &socket)
+            .map_err(|error| zbus::Error::Connection(Arc::new(error.into()), address.clone()))?;
+        let stream = Arc::new(Async::new(UnixStream::from(fd))?);
+        let read: Box<dyn ReadHalf> = Box::new(CloexecReader(Arc::clone(&stream), deadline));
         let write: Box<dyn WriteHalf> = Box::new(stream);
         Ok(Builder::socket(Split::new(read, write)))
     }
@@ -1188,13 +1254,23 @@ mod linux {
     /// receives with MSG_CMSG_CLOEXEC, as sd-bus and libdbus do, and zbus
     /// keeps the rest. Delete it once the pinned zbus does the same.
     #[derive(Debug)]
-    struct CloexecReader(Arc<Async<UnixStream>>);
+    struct CloexecReader(Arc<Async<UnixStream>>, Weak<Instant>);
 
     #[async_trait::async_trait]
     impl ReadHalf for CloexecReader {
         async fn recvmsg(&mut self, buf: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
             self.0
-                .read_with(|stream| receive(stream.as_fd(), buf))
+                .read_with(|stream| {
+                    // Ready reads can starve the timer. Only open holds the deadline alive.
+                    if self
+                        .1
+                        .upgrade()
+                        .is_some_and(|deadline| Instant::now() >= *deadline)
+                    {
+                        return Err(io::ErrorKind::TimedOut.into());
+                    }
+                    receive(stream.as_fd(), buf)
+                })
                 .await
         }
 
@@ -1516,6 +1592,79 @@ mod linux {
         }
 
         #[test]
+        fn first_show_retries_only_a_departed_owner_once() {
+            struct ChangingOwner {
+                calls: mpsc::Sender<Notification>,
+                replies: mpsc::Receiver<Result<(), Failure>>,
+                owner: Cell<u32>,
+            }
+            impl Server for ChangingOwner {
+                fn capabilities(&self) -> Result<(Vec<String>, String), Failure> {
+                    self.owner.set(self.owner.get() + 1);
+                    Ok((vec![], format!(":1.{}", self.owner.get())))
+                }
+
+                fn notify(&self, notice: &Notification) -> Result<(u32, String), Failure> {
+                    self.calls.send(notice.clone()).unwrap();
+                    self.replies.recv_timeout(WAIT).unwrap()?;
+                    Ok((1, notice.destination.clone()))
+                }
+
+                fn close(&self, _: u32, _: &str) -> Result<(), Failure> {
+                    Ok(())
+                }
+            }
+
+            fn unknown(sender: &str) -> zbus::Result<Message> {
+                let call = Message::method_call(SERVICE_PATH, "Notify")?.build(&())?;
+                Message::error(&call.header(), "org.freedesktop.DBus.Error.ServiceUnknown")?
+                    .sender(sender)?
+                    .build(&())
+            }
+
+            for (sender, again) in [
+                (Some(":1.1"), false),
+                (None, false),
+                (Some(BUS), true),
+                (Some(BUS), false),
+            ] {
+                let (calls, observed) = mpsc::channel();
+                let (answers, replies) = mpsc::channel();
+                let server = Mutex::new(Some(ChangingOwner {
+                    calls,
+                    replies,
+                    owner: Cell::new(0),
+                }));
+                let mut notices = Notices::default();
+                notices.connect =
+                    Arc::new(move |_, _| Ok(Box::new(server.lock().unwrap().take().unwrap())));
+                let failure = || {
+                    let error = match sender {
+                        Some(sender) => unknown(sender).unwrap().into(),
+                        None => io::Error::from(io::ErrorKind::TimedOut).into(),
+                    };
+                    Err(call_failure(error))
+                };
+                answers.send(failure()).unwrap();
+                if again {
+                    answers.send(failure()).unwrap();
+                }
+                answers.send(Ok(())).unwrap();
+                notices.show(window(), "eon", &log());
+                barrier(&notices.worker.as_ref().unwrap().inputs);
+                let mut sent = observed.try_iter();
+                assert_eq!(sent.next().unwrap().destination, ":1.1");
+                if sender == Some(BUS) {
+                    let retry = sent.next().expect("new owner must receive the first Show");
+                    assert_eq!(retry.destination, ":1.2");
+                    assert_eq!(retry.replaces, 0);
+                }
+                assert!(sent.next().is_none());
+                notices.close_and_wait(WAIT);
+            }
+        }
+
+        #[test]
         fn update_park_drains_attention_calls_and_preserves_detach_actions() {
             let (mut notices, observed, replies) = gated(true);
             let log = log();
@@ -1637,6 +1786,143 @@ mod linux {
                 let _ = self.child.wait();
                 let _ = std::fs::remove_dir_all(&self.root);
             }
+        }
+
+        #[test]
+        fn ready_reads_observe_the_deadline_only_during_setup() {
+            use std::io::Write;
+
+            let (stream, mut peer) = UnixStream::pair().unwrap();
+            peer.write_all(&[b'x'; 4096]).unwrap();
+            let deadline = Arc::new(Instant::now());
+            let stream = Arc::new(Async::new(stream).unwrap());
+            let mut reader = CloexecReader(stream, Arc::downgrade(&deadline));
+            let mut buf = [0; 1024];
+            let error = zbus::block_on(reader.recvmsg(&mut buf)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+            drop(deadline);
+            let (read, _) = zbus::block_on(reader.recvmsg(&mut buf)).unwrap();
+            assert_eq!(read, buf.len());
+        }
+
+        #[test]
+        fn stalled_setup_releases_the_worker_for_the_next_detach() {
+            use rustix::event::{PollFd, PollFlags, poll};
+            use rustix::fs::{CWD, Mode, OFlags, mkfifoat, open as open_file};
+            use rustix::process::{Pid, test_kill_process};
+            use std::{
+                fs,
+                io::Read,
+                os::unix::{fs::PermissionsExt, net::UnixListener},
+            };
+
+            const CASE: &str = "EON_TEST_STALLED_SETUP";
+            let Ok(case) = std::env::var(CASE) else {
+                let root = crate::supervisor::temporary_directory();
+                let mut failures = Vec::new();
+                let fifo = |name| mkfifoat(CWD, root.join(name), Mode::RUSR | Mode::WUSR).unwrap();
+                fifo("watch");
+                fifo("fifo");
+                let watch = open_file(
+                    root.join("watch"),
+                    OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                )
+                .unwrap();
+                for case in ["silent", "oversize", "hang", "quit"] {
+                    if case != "silent" {
+                        let body = match case {
+                            "quit" => "exec 3>watch 4<>fifo; printf r >&3; read -r line <&4",
+                            "hang" => "read -r line <fifo",
+                            _ => "printf '%70000s' 'unix:path=oversize'",
+                        };
+                        let ibus = root.join("ibus");
+                        fs::write(&ibus, format!("#!/bin/sh\necho $$ > pid\n{body}\n")).unwrap();
+                        fs::set_permissions(ibus, fs::Permissions::from_mode(0o700)).unwrap();
+                    }
+                    let result = eon_process::run(
+                        std::process::Command::new(std::env::current_exe().unwrap())
+                            .args(["--exact", "notification::linux::tests::stalled_setup_releases_the_worker_for_the_next_detach", "--nocapture"])
+                            .env(CASE, case)
+                            .env("PATH", &root)
+                            .current_dir(&root),
+                        &eon_process::Limits::new(WAIT * 2, 0),
+                    );
+                    if !result.is_ok_and(|out| out.status.success()) || !root.join(case).exists() {
+                        failures.push(case);
+                    }
+                    if case == "quit" {
+                        let exited = || {
+                            let mut fds = [PollFd::new(&watch, PollFlags::empty())];
+                            poll(&mut fds, Some(&WAIT.try_into().unwrap())).unwrap() == 1
+                        };
+                        if !exited() {
+                            let release =
+                                open_file(root.join("fifo"), OFlags::RDWR, Mode::empty()).unwrap();
+                            rustix::io::write(&release, b"done\n").unwrap();
+                            assert!(exited());
+                            failures.push("ibus outlived its parent");
+                        }
+                    }
+                }
+                fs::remove_dir_all(root).unwrap();
+                assert!(failures.is_empty(), "setup failed to recover: {failures:?}");
+                return;
+            };
+
+            assert!(matches!(
+                case.as_str(),
+                "silent" | "oversize" | "hang" | "quit"
+            ));
+            let listener = UnixListener::bind(&case).unwrap();
+            let address = if case == "silent" {
+                format!("unix:path={case}")
+            } else {
+                "ibus:".into()
+            };
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let recorded = calls.clone();
+            let first = AtomicBool::new(true);
+            let quit = case == "quit";
+            let mut notices = Notices::default();
+            notices.connect = Arc::new(move |_, _| {
+                if first.swap(false, Relaxed) {
+                    let timeout = Duration::from_secs(if quit { 25 } else { 1 });
+                    let _ = open(address.parse()?, timeout)?;
+                    panic!("unexpected successful setup");
+                }
+                Ok(Box::new(Fake(recorded.clone())))
+            });
+            notices.show(window(), "eon", &log());
+            if quit {
+                fs::File::open("watch")
+                    .unwrap()
+                    .read_exact(&mut [0])
+                    .unwrap();
+                return;
+            }
+            barrier(&notices.worker.as_ref().unwrap().inputs);
+            listener.set_nonblocking(true).unwrap();
+            if case == "silent" {
+                let (mut peer, _) = listener.accept().unwrap();
+                peer.set_read_timeout(Some(WAIT)).unwrap();
+                assert!(peer.read_to_end(&mut Vec::new()).unwrap() > 0);
+            } else {
+                assert_eq!(
+                    listener.accept().unwrap_err().kind(),
+                    io::ErrorKind::WouldBlock
+                );
+                let pid = fs::read_to_string("pid").unwrap();
+                let pid = Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+                assert_eq!(test_kill_process(pid), Err(rustix::io::Errno::SRCH));
+                fs::remove_file("pid").unwrap();
+            }
+            notices.show(window(), "eon", &log());
+            notices.close_and_wait(WAIT);
+            assert!(matches!(
+                &calls.lock().unwrap()[..],
+                [Recorded::Notify(_), Recorded::Close(..)]
+            ));
         }
 
         #[test]
@@ -1783,7 +2069,7 @@ mod linux {
             assert!(open_with(&guid).is_ok());
             assert!(matches!(open_with(&other), Err(zbus::Error::Handshake(_))));
             // `open` leaves zbus's executor to a `BusReader`.
-            let ibus = Connection::from(open("ibus:".parse().unwrap(), WAIT).unwrap());
+            let (ibus, _) = open("ibus:".parse().unwrap(), WAIT).unwrap();
             let reader = BusReader::start(ibus.inner().clone()).unwrap();
             check_received_descriptor(&ibus, &server);
             drop(reader);
@@ -1885,7 +2171,7 @@ mod linux {
                 ("nonce-tcp:host=localhost,port=1,noncefile=/eon-test", true),
                 ("unixexec:path=/bin/true", true),
             ] {
-                match bus_builder(&address.parse().unwrap()) {
+                match bus_builder(&address.parse().unwrap(), Weak::new()) {
                     Ok(_) => assert!(reaches_zbus, "{address} must be refused"),
                     Err(zbus::Error::Unsupported) => assert!(!reaches_zbus, "{address} refused"),
                     Err(error) => panic!("{address}: {error}"),
