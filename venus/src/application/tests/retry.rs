@@ -570,7 +570,7 @@ fn deliberate_popup_close_defers_orbit_loss_without_hiding_failures() {
         let (ws, _rx) = WorkspaceTransport::capture();
         app.workspace_transport = Some(ws);
         install_noop_window(&mut app);
-        let _orbit = Transport::capture_next();
+        let orbit = Transport::capture_next();
         app.handle_workspace(Response(WorkspaceResponse::Snapshot(shown.clone())));
         if attached {
             app.handle_transport(Server(ServerMessage::Attached));
@@ -578,7 +578,7 @@ fn deliberate_popup_close_defers_orbit_loss_without_hiding_failures() {
                 .publish(app.presentation.candidate(Some(1)));
         }
         assert_eq!(app.queue_workspace_ticket(action.clone()), Some(0));
-        app
+        (app, orbit)
     };
 
     let loss = |detail: &str| TransportEvent::RetryableLoss(detail.into());
@@ -617,7 +617,7 @@ fn deliberate_popup_close_defers_orbit_loss_without_hiding_failures() {
             (&dismiss, vec![PopupClosed(1), overflow()], &lost),
         ] {
             for (before, after) in [(vec![], events.clone()), (events, vec![])] {
-                let mut app = setup(attached, action);
+                let (mut app, _orbit) = setup(attached, action);
                 app.apply_workspace_events(before);
                 app.handle_transport(loss(detail));
                 let (ws, view) = (&app.workspace_model, &app.terminal);
@@ -643,9 +643,47 @@ fn deliberate_popup_close_defers_orbit_loss_without_hiding_failures() {
         }
     }
 
+    for accepted in [false, true] {
+        let (mut app, sent) = setup(true, &dismiss);
+        app.handle_transport(loss(EOF));
+        assert!(app.status().is_empty());
+        sent.try_iter().for_each(drop);
+        assert!(!app.begin_paste());
+        assert!(sent.try_iter().next().is_none());
+        let refused = "Venus could not paste from the native clipboard: no focused terminal is ready to receive paste.";
+        assert_eq!(app.status(), refused);
+        app.render_notice = Some("render failed".into());
+        assert_eq!(app.status(), "render failed");
+        app.render_notice = None;
+        app.apply_workspace_events(vec![Answered {
+            ticket: 0,
+            accepted,
+            delivered: accepted,
+            popup: None,
+        }]);
+        if accepted {
+            let _orbit = JumpRig::attach_to(&mut app, base.clone());
+            assert!(app.status().is_empty());
+        } else {
+            assert_eq!(app.status(), format!("Orbit connection lost: {EOF}"));
+            assert!(app.terminal.orbit_retry.deadline.is_some());
+        }
+    }
+    let (mut app, _orbit) = setup(true, &dismiss);
+    app.handle_transport(loss(EOF));
+    assert!(!app.begin_paste());
+    app.workspace_model.reject_action("workspace refusal");
+    assert_eq!(app.status(), "workspace refusal");
+    assert!(!app.begin_paste());
+    assert!(app.status().contains("no focused terminal"));
+    app.workspace_model
+        .stop_incomplete("window unavailable".into());
+    assert!(!app.begin_paste());
+    assert_eq!(app.status(), "window unavailable");
+
     let busy = MANAGED_BUSY_RETRY_DETAIL;
     for (attached, action, detail) in [(true, &focus_action, EOF), (false, &dismiss, busy)] {
-        let mut app = setup(attached, action);
+        let (mut app, _orbit) = setup(attached, action);
         app.handle_transport(loss(detail));
         assert_eq!(app.status(), format!("Orbit connection lost: {detail}"));
         assert!(app.terminal.orbit_retry.deadline.is_some());
@@ -656,7 +694,7 @@ fn deliberate_popup_close_defers_orbit_loss_without_hiding_failures() {
         (true, protocol()),
         (false, protocol()),
     ] {
-        let mut app = setup(attached, &dismiss);
+        let (mut app, _orbit) = setup(attached, &dismiss);
         app.handle_transport(Server(failure));
         let shown = app.status();
         app.handle_transport(loss(EOF));

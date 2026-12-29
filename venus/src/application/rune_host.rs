@@ -66,22 +66,33 @@ fn paste_result(outcome: Outcome) -> PasteResult {
     }
 }
 
-// Bound memory while a native read is holding the shared worker. Each effect already has
+// Bound each pool while a native read is holding the shared worker. Each effect already has
 // Orbit's byte cap and can offer at most two destinations.
 const MAX_CLIPBOARD_WRITES: usize = 8;
 
 impl RuneWindow {
-    fn reserve_clipboard_write(&self) -> bool {
-        let pending = self.clipboard_writes.get();
-        if pending == MAX_CLIPBOARD_WRITES {
+    fn pending_writes(&self, origin: WriteOrigin) -> &Cell<usize> {
+        match origin {
+            WriteOrigin::Selection => &self.selection_writes,
+            WriteOrigin::ProgramOrLink => &self.clipboard_writes,
+        }
+    }
+
+    fn reserve_clipboard_write(&self, origin: WriteOrigin) -> bool {
+        let pending = self.pending_writes(origin);
+        if pending.get() == MAX_CLIPBOARD_WRITES {
             return false;
         }
-        self.clipboard_writes.set(pending + 1);
+        pending.set(pending.get() + 1);
         true
     }
 
     pub(super) fn complete_clipboard_write(&self) {
-        let pending = &self.clipboard_writes;
+        self.release_write(WriteOrigin::ProgramOrLink);
+    }
+
+    fn release_write(&self, origin: WriteOrigin) {
+        let pending = self.pending_writes(origin);
         pending.set(pending.get().saturating_sub(1));
     }
 
@@ -92,7 +103,7 @@ impl RuneWindow {
         request: u64,
         serial: u64,
     ) -> bool {
-        if !self.reserve_clipboard_write() {
+        if !self.reserve_clipboard_write(WriteOrigin::ProgramOrLink) {
             return false;
         }
         clipboard::write_text(Selection::Regular, uri, move |outcome| {
@@ -110,12 +121,18 @@ impl RuneWindow {
         events: &EventSink,
         model: &mut SessionModel,
         target: NativeClipboard,
+        origin: WriteOrigin,
         text: String,
     ) {
+        #[cfg(not(test))]
+        use clipboard::write_text;
+        #[cfg(test)]
+        use tests::write_text;
+
         let Some(attachment) = model.image_attachment() else {
             return;
         };
-        if !self.reserve_clipboard_write() {
+        if !self.reserve_clipboard_write(origin) {
             model.set_venus_notice(
                 LocalNoticeSource::Clipboard,
                 clipboard_notice(target, Err("Too many native clipboard writes are pending")),
@@ -124,13 +141,15 @@ impl RuneWindow {
         }
         let events = events.clone();
         let completed = move |success| {
-            events.send(UserEvent::RuneClipboardWritten(attachment, target, success));
+            events.send(UserEvent::RuneClipboardWritten(
+                attachment, target, origin, success,
+            ));
         };
         // Both requests are submitted before another effect can enqueue. The FIFO worker
         // completes the first before it can successfully write the second.
         let regular = (target == Both).then(|| {
             let (send, receive) = std::sync::mpsc::sync_channel(1);
-            clipboard::write_text(Selection::Regular, text.clone(), move |outcome| {
+            write_text(Selection::Regular, text.clone(), move |outcome| {
                 let _ = send.try_send(outcome == Outcome::Written);
             });
             receive
@@ -140,7 +159,7 @@ impl RuneWindow {
         } else {
             Selection::Primary
         };
-        clipboard::write_text(selection, text, move |outcome| {
+        write_text(selection, text, move |outcome| {
             completed(
                 outcome == Outcome::Written
                     && regular.is_none_or(|result| result.try_recv() == Ok(true)),
@@ -153,12 +172,13 @@ pub(super) fn clipboard_written(
     app: &mut Application,
     attachment: u64,
     target: NativeClipboard,
+    origin: WriteOrigin,
     success: bool,
 ) {
     let Some(window) = app.window.as_ref().map(|state| &state.native) else {
         return;
     };
-    window.complete_clipboard_write();
+    window.release_write(origin);
     if let Some(view) = std::iter::once(&mut app.terminal)
         .chain(&mut app.column_views)
         .find(|view| view.model.image_attachment() == Some(attachment))

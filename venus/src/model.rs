@@ -127,6 +127,7 @@ impl Error for ModelError {
 enum Notice {
     Orbit(FailureCode, String),
     Venus(LocalNoticeSource, String),
+    Paste(u64, String),
     Copied(String),
 }
 
@@ -456,8 +457,14 @@ impl WorkspaceModel {
         })
     }
 
-    pub(crate) fn notice_is_refusal(&self) -> bool {
-        matches!(self.notice, Some(WorkspaceNotice::Action(_)))
+    pub(crate) fn notice_wins(&self, paste: Option<u64>, terminal_failure: bool) -> bool {
+        match (&self.notice, paste) {
+            (Some(WorkspaceNotice::Action(_) | WorkspaceNotice::NoAttention(_)), Some(serial)) => {
+                self.notice_serial > serial
+            }
+            (Some(WorkspaceNotice::Action(_)), None) => !terminal_failure,
+            _ => true,
+        }
     }
 
     /// Apply a response and report `(view changed, workspace changed)`; untimed snapshots never
@@ -931,10 +938,20 @@ impl SessionModel {
     #[must_use]
     pub fn notice(&self) -> Option<&str> {
         self.notices.last().map(|notice| match notice {
-            Notice::Orbit(_, detail) | Notice::Venus(_, detail) | Notice::Copied(detail) => {
-                detail.as_str()
-            }
+            Notice::Orbit(_, detail)
+            | Notice::Venus(_, detail)
+            | Notice::Paste(_, detail)
+            | Notice::Copied(detail) => detail.as_str(),
         })
+    }
+
+    pub(crate) fn paste_serial(&self) -> Option<u64> {
+        // Omitted images may cover a paste refusal, which stays newer than an older workspace notice.
+        let covers = |n: &&Notice| matches!(n, Notice::Venus(LocalNoticeSource::Images, _));
+        match self.notices.iter().rev().find(|n| !covers(n)) {
+            Some(Notice::Paste(serial, _)) => Some(*serial),
+            _ => None,
+        }
     }
 
     pub(crate) fn has_failure_notice(&self) -> bool {
@@ -1233,6 +1250,13 @@ impl SessionModel {
             .push(Notice::Venus(source, bounded(detail.into())));
     }
 
+    pub(crate) fn refuse_paste(&mut self, serial: u64, detail: String) {
+        if !self.is_terminal() {
+            self.clear_venus_notice(LocalNoticeSource::Clipboard);
+            self.notices.push(Notice::Paste(serial, bounded(detail)));
+        }
+    }
+
     pub(crate) fn confirm_copy(&mut self, detail: String) {
         self.clear_venus_notice(LocalNoticeSource::Clipboard);
         self.notices.push(Notice::Copied(bounded(detail)));
@@ -1242,7 +1266,7 @@ impl SessionModel {
         let previous_len = self.notices.len();
         self.notices.retain(|notice| match notice {
             Notice::Venus(owner, _) => *owner != source,
-            Notice::Copied(_) => source != LocalNoticeSource::Clipboard,
+            Notice::Copied(_) | Notice::Paste(..) => source != LocalNoticeSource::Clipboard,
             Notice::Orbit(..) => true,
         });
         self.notices.len() != previous_len

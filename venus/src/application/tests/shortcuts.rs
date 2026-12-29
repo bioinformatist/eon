@@ -1528,6 +1528,200 @@ fn ordinary_shortcuts_keep_exact_modifiers_and_native_paste_stays_unconditional(
 }
 
 #[test]
+fn chrome_paste_reports_no_target() {
+    use Case::*;
+    use ElementState::{Pressed, Released};
+    use KeyCode::{F6, KeyV, Paste};
+    use ModifiersState as M;
+    use WorkspaceFocus::{Panes, Tabs};
+    let refused = "Venus could not paste from the native clipboard: no focused terminal is ready to receive paste.";
+    let keys = match NATIVE_PLATFORM {
+        NativePlatform::Linux => M::CONTROL | M::SHIFT,
+        NativePlatform::Macos => M::SUPER,
+    };
+    let empty = "No agent needs attention";
+    enum Case {
+        Plain,
+        Bound,
+        Removed,
+        Locked,
+        Attention,
+    }
+    for (focus, code, modifiers, case) in [
+        (Tabs, KeyV, keys, Bound),
+        (Tabs, KeyV, keys, Plain),
+        (Tabs, Paste, M::ALT, Plain),
+        (Panes, KeyV, keys, Plain),
+        (Panes, Paste, M::ALT, Plain),
+        (Tabs, KeyV, keys, Attention),
+        (Panes, Paste, M::ALT, Attention),
+        (Tabs, KeyV, keys, Locked),
+        (Tabs, Paste, M::ALT, Locked),
+        (Tabs, KeyV, keys, Removed),
+    ] {
+        let popup = matches!(case, Bound);
+        let check_attention = matches!(case, Attention);
+        let blocked = popup || matches!(case, Locked);
+        let mut app = shortcut_application();
+        super::install_noop_window(&mut app);
+        let (ws, queued) = WorkspaceTransport::capture();
+        app.workspace_transport = Some(ws);
+        let mut snap = super::chrome::stack_snapshot(&[&["p1"]]);
+        if matches!(case, Removed) {
+            snap.tabs[0].popups = workspace_snapshot().tabs.remove(0).popups;
+            snap.tabs[0].selected_popup = Some("u1".into());
+        }
+        if matches!(case, Bound | Removed) {
+            snap.entries = workspace_snapshot().entries;
+            let chord = NativeShortcutTrigger::Paste.primary_chord(NATIVE_PLATFORM);
+            snap.entries[0].shortcut = PopupKey::Bound(Shortcut {
+                key: chord.key.into(),
+                modifiers: chord.modifiers,
+            });
+        }
+        let expected =
+            popup.then(|| Outgoing::Action(invoke_popup(&snap, "agent", false).unwrap()));
+        let sent = super::chrome::JumpRig::attach_to(&mut app, snap);
+        for _ in 0..if focus == Tabs { 1 } else { 2 } {
+            assert!(shortcut_key(&mut app, F6, Pressed, false));
+            assert!(shortcut_key(&mut app, F6, Released, false));
+        }
+        assert_eq!(app.workspace_focus, focus);
+        if matches!(case, Locked | Removed) {
+            let mut next = app.workspace_model.snapshot().unwrap().clone();
+            next.input_locked = matches!(case, Locked);
+            if matches!(case, Removed) {
+                next.entries[0].shortcut = PopupKey::Unbound;
+            }
+            let update = WorkspaceEvent::Response(WorkspaceResponse::Snapshot(next));
+            if matches!(case, Locked) {
+                app.handle_workspace(update);
+            } else {
+                app.workspace_transport.as_ref().unwrap().queue(update);
+            }
+            assert_eq!(app.workspace_focus, focus);
+        }
+        if check_attention {
+            app.input.set_modifiers(M::ALT);
+            assert!(shortcut_key(&mut app, KeyCode::KeyG, Pressed, false));
+            assert!(shortcut_key(&mut app, KeyCode::KeyG, Released, false));
+            let (action, ticket) = queued.try_recv().unwrap();
+            assert_eq!(action, Outgoing::Action(WorkspaceAction::NextAttention));
+            app.apply_workspace_events(vec![
+                WorkspaceEvent::Response(WorkspaceResponse::Failure(workspace::Failure {
+                    code: "no-attention".into(),
+                    detail: empty.into(),
+                })),
+                WorkspaceEvent::Answered {
+                    ticket: ticket.unwrap(),
+                    accepted: false,
+                    delivered: false,
+                    popup: None,
+                },
+            ]);
+            assert_eq!(app.status(), empty);
+            assert_eq!(app.workspace_focus, focus);
+        }
+        sent.try_iter().for_each(drop);
+        app.input.set_modifiers(modifiers);
+        let (mut attempts, mut reads) = (0, 0);
+        for (state, repeat) in [(Pressed, false), (Pressed, true), (Released, false)] {
+            let event = ShortcutKey {
+                physical_key: PhysicalKey::Code(code),
+                state,
+                repeat,
+            };
+            assert!(app.handle_keyboard_shortcut(&event, false, |app| {
+                attempts += 1;
+                reads += usize::from(app.begin_paste());
+            }));
+        }
+        assert_eq!(app.status(), if blocked { "" } else { refused });
+        if check_attention {
+            let model = &mut app.terminal.model;
+            model.set_venus_notice(LocalNoticeSource::Images, "omitted");
+            assert_eq!(app.status(), "omitted");
+            let model = &mut app.terminal.model;
+            model.clear_venus_notice(LocalNoticeSource::Images);
+            model.clear_venus_notice(LocalNoticeSource::Clipboard);
+            assert_eq!(app.status(), empty);
+        }
+        assert_eq!((attempts, reads), (usize::from(!blocked), 0));
+        let gained = ClientMessage::Focus(session::FocusEvent::Gained);
+        assert!(sent.try_iter().eq(popup.then_some(gained)));
+        assert!(queued.try_iter().map(|(a, _)| a).eq(expected));
+    }
+}
+
+#[test]
+fn workspace_answers_after_chrome_paste_or_terminal_failure() {
+    use ElementState::{Pressed, Released};
+    use KeyCode::{F6, KeyG, KeyM, KeyZ};
+    use ModifiersState as M;
+    let mut failures = Vec::new();
+    let column = "No room for another column:";
+    for (standing, code, modifiers, want) in [
+        ("lost", KeyG, M::ALT, "No agent needs attention"),
+        ("images", KeyG, M::ALT, "No agent needs attention"),
+        ("paste", KeyG, M::ALT, "No agent needs attention"),
+        ("paste", KeyZ, M::ALT | M::SHIFT, "Nothing to zoom:"),
+        ("paste", KeyM, M::CONTROL | M::ALT, column),
+    ] {
+        let mut app = shortcut_application();
+        super::install_noop_window(&mut app);
+        let (ws, queued) = WorkspaceTransport::capture();
+        app.workspace_transport = Some(ws);
+        let mut snap = super::chrome::stack_snapshot(&[&["p1"]]);
+        let _sent = if standing == "lost" {
+            snap.tabs[0].columns[0].panes[0].live = false;
+            app.handle_workspace(WorkspaceEvent::Response(WorkspaceResponse::Snapshot(snap)));
+            None
+        } else {
+            Some(super::chrome::JumpRig::attach_to(&mut app, snap))
+        };
+        match standing {
+            "lost" => assert!(app.status().contains("offline")),
+            "images" => app
+                .terminal
+                .model
+                .set_venus_notice(LocalNoticeSource::Images, "omitted"),
+            _ => {
+                assert!(shortcut_key(&mut app, F6, Pressed, false));
+                assert!(shortcut_key(&mut app, F6, Released, false));
+                assert_eq!(app.workspace_focus, WorkspaceFocus::Tabs);
+                assert!(!app.begin_paste());
+                assert!(app.status().contains("no focused terminal"));
+            }
+        }
+        if code == KeyM {
+            let window = app.window.as_mut().unwrap();
+            window.renderer.resize(PhysicalSize::new(240, 600), 1.0);
+            app.presentation.publish(app.presentation.candidate(None));
+        }
+        app.input.set_modifiers(modifiers);
+        assert!(shortcut_key(&mut app, code, Pressed, false));
+        assert!(shortcut_key(&mut app, code, Released, false));
+        if code == KeyG {
+            assert_eq!(
+                queued.try_recv().unwrap().0,
+                Outgoing::Action(WorkspaceAction::NextAttention)
+            );
+            app.handle_workspace(WorkspaceEvent::Response(WorkspaceResponse::Failure(
+                workspace::Failure {
+                    code: "no-attention".into(),
+                    detail: want.into(),
+                },
+            )));
+        }
+        assert!(app.workspace_model.notice().unwrap().starts_with(want));
+        if !app.status().starts_with(want) {
+            failures.push((standing, code, app.status()));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
 fn paste_while_scrolled_sends_one_unchanged_paste_per_gesture() {
     use ElementState::{Pressed, Released};
     use ModifiersState as M;

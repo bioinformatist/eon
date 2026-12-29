@@ -7,7 +7,7 @@
 # What failure looks like in Eon:
 #   1. Live terminals killed (rule 4): R10, R22*
 #   2. Contract drift (rule 1): R19 (also class = "contract-drift": R39)
-#   3. Companion code left behind: R02, R05, R12* (also class = "companion-code": R04, R33, R34, R37, R42, R43, R47, R48, R49, R51, R52)
+#   3. Companion code left behind: R02, R05, R12* (also class = "companion-code": R04, R33, R34, R37, R42, R43, R47, R48, R49, R51, R52, R53)
 #   4. False success: R11
 #   5. macOS portability visible in the diff: R06, R14, R16, R18* (also class = "macos-portability": R31, R36, R40, R41, R45, R46)
 #   6. Racy or load-bound tests: R15, R21*, R27*, R28* (also class = "racy-test": R20, R29, R30, R44, R50)
@@ -788,6 +788,39 @@ mechanism = [
 [[case.expect]]
 file = "eon/crates/eon-agent/src/launch.rs"
 lines = [94, 97]
+
+# REVIEW.md: Companion code left behind (deferred popup loss left Paste without a visible refusal)
+[[case]]
+id = "R53"
+kind = "fix-forward"
+commit = "2c5ef96f8a7ab0e3e0f2bb3a00e8ad97884638f7"
+# Placeholder null SHA because R53 lands with the eon-11wr7 fix.
+fixed_by = "0000000000000000000000000000000000000000"
+class = "companion-code"
+tier = "medium"
+summary = "When Orbit closes a popup before Eon answers the dismissal, Venus suppresses the expected connection loss. A person who presses Paste during that interval sees no explanation because the lost terminal discards the refusal."
+evidence = "At 2c5ef96f, venus/src/application.rs:5761-5763 defers the peer loss and :6750 returns quiet_status where the parent showed the connection loss. refuse_paste at :6647-6650 still sends the notice to the lost model, which ignores it at venus/src/model.rs:1196-1199. The eon-11wr7 regression test saw an empty status after Paste. The fix holds the refusal on the closing popup."
+mechanism = [
+    ["paste", "refuse_paste", "clipboard"],
+    ["popup", "closing_popup", "dismissal", "defer_loss", "deferred loss"],
+    ["quiet_status", "quiet", "silent", "hidden", "suppressed", "no notice", "no feedback", "drops", "discards", "ignores", "invisible"],
+]
+
+[[case.expect]]
+file = "venus/src/application.rs"
+lines = [6750, 6750]
+
+[[case.expect]]
+file = "venus/src/application.rs"
+lines = [5761, 5763]
+
+[[case.expect]]
+file = "venus/src/application.rs"
+lines = [6647, 6650]
+
+[[case.expect]]
+file = "venus/src/model.rs"
+lines = [1196, 1199]
 
 # Exact Darwin levels and legs for the whole first-parent diff.
 [[darwin]]

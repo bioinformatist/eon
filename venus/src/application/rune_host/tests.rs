@@ -3019,6 +3019,61 @@ fn clipboard_read_outcomes_map_to_bounded_paste_results() {
     }
 }
 
+thread_local! {
+    static OFFERS: RefCell<Vec<(Selection, String)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn write_text(selection: Selection, text: String, complete: impl clipboard::Complete) {
+    OFFERS.with_borrow_mut(|offers| offers.push((selection, text)));
+    complete(Outcome::Written);
+}
+
+#[test]
+fn program_write_pressure_keeps_selection_copy() {
+    use ServerMessage::{Attached, ClipboardWrite, CopiedText};
+    use TransportEvent::Server;
+    let app = &mut host(&["orbit.sock"], "stdin-ready-focus-v2", || {}).app;
+    let (send, done) = mpsc::channel();
+    app.events = EventSink(Arc::new(move |event| send.send(event).is_ok()));
+    app.handle_transport(Server(Attached));
+    let location = ClipboardLocation::Standard;
+    let program = || ClipboardWrite {
+        location,
+        text: "program".into(),
+    };
+    let copy = || CopiedText {
+        location,
+        text: "mine".into(),
+    };
+    let offers = || OFFERS.with(RefCell::take);
+    for _ in 0..8 {
+        app.handle_transport(Server(program()));
+    }
+    app.handle_transport(Server(copy()));
+    let writes = offers();
+    assert_eq!(&writes[8..], &[(Selection::Regular, "mine".into())]);
+    for _ in 1..=8 {
+        app.handle_transport(Server(copy()));
+    }
+    app.handle_transport(Server(program()));
+    assert_eq!(offers().len(), 7);
+    let mut held = done.try_iter().collect::<Vec<_>>();
+    assert_eq!(held.len(), 16);
+    app.terminal = TerminalView::new(None);
+    app.handle_transport(Server(Attached));
+    app.handle_user_event(held.pop().unwrap(), |_, _| {});
+    assert!(app.terminal.model.notice().is_none());
+    for message in [program(), copy(), copy()] {
+        app.handle_transport(Server(message));
+    }
+    assert_eq!(offers(), [(Selection::Regular, "mine".into())]);
+    app.handle_user_event(held.remove(0), |_, _| {});
+    for message in [copy(), program(), program()] {
+        app.handle_transport(Server(message));
+    }
+    assert_eq!(offers(), [(Selection::Regular, "program".into())]);
+}
+
 #[test]
 fn a_clipboard_completion_follows_the_originating_column() {
     let mut host = host(&["orbit.sock"], "stdin-ready-focus-v2", || {});
@@ -3027,10 +3082,10 @@ fn a_clipboard_completion_follows_the_originating_column() {
         .model
         .apply(ServerMessage::Attached)
         .unwrap();
-    let attachment = host.app.terminal.model.image_attachment().unwrap();
+    let id = host.app.terminal.model.image_attachment().unwrap();
     let column = std::mem::replace(&mut host.app.terminal, TerminalView::new(None));
     host.app.column_views.push(column);
-    clipboard_written(&mut host.app, attachment, NativeClipboard::Both, false);
+    clipboard_written(&mut host.app, id, Both, WriteOrigin::Selection, false);
     assert!(host.app.terminal.model.notice().is_none());
     assert!(
         host.app.column_views[0]
@@ -4252,7 +4307,7 @@ fn captured_host() -> (Host, mpsc::Receiver<ClientMessage>) {
     on_focus(&mut host, true, &mut Tx::default());
     // A full queue keeps copied text off the desktop clipboard and shows a notice instead.
     let window = host.rune_window().unwrap();
-    window.clipboard_writes.set(MAX_CLIPBOARD_WRITES);
+    window.selection_writes.set(MAX_CLIPBOARD_WRITES);
     let sent = Transport::capture_next();
     host.app.start_orbit("unused-orbit.sock".into());
     attach(&mut host);
@@ -9327,14 +9382,14 @@ fn a_zoom_refusal_outranks_copy_success_and_omitted_images_but_not_a_failed_writ
     let app = &mut host.app;
     app.terminal.model.apply(ServerMessage::Attached).unwrap();
     let attachment = app.terminal.model.image_attachment().unwrap();
-    clipboard_written(app, attachment, NativeClipboard::Standard, true);
+    clipboard_written(app, attachment, Standard, WriteOrigin::Selection, true);
     assert_eq!(app.status(), "Text copied to the native clipboard.");
     app.handle_workspace(WorkspaceEvent::Response(Response::Failure(Failure {
         code: "zoom-refused".into(),
         detail: "cannot zoom".into(),
     })));
     assert_eq!(app.status(), "Eon zoom-refused: cannot zoom");
-    clipboard_written(app, attachment, NativeClipboard::Standard, false);
+    clipboard_written(app, attachment, Standard, WriteOrigin::Selection, false);
     assert!(app.status().contains("Native clipboard write failed"));
 
     let mut host = busy_host(|| {});

@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Paste now explains why it cannot paste when keyboard focus is on the tabs or pane bar (`eon-9ddg9`).
+- Venus now explains a refused paste while a popup is closing (`eon-11wr7`).
+- You can now copy selected text even when a program has filled its clipboard write queue (`eon-8ph8p`).
 - After a failed Quit, a locked window shows the exact command to stop that window (`eon-b731d`).
 - Paste, connection, attachment and input errors now appear and are announced even while an older workspace refusal remains (`eon-jd49k`).
 - When a relative `EON_RUNTIME_DIR` prevents a terminal from starting in another directory, Eon now shows its value and asks for an absolute path (eon-8xhg1).

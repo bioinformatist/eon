@@ -153,6 +153,12 @@ enum NativeClipboard {
     Both,
 }
 
+#[derive(Clone, Copy, Debug)]
+enum WriteOrigin {
+    Selection,
+    ProgramOrLink,
+}
+
 struct OrbitRetry {
     deadline: Option<Instant>,
     next_delay: Duration,
@@ -583,7 +589,7 @@ impl SelectionGate {
 enum UserEvent {
     PasteRead(PasteResult),
 
-    RuneClipboardWritten(u64, NativeClipboard, bool),
+    RuneClipboardWritten(u64, NativeClipboard, WriteOrigin, bool),
     LinkCopied(u64, u64, bool),
     Exit,
     Present,
@@ -757,6 +763,7 @@ struct RuneWindow {
     clipboard_writes: Cell<usize>,
     #[cfg(test)]
     link_copies: RefCell<Vec<String>>,
+    selection_writes: Cell<usize>,
 
     dialog_font: RefCell<Option<crate::rune_candidate::dialog::Font>>,
 
@@ -1111,6 +1118,7 @@ struct ClosingPopup {
     // A stale acceptance leaves no ticket and waits for the next refresh, which may fail.
     ticket: Option<u64>,
     deferred_loss: bool,
+    paste_refusal: Option<(u64, String)>,
 }
 
 /// A Sessions key's opening request, then its exact reply until the next key.
@@ -5579,6 +5587,14 @@ impl Application {
             Some(WorkspaceFocus::Terminal) => return false,
             Some(_) => {}
         }
+        // Let the native paste handler report the missing terminal target.
+        if !snapshot.input_locked
+            && shortcut_is_ready(event.state, event.repeat)
+            && (code == KeyCode::Paste
+                || fixed.is_some_and(|s| s.action == NativeShortcutAction::Paste))
+        {
+            return false;
+        }
         if event.state == ElementState::Pressed {
             let hide_sidebar = WorkspaceFocus::HeadingAction(HeadingAction::HideSidebar);
             if !event.repeat
@@ -6842,6 +6858,10 @@ impl Application {
         presentation_current: bool,
         paste: impl FnOnce(&mut Self),
     ) -> bool {
+        if self.handle_shortcut_key(event) {
+            bench_trace("input_consumed", "shortcut");
+            return true;
+        }
         let key = event.physical_key;
         let (state, repeat) = (event.state, event.repeat);
         let locked = self.input_locked();
@@ -6853,9 +6873,7 @@ impl Application {
             && (key == PhysicalKey::Code(KeyCode::Paste)
                 || shortcut == Some(NativeShortcutAction::Paste));
         let copies = shortcut == Some(NativeShortcutAction::Copy);
-        if self.handle_shortcut_key(event) {
-            bench_trace("input_consumed", "shortcut");
-        } else if self.input.consumes_shortcut(key, state, repeat, pastes) {
+        if self.input.consumes_shortcut(key, state, repeat, pastes) {
             if shortcut_is_ready(state, repeat) {
                 paste(self);
             }
@@ -6920,9 +6938,16 @@ impl Application {
     }
 
     fn refuse_paste(&mut self, reason: impl std::fmt::Display) {
-        self.terminal
-            .model
-            .set_venus_notice(LocalNoticeSource::Clipboard, clipboard_paste_notice(reason));
+        let notice = clipboard_paste_notice(reason);
+        let serial = self.workspace_model.notice_serial();
+        if let Some(close) = &mut self.closing_popup
+            && close.deferred_loss
+        {
+            // The lost popup terminal can no longer accept notices.
+            close.paste_refusal = Some((serial, notice));
+        } else {
+            self.terminal.model.refuse_paste(serial, notice);
+        }
         self.refresh_client_view();
     }
 
@@ -6976,22 +7001,31 @@ impl Application {
         {
             return status;
         }
-        let defer_loss = self
+        let deferred = self
             .closing_popup
             .as_ref()
-            .is_some_and(|close| close.deferred_loss);
+            .filter(|close| close.deferred_loss);
+        let refusal = deferred.and_then(|close| close.paste_refusal.as_ref());
+        let paste = refusal
+            .map(|(serial, _)| *serial)
+            .or_else(|| self.terminal.model.paste_serial());
         let connection_failure = match self.terminal.model.connection() {
-            ConnectionState::Lost { .. } | ConnectionState::Replaced { .. } => !defer_loss,
+            ConnectionState::Lost { .. } | ConnectionState::Replaced { .. } => deferred.is_none(),
             _ => self.terminal.model.is_terminal(),
         };
         if let Some(notice) = self.workspace_model.notice()
-            && (!self.workspace_model.notice_is_refusal()
-                || (!self.terminal.model.has_failure_notice() && !connection_failure))
+            && self.workspace_model.notice_wins(
+                paste,
+                connection_failure || self.terminal.model.has_failure_notice(),
+            )
         {
             return notice.to_owned();
         }
         if let Some(notice) = status_notice(
-            self.terminal.model.notice(),
+            self.terminal
+                .model
+                .notice()
+                .or_else(|| refusal.map(|(_, text)| text.as_str())),
             links_available.then(|| self.links.notice()).flatten(),
         ) {
             return notice.to_owned();
@@ -7032,7 +7066,9 @@ impl Application {
                 "Orbit uses local-session revision {version}; Venus requires revision {}.",
                 session::VERSION
             ),
-            ConnectionState::Lost { .. } | ConnectionState::Replaced { .. } if defer_loss => {
+            ConnectionState::Lost { .. } | ConnectionState::Replaced { .. }
+                if deferred.is_some() =>
+            {
                 self.quiet_status()
             }
             ConnectionState::Lost { detail } => format!("Orbit connection lost: {detail}"),
@@ -8024,8 +8060,8 @@ impl Application {
         match event {
             UserEvent::PasteRead(result) => self.finish_paste(result),
 
-            UserEvent::RuneClipboardWritten(attachment, target, success) => {
-                rune_host::clipboard_written(self, attachment, target, success);
+            UserEvent::RuneClipboardWritten(attachment, target, origin, success) => {
+                rune_host::clipboard_written(self, attachment, target, origin, success);
             }
             UserEvent::LinkCopied(request, serial, success) => {
                 self.link_copied(request, serial, success)
@@ -8538,13 +8574,13 @@ fn write_clipboard_effect(
     effect: ClipboardEffect,
 ) {
     let clipboard = native_clipboard(&effect);
-    let text = match effect {
-        ClipboardEffect::SelectionCopy { text, .. }
-        | ClipboardEffect::TerminalWrite { text, .. } => text,
+    let (text, origin) = match effect {
+        ClipboardEffect::SelectionCopy { text, .. } => (text, WriteOrigin::Selection),
+        ClipboardEffect::TerminalWrite { text, .. } => (text, WriteOrigin::ProgramOrLink),
     };
 
     if let Some(window) = host.1.as_ref().map(|state| &state.native) {
-        window.write_clipboard(host.0, model, clipboard, text);
+        window.write_clipboard(host.0, model, clipboard, origin, text);
     }
 }
 
