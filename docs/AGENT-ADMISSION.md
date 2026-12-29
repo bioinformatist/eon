@@ -229,15 +229,19 @@ nullable window/value/reset facts. Codes are `disabled`, `role-not-allowed`,
 `command-missing`, `executable-missing`, `guard-failed`, `account-failed`,
 `excluded-root`, `cap-reached`, `cap-unreadable`, `quota-unavailable`,
 `quota-limit`, `effort-unsupported`, `add-dir-unsupported`, or
-`platform-unsupported`. No reason detail contains raw probe output. Every window has a stable key,
-duration/scope when native, remaining_percent and nullable resets_at; native
-keys are `300m` or `10080m/Fable`, with slash escaped as `%2F` and percent as
-`%25` in scopes. `*` in limits applies to all returned windows. Quota state is `fresh`, `stale`, `blocked`, `unknown`, `missing` or `error`;
+`platform-unsupported`. No reason detail contains raw probe output. Every window
+has a key, duration/scope when native, remaining_percent and nullable resets_at.
+Native keys use `DURATIONm/INDEX`. The duration is in minutes and the index
+starts at zero in the source array. For example, `300m/0` identifies a five-hour window
+in the first position. In both `limits` and `absent_windows`, a bare duration
+such as `300m` covers every native window of that duration. Listing a window
+in `absent_windows` allows it to be missing. Limits still apply when it is present.
+`*` in limits applies to all returned windows. Quota state is `fresh`, `stale`,
+`blocked`, `unknown`, `missing` or `error`;
 `last_failure` is null or `{at, reason}` with no raw reader output. Native
 failure reasons retain EON-C27 names. A custom `fresh` reading means the
 configured read-only probe succeeded now, not independent verification of the
-upstream provider or its authentication. Source windows
-are not identified by their current array index. Custom parsers keep their
+upstream provider or its authentication. Custom parsers keep their
 named keys (five_hour, seven_day, weekly, etc.).
 
 ## `[agents]` configuration and defaults

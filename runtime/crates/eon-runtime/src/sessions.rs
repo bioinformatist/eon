@@ -64,6 +64,11 @@ impl ReadyClaim {
             .parent()
             .ok_or_else(|| format!("terminal record {} has no parent", path.display()))?;
         validate_private_directory(parent)?;
+        if record_paths(parent)?.len() >= MAX_SESSIONS {
+            return Err(format!(
+                "capacity: window is limited to {MAX_SESSIONS} terminals"
+            ));
+        }
         let file =
             private_file::create(path).map_err(|error| format!("terminal Ready claim: {error}"))?;
         let metadata = file.metadata().map_err(|error| {
@@ -613,10 +618,10 @@ fn recorded_process_is_dead(identity: &LiveIdentity) -> Result<bool, String> {
     let Some(process) = platform::process(identity.process_id)? else {
         return Ok(true);
     };
-    if process.start != identity.process_start {
+    if process.start != 0 && process.start != identity.process_start {
         return Err("terminal process start differs from its Ready identity".into());
     }
-    Ok(process.ended)
+    Ok(process.start != 0 && process.ended)
 }
 
 fn remove_dead_endpoint(expected: &EndpointIdentity) -> Result<(), String> {
@@ -666,11 +671,12 @@ fn remove_dead_endpoints(identity: &LiveIdentity) -> Result<(), String> {
 pub(super) fn recover_sessions(
     runtime: &Path,
     mode: LaunchMode,
-    component_generation: &str,
+    generation: &str,
     orbit_logs: Option<&Path>,
     deadline: Instant,
 ) -> Result<(Vec<RunningSession>, bool), String> {
-    let candidates = untracked_runs(runtime, mode, component_generation, &[], deadline)?;
+    let mut scan = Scan::Defer(None);
+    let candidates = discover(runtime, mode, generation, &[], deadline, &mut scan, |_| {})?;
     // A pending tab's pair is stopped, never adopted as a pane (EON-C18); a
     // committed tab's Files carries no marker and recovers as a pane.
     let (pairs, adoptable): (Vec<_>, Vec<_>) = candidates.into_iter().partition(|candidate| {
@@ -687,7 +693,13 @@ pub(super) fn recover_sessions(
     let sessions = acquire_runs(adoptable, orbit_logs, deadline)?;
     let pairs = acquire_runs(pairs, orbit_logs, deadline)?;
     let recovered_pair = !pairs.is_empty();
+    let fixed = sessions.is_empty() && (mode == LaunchMode::Terminal || recovered_pair);
+    // These starts must claim terminal-1 even while its old host finishes exiting.
+    if fixed && let Scan::Defer(Some(object)) = scan {
+        cleanup_record(&runtime.join("orbit.sock.record"), object)?;
+    }
     for mut pair in pairs {
+        pair.reap = Reap::Startup(fixed && pair.number == 1);
         stop_managed_sessions(
             std::slice::from_mut(&mut pair),
             operation_timeout(deadline, "stale pending pair cleanup")?,
@@ -728,29 +740,33 @@ pub(super) fn recover_sessions(
 }
 
 pub(super) fn acquire_generation_sessions(
-    runtime: &Path,
+    root: &Path,
     mode: LaunchMode,
-    component_generation: &str,
+    generation: &str,
     owned: &[RunningSession],
     orbit_logs: Option<&Path>,
     deadline: Instant,
 ) -> Result<Vec<RunningSession>, String> {
-    acquire_runs(
-        untracked_runs(runtime, mode, component_generation, owned, deadline)?,
-        orbit_logs,
-        deadline,
-    )
+    let mut scan = Scan::Stop;
+    let runs = discover(root, mode, generation, owned, deadline, &mut scan, |_| {})?;
+    acquire_runs(runs, orbit_logs, deadline)
 }
 
 /// Discovers untracked runs without leasing them; listing never consents to stop.
 pub(super) fn untracked_runs(
-    runtime: &Path,
+    root: &Path,
     mode: LaunchMode,
-    component_generation: &str,
+    generation: &str,
     owned: &[RunningSession],
     deadline: Instant,
 ) -> Result<Vec<ManagedCandidate>, String> {
-    discover_untracked_runs(runtime, mode, component_generation, owned, deadline, |_| {})
+    let mut scan = Scan::Defer(None);
+    discover(root, mode, generation, owned, deadline, &mut scan, |_| {})
+}
+
+enum Scan {
+    Stop,
+    Defer(Option<ObjectIdentity>),
 }
 
 /// Reconciles an ended run's tombstone by waiting for its endpoints to go,
@@ -761,8 +777,9 @@ fn reconcile_tombstone(
     tombstone: &Tombstone,
     component_generation: &str,
     deadline: Instant,
+    scan: &mut Scan,
 ) -> Result<(), String> {
-    let (_, endpoint) =
+    let (number, endpoint) =
         validate_management_identity(&tombstone.identity, component_generation, None, false)?;
     if artifact_path(&endpoint, ".record") != record_path {
         return Err(format!(
@@ -770,11 +787,50 @@ fn reconcile_tombstone(
             record_path.display()
         ));
     }
+    let failure = |error| format!("{}: {}", tombstone.identity.session_id, wait_error(error));
     wait_endpoints_removed(&tombstone.identity, "ended terminal cleanup", deadline)
-        .map_err(wait_error)?;
-    recorded_process_is_dead(&tombstone.identity)?;
-    reap_untracked_child(&tombstone.identity, deadline).map_err(wait_error)?;
+        .map_err(failure)?;
+    if let Scan::Defer(first) = scan {
+        if !host_exit_pending(&tombstone.identity)? {
+            return cleanup_record(record_path, object);
+        }
+        if number == 1 {
+            *first = Some(object);
+        }
+        return Ok(());
+    }
+    reap_untracked_child(&tombstone.identity, deadline).map_err(failure)?;
     cleanup_record(record_path, object)
+}
+
+fn check_retained_host(path: &Path, generation: &str) -> Result<(), String> {
+    if let Some(RecordSnapshot {
+        object,
+        record: ManagementRecord::Tombstone(tombstone),
+    }) = read_management_record(path)?
+    {
+        reconcile_tombstone(
+            path,
+            object,
+            &tombstone,
+            generation,
+            Instant::now(),
+            &mut Scan::Defer(None),
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn cleanup_retained_hosts(runtime: &Path) -> Result<(), String> {
+    validate_private_directory(runtime)?;
+    let generation = runtime
+        .file_name()
+        .and_then(OsStr::to_str)
+        .ok_or("invalid lifetime directory")?;
+    for path in record_paths(runtime)? {
+        check_retained_host(&path, generation)?;
+    }
+    Ok(())
 }
 
 /// Reconciles the run from the first read if it ended during endpoint validation.
@@ -786,6 +842,7 @@ fn reconcile_if_ended(
     identity: &LiveIdentity,
     component_generation: &str,
     deadline: Instant,
+    scan: &mut Scan,
 ) -> Result<bool, String> {
     let Some(fresh) = read_management_record(record_path)? else {
         return Ok(false);
@@ -798,6 +855,7 @@ fn reconcile_if_ended(
                 &tombstone,
                 component_generation,
                 deadline,
+                scan,
             )?;
             Ok(true)
         }
@@ -812,17 +870,8 @@ fn reconcile_if_ended(
     }
 }
 
-/// As `untracked_runs`, with a hook after checking a host's liveness and before
-/// checking its endpoints.
-fn discover_untracked_runs(
-    runtime: &Path,
-    mode: LaunchMode,
-    component_generation: &str,
-    owned: &[RunningSession],
-    deadline: Instant,
-    mut before_endpoint_check: impl FnMut(&LiveIdentity),
-) -> Result<Vec<ManagedCandidate>, String> {
-    let mut paths = fs::read_dir(runtime)
+fn record_paths(runtime: &Path) -> Result<Vec<PathBuf>, String> {
+    let paths = fs::read_dir(runtime)
         .map_err(|error| {
             format!(
                 "cannot list terminal runtime {}: {error}",
@@ -847,6 +896,21 @@ fn discover_untracked_runs(
             MAX_SESSIONS + 1
         ));
     }
+    Ok(paths)
+}
+
+/// As `untracked_runs`, with a hook after checking a host's liveness and before
+/// checking its endpoints.
+fn discover(
+    runtime: &Path,
+    mode: LaunchMode,
+    component_generation: &str,
+    owned: &[RunningSession],
+    deadline: Instant,
+    scan: &mut Scan,
+    mut before_endpoint_check: impl FnMut(&LiveIdentity),
+) -> Result<Vec<ManagedCandidate>, String> {
+    let mut paths = record_paths(runtime)?;
     paths.sort_by(|left, right| {
         left.as_os_str()
             .as_bytes()
@@ -871,6 +935,7 @@ fn discover_untracked_runs(
                     &tombstone,
                     component_generation,
                     deadline,
+                    scan,
                 )?;
                 continue;
             }
@@ -898,6 +963,7 @@ fn discover_untracked_runs(
                 &identity,
                 component_generation,
                 deadline,
+                scan,
             )? {
                 continue;
             }
@@ -984,6 +1050,7 @@ impl Clock {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reap {
     Idle,
+    Startup(bool),
     Pending(Instant),
     Reported,
 }
@@ -2389,11 +2456,37 @@ impl FailedStarts {
 
     /// Refuses a start once the window's `tracked` terminals and its retained
     /// starts reach its terminal limit, so Stop's discovery reads every record.
-    pub(super) fn admit(&self, tracked: usize) -> Result<(), String> {
+    fn admit(&self, tracked: usize) -> Result<(), String> {
         let retained = self.0.len();
         (tracked + retained < MAX_SESSIONS).then_some(()).ok_or_else(|| {
             format!("capacity: the window holds {tracked} terminals and {retained} retained failed starts, its {MAX_SESSIONS}-terminal limit; command was not started")
         })
+    }
+
+    pub(super) fn prepare_claim(
+        &self,
+        socket: &Path,
+        generation: &str,
+        owned: &[RunningSession],
+    ) -> Result<(), String> {
+        self.admit(owned.len())?;
+        let runtime = socket.parent().ok_or("terminal socket has no parent")?;
+        validate_private_directory(runtime)?;
+        let paths = record_paths(runtime)?;
+        if paths.len() < MAX_SESSIONS {
+            return Ok(());
+        }
+        // A retained host may have exited while Files was open. Only the
+        // owner of a tracked run or failed start may consume its result.
+        for path in paths {
+            if owned.iter().any(|session| session.record == path)
+                || self.0.iter().any(|start| start.claim.path == path)
+            {
+                continue;
+            }
+            check_retained_host(&path, generation)?;
+        }
+        Ok(())
     }
 
     /// Whether a retained child is still unreaped; only those keep the
@@ -2951,36 +3044,57 @@ fn process_outcome(code: Option<i32>, signal: Option<i32>) -> Option<ProcessOutc
         .or_else(|| signal.map(ProcessOutcome::Signal))
 }
 
+fn host_exit_pending(identity: &LiveIdentity) -> Result<bool, String> {
+    match reap_untracked_child(identity, Instant::now()) {
+        Err(WaitError::Pending(_)) => Ok(true),
+        result => result.map(|_| false).map_err(wait_error),
+    }
+}
+
 fn reap_untracked_child(
     identity: &LiveIdentity,
     deadline: Instant,
 ) -> Result<Option<ProcessOutcome>, WaitError> {
-    if !platform::process(identity.process_id)?.is_some_and(|process| {
-        process.parent == std::process::id() && process.start == identity.process_start
-    }) {
-        return Ok(None);
-    }
     let pid = i32::try_from(identity.process_id)
         .ok()
         .and_then(rustix::process::Pid::from_raw)
         .ok_or("invalid ended terminal process identity")?;
     loop {
-        // Discovery can precede the failed-start owner's next reap.
-        // Recovered runs return ECHILD; only an exact child can be reaped.
-        match rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::NOHANG) {
-            Ok(Some((_, status))) => {
-                return Ok(process_outcome(
-                    status.exit_status(),
-                    status.terminating_signal(),
-                ));
+        let observed = platform::process(identity.process_id);
+        #[cfg(test)]
+        let observed = tests::observe(observed);
+        match observed {
+            Ok(None) => return Ok(None),
+            // A failed observation cannot prove exit.
+            Err(_) | Ok(Some(platform::Process { start: 0, .. })) => {}
+            // A child older than its supposed Ready identity cannot be a later reuse.
+            Ok(Some(p)) if p.parent == std::process::id() && p.start < identity.process_start => {
+                return Err("terminal process start differs from its Ready identity".into());
             }
-            Err(rustix::io::Errno::CHILD) => return Ok(None),
-            Err(rustix::io::Errno::INTR) => continue,
-            Err(error) => return Err(format!("cannot reap ended terminal: {error}").into()),
-            Ok(None) => {}
+            Ok(Some(p)) if p.start != identity.process_start => return Ok(None),
+            Ok(Some(p)) if p.parent != std::process::id() => {
+                if p.ended {
+                    return Ok(None);
+                }
+            }
+            // Discovery can precede the failed-start owner's next reap.
+            Ok(Some(_)) => {
+                match rustix::process::waitpid(Some(pid), rustix::process::WaitOptions::NOHANG) {
+                    Ok(Some((_, status))) => {
+                        return Ok(process_outcome(
+                            status.exit_status(),
+                            status.terminating_signal(),
+                        ));
+                    }
+                    Err(rustix::io::Errno::CHILD) => return Ok(None),
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(error) => return Err(format!("cannot reap ended terminal: {error}").into()),
+                    Ok(None) => {}
+                }
+            }
         }
-        wait_timeout(deadline, "terminal process reaping")?;
-        thread::sleep(Duration::from_millis(25));
+        let left = wait_timeout(deadline, "terminal process reaping")?;
+        thread::sleep(left.min(Duration::from_millis(25)));
     }
 }
 
@@ -3101,8 +3215,19 @@ fn wait_and_finalize_tombstone(
         }
     };
     wait_endpoints_removed(&session.identity, "terminal endpoint cleanup", deadline)?;
-    reap_child_process(session.child.as_mut(), &session.identity, deadline)?;
-    cleanup_record(&session.record, record_object)?;
+    let defer = match session.reap {
+        // Threaded lease fixtures have no separate host to reap.
+        #[cfg(test)]
+        _ if session.identity.process_id == std::process::id() => false,
+        Reap::Startup(fixed) => !fixed && host_exit_pending(&session.identity)?,
+        _ => {
+            reap_child_process(session.child.as_mut(), &session.identity, deadline)?;
+            false
+        }
+    };
+    if !defer {
+        cleanup_record(&session.record, record_object)?;
+    }
     let end = SessionEnd::Managed(reason, outcome);
     session.finished = Some(end);
     Ok(end)
@@ -3113,7 +3238,7 @@ fn probe_end(session: &mut RunningSession, mut wait: Duration) -> Result<Option<
         return Ok(Some(status));
     }
     match session.reap {
-        Reap::Idle => {
+        Reap::Idle | Reap::Startup(_) => {
             // An in-flight reply's bytes belong to its request; bytes after it are
             // unsolicited, such as the Stopped an Orbit sends when a signal stops
             // it (ORB-C12), and are discarded. Only the record says how the run
@@ -3156,7 +3281,7 @@ pub(super) fn session_finished_at(
     match probe_end(session, Duration::ZERO) {
         Ok(status) => Ok(status),
         Err(WaitError::Pending(error)) => match session.reap {
-            Reap::Idle => {
+            Reap::Idle | Reap::Startup(_) => {
                 session.reap = Reap::Pending(now + SESSION_CLEANUP_TIMEOUT);
                 Ok(None)
             }
@@ -3421,6 +3546,18 @@ pub(crate) mod tests {
 
     thread_local! {
         static WAIT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
+        pub(crate) static UNREADABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(crate) static ON_OBSERVE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn observe<T>(observed: Result<T, String>) -> Result<T, String> {
+        if let Some(hook) = ON_OBSERVE.take() {
+            hook();
+        }
+        if UNREADABLE.get() {
+            return Err("injected process observation failure".into());
+        }
+        observed
     }
 
     pub(super) fn waiting_for_request() {
@@ -3506,7 +3643,7 @@ pub(crate) mod tests {
 
     const TEST_GENERATION: &str = "g1-00000000000000000000000000000001";
 
-    struct LiveHost {
+    pub(crate) struct LiveHost {
         listener: UnixListener,
         identity: LiveIdentity,
         endpoint: PathBuf,
@@ -4214,12 +4351,13 @@ pub(crate) mod tests {
         ) -> Result<Vec<super::ManagedCandidate>, String> {
             let root = self.root.clone();
             let mut checks = 0;
-            let result = super::discover_untracked_runs(
+            let result = super::discover(
                 &root,
                 super::LaunchMode::Workspace,
                 "g1-00000000000000000000000000000001",
                 &[],
                 Instant::now() + timeout,
+                &mut super::Scan::Defer(None),
                 |identity| {
                     checks += 1;
                     assert_eq!(identity, &self.identity);
@@ -4338,6 +4476,250 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn recovered_stop_keeps_the_record_until_the_host_exits() {
+        let root = TempDir::private();
+        let (mut session, _peer, mut end) =
+            tombstoned_session(&root, 1, TerminationReason::ExplicitStop);
+        fs::remove_file(&session.record).unwrap();
+        let (parent, host) = paused_host(&root);
+        session.record = host.record;
+        session.identity = host.identity;
+        end.identity = session.identity.clone();
+        let finish = |session: &mut RunningSession| {
+            super::wait_and_finalize_tombstone(
+                session,
+                Some(end.reason),
+                Some(&end),
+                Instant::now(),
+            )
+        };
+        let result = finish(&mut session);
+        let pending = session.record.exists() && !session.is_finished();
+        release_host(parent);
+        assert!(matches!(result, Err(super::WaitError::Pending(detail))
+            if detail == "terminal process reaping exceeded its deadline"));
+        assert!(pending);
+        assert!(finish(&mut session).is_ok());
+        assert!(session.stopped() && !session.record.exists());
+    }
+
+    // The parent owns and reaps the host. The host cannot exit until we close stdin.
+    pub(crate) fn paused_host(root: &Path) -> (ChildGuard, LiveHost) {
+        use std::io::{BufRead, BufReader};
+        let mut parent = ChildGuard::new(
+            Command::new("sh")
+                .current_dir(root)
+                .args([
+                    "-c",
+                    r#"
+                    exec 3<&0
+                    sh -c '
+                        echo $$
+                        read -r ready || exit 1
+                        rm orbit.sock orbit.sock.management || exit 1
+                        echo removed
+                        read -r done || exit 0
+                    ' <&3 &
+                    wait "$!"
+                "#,
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut lines = BufReader::new(parent.stdout.take().unwrap()).lines();
+        let pid = lines.next().unwrap().unwrap().parse().unwrap();
+        let (_listener, host) = bind_live_run(root, 1, "run-paused", pid);
+        let record = ManagementRecord::Tombstone(Tombstone {
+            identity: host.identity.clone(),
+            reason: TerminationReason::ExplicitStop,
+            outcome: ProcessOutcome::ExitCode(0),
+        });
+        fs::write(&host.record, management::encode_record(&record).unwrap()).unwrap();
+        writeln!(parent.stdin.as_mut().unwrap(), "ready").unwrap();
+        assert_eq!(lines.next().unwrap().unwrap(), "removed");
+        (parent, host)
+    }
+
+    pub(crate) fn release_host(mut parent: ChildGuard) {
+        drop(parent.stdin.take());
+        assert!(parent.wait().unwrap().success());
+    }
+
+    #[test]
+    fn workspace_recovery_leaves_a_live_host_for_the_next_generation_stop() {
+        use super::LaunchMode::{Terminal, Workspace};
+        for mode in [Terminal, Workspace] {
+            let root = TempDir::private();
+            let (parent, host) = paused_host(&root);
+            let deadline = Instant::now() + HANG;
+            let (sessions, pair) =
+                super::recover_sessions(&root, mode, TEST_GENERATION, None, deadline).unwrap();
+            assert!(sessions.is_empty() && !pair);
+            if mode == Terminal {
+                let claim = super::ReadyClaim::create(&host.record).unwrap();
+                claim.remove_empty().unwrap();
+                release_host(parent);
+                continue;
+            }
+            let g = TEST_GENERATION;
+            let stop = |t| super::acquire_generation_sessions(&root, mode, g, &sessions, None, t);
+            let error = stop(Instant::now() + Duration::from_secs(1)).err().unwrap();
+            assert!(error.contains("process reaping exceeded"), "{error}");
+            let retained = host.record.exists();
+            release_host(parent);
+            assert!(retained);
+            let runs = stop(deadline).unwrap();
+            assert!(runs.is_empty() && !host.record.exists());
+        }
+    }
+
+    pub(crate) fn retained_hosts(root: &Path, count: usize) -> ChildGuard {
+        use std::io::{BufRead, BufReader};
+        // Each reader is a non-child. Closing the one pipe releases them all.
+        let mut parent = ChildGuard::new(
+            Command::new("sh")
+                .args([
+                    "-c",
+                    r#"
+                    exec 3<&0
+                    while [ "$1" -gt 0 ]; do
+                        read -r done <&3 &
+                        echo $!
+                        set -- "$(($1 - 1))"
+                    done
+                    wait
+                "#,
+                    "sh",
+                    &count.to_string(),
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let mut lines = BufReader::new(parent.stdout.take().unwrap()).lines();
+        for n in 1..=count {
+            let pid = lines.next().unwrap().unwrap().parse().unwrap();
+            let (_, host) = bind_live_run(root, n, &format!("run-{n}"), pid);
+            host.stop_explicitly();
+        }
+        parent
+    }
+
+    pub(crate) fn held_records(root: &Path, count: usize) -> ChildGuard {
+        let (parent, host) = paused_host(root);
+        for n in 2..=count {
+            let (_, run) = bind_live_run(root, n, &format!("run-{n}"), host.identity.process_id);
+            run.stop_explicitly();
+        }
+        parent
+    }
+
+    pub(crate) fn reuse_first_pid(root: &Path) {
+        let path = root.join("orbit.sock.record");
+        let mut snapshot = super::read_management_record(&path).unwrap().unwrap();
+        let ManagementRecord::Tombstone(tombstone) = &mut snapshot.record else {
+            unreachable!()
+        };
+        tombstone.identity.process_start -= 1;
+        fs::write(path, management::encode_record(&snapshot.record).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn unreadable_or_reused_host_during_recovery() {
+        let root = TempDir::private();
+        let (parent, mut host) = paused_host(&root);
+        let mode = super::LaunchMode::Workspace;
+        let until = Instant::now() + HANG;
+        let g = TEST_GENERATION;
+        let recover = || super::recover_sessions(&root, mode, g, None, until);
+        let stop = |t| super::acquire_generation_sessions(&root, mode, g, &[], None, t);
+        UNREADABLE.set(true);
+        let result = recover();
+        let error = stop(Instant::now() + Duration::from_secs(1)).err().unwrap();
+        UNREADABLE.set(false);
+        assert!(error.contains("process reaping exceeded"), "{error}");
+        assert!(result.is_ok() && host.record.exists());
+        host.identity.process_start -= 1;
+        let bytes = management::encode_record(&tombstone_of(&host.identity)).unwrap();
+        fs::write(&host.record, &bytes).unwrap();
+        recover().unwrap();
+        assert!(!host.record.exists());
+        fs::write(&host.record, bytes).unwrap();
+        fs::set_permissions(&host.record, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(stop(until).unwrap().is_empty() && !host.record.exists());
+        release_host(parent);
+    }
+
+    #[test]
+    fn stop_names_the_retained_terminal() {
+        let root = TempDir::private();
+        let (parent, _) = paused_host(&root);
+        let (m, g) = (super::LaunchMode::Workspace, TEST_GENERATION);
+        let until = Instant::now() + Duration::from_secs(1);
+        let stop = super::acquire_generation_sessions(&root, m, g, &[], None, until);
+        release_host(parent);
+        let error = stop.err().unwrap();
+        assert_eq!(
+            error,
+            "terminal-1: terminal process reaping exceeded its deadline"
+        );
+    }
+
+    #[test]
+    fn pending_pair_host() {
+        use management::{ClientMessage as C, ServerMessage as S};
+        let Some(root) = std::env::var_os("EON_TEST_PAIR_HOST") else {
+            return;
+        };
+        let (_socket, host) = bind_live_run(Path::new(&root), 2, "run-pair", std::process::id());
+        super::mark_pending_pair(&host.endpoint).unwrap();
+        println!("pair ready");
+        let (mut stream, _) = host.listener.accept().unwrap();
+        assert!(matches!(read_request(&mut stream), C::Acquire { .. }));
+        send_message(&mut stream, S::Lease(host.identity.clone()));
+        assert_eq!(read_request(&mut stream), C::Stop);
+        send_message(&mut stream, S::Stopped(host.stop_explicitly()));
+        drop(stream);
+        assert_eq!(io::stdin().read(&mut [0]).unwrap(), 0);
+    }
+
+    #[test]
+    fn pending_pair_defers_only_an_unconfirmed_exit() {
+        for state in ["reused", "unreadable", "alive", "gone"] {
+            let root = TempDir::private();
+            let (mut session, _peer, mut end) =
+                tombstoned_session(&root, 1, TerminationReason::ExplicitStop);
+            let (parent, host) = paused_host(&root);
+            session.record = host.record;
+            session.identity = host.identity;
+            session.reap = super::Reap::Startup(false);
+            if state == "reused" {
+                session.identity.process_start -= 1;
+            }
+            end.identity = session.identity.clone();
+            let record = ManagementRecord::Tombstone(end);
+            fs::write(&session.record, management::encode_record(&record).unwrap()).unwrap();
+            let mut parent = Some(parent);
+            if state == "gone" {
+                release_host(parent.take().unwrap());
+            }
+            UNREADABLE.set(state == "unreadable");
+            let result =
+                super::wait_and_finalize_tombstone(&mut session, None, None, Instant::now());
+            UNREADABLE.set(false);
+            if let Some(parent) = parent {
+                release_host(parent);
+            }
+            assert!(result.is_ok());
+            let retained = matches!(state, "alive" | "unreadable");
+            assert_eq!(session.record.exists(), retained);
+        }
+    }
+
+    #[test]
     fn discovery_reconciles_a_host_that_exits_in_order_before_its_endpoint_check() {
         for own_child in [true, false] {
             let mut host = untracked_host(own_child);
@@ -4350,7 +4732,7 @@ pub(crate) mod tests {
                 }
             });
             assert!(result.unwrap().is_empty());
-            assert!(!host.record.exists());
+            assert_eq!(host.record.exists(), !own_child);
             if own_child {
                 assert!(
                     crate::platform::process(host.identity.process_id)
@@ -4437,12 +4819,13 @@ pub(crate) mod tests {
             let mut older = management::encode_record(&record).unwrap();
             older[4..6].copy_from_slice(&10u16.to_le_bytes());
             fs::write(&host.record, &older).unwrap();
-            let error = super::discover_untracked_runs(
+            let error = super::discover(
                 &host.root,
                 super::LaunchMode::Workspace,
                 "g1-00000000000000000000000000000001",
                 &[],
                 Instant::now() + Duration::from_secs(5),
+                &mut super::Scan::Defer(None),
                 |_| panic!("a v10 record reached its endpoint check"),
             )
             .err()
@@ -5457,9 +5840,15 @@ pub(crate) mod tests {
     fn untracked_count(root: &Path) -> Result<usize, String> {
         let g = "g1-00000000000000000000000000000001";
         let t = Instant::now() + SESSION_CLEANUP_TIMEOUT;
-        super::discover_untracked_runs(root, super::LaunchMode::Workspace, g, &[], t, |_| {
-            panic!("unpublished start reached endpoint check")
-        })
+        super::discover(
+            root,
+            super::LaunchMode::Workspace,
+            g,
+            &[],
+            t,
+            &mut super::Scan::Defer(None),
+            |_| panic!("unpublished start reached endpoint check"),
+        )
         .map(|runs| runs.len())
     }
 

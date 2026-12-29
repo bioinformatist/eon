@@ -1372,6 +1372,10 @@ struct GenerationCleanup<'a> {
 
 impl Drop for GenerationCleanup<'_> {
     fn drop(&mut self) {
+        // A pending Files host can outlive recovery and exit without another Stop.
+        if let Err(error) = sessions::cleanup_retained_hosts(self.runtime) {
+            self.log.note(&error);
+        }
         if let Err(error) = cleanup_metadata(self.runtime) {
             self.log.note(&error);
         }
@@ -1583,6 +1587,7 @@ fn supervise(
         };
         let (registration, shutdown_reply) = await_initial_registration(
             &control_listener,
+            runtime,
             registry_worker
                 .as_mut()
                 .ok_or("session registry worker is unavailable")?,
@@ -1734,6 +1739,9 @@ fn supervise(
     };
     let initialized = (|| {
         if sessions.is_empty() && (mode == LaunchMode::Terminal || recovered_pair) {
+            failed_starts
+                .prepare_claim(&initial_endpoint, generation, &sessions)
+                .map_err(&startup_error)?;
             sessions.push(
                 start_orbit(
                     inputs,
@@ -2107,9 +2115,11 @@ fn service(
 
 fn await_initial_registration(
     listener: &ControlListener,
+    runtime: &Path,
     worker: &mut session_registry::Worker,
     starting: &Runtime,
 ) -> Result<(Option<Registration>, Option<ShutdownReply>), String> {
+    let mut stopping = false;
     loop {
         let accepted = listener.accept(|incoming, _peer| {
             // No Venus runs yet, so every client is the owner, admitted before
@@ -2133,13 +2143,18 @@ fn await_initial_registration(
                 };
             }
             match incoming {
-                Incoming::Stop(target) if target == starting.generation => Dispatched::Stop(
-                    eon_workspace_protocol::stop::Reply::Stopped {
-                        generation: target,
-                        terminals: Vec::new(),
-                    },
-                    true,
-                ),
+                Incoming::Stop(target) if target == starting.generation => {
+                    stopping = true;
+                    let mode = LaunchMode::Workspace;
+                    let until = Instant::now() + SESSION_CLEANUP_TIMEOUT;
+                    let runs =
+                        acquire_generation_sessions(runtime, mode, &target, &[], None, until);
+                    let result = runs.and_then(|mut runs| {
+                        let left = until.saturating_duration_since(Instant::now());
+                        stop_managed_sessions(&mut runs, left)
+                    });
+                    stop_reply(&target, result)
+                }
                 Incoming::Stop(_) => Dispatched::Stop(
                     stop_failure(failure(
                         "generation-mismatch",
@@ -2169,7 +2184,7 @@ fn await_initial_registration(
         if let Accepted::Shutdown(reply) = accepted {
             return Ok((None, Some(reply)));
         }
-        if let Some(result) = worker.poll() {
+        if !stopping && let Some(result) = worker.poll() {
             return result.map(|r| (r, None)).map_err(|e| e.to_string());
         }
         thread::sleep(Duration::from_millis(25));
@@ -3990,7 +4005,7 @@ fn apply_session_operation(
             });
         }
     };
-    failed_starts.admit(sessions.len())?;
+    failed_starts.prepare_claim(&session.endpoint, component_generation, sessions)?;
     let mut pending = false;
     let mut quick_start = None;
     let initial_pane =
@@ -4798,6 +4813,10 @@ fn stop_window(
         return Dispatched::Stop(stop_failure(error), false);
     }
     let result = stop_generation_sessions(state, runtime, launch_mode(state));
+    stop_reply(generation, result)
+}
+
+fn stop_reply(generation: &str, result: Result<Vec<String>, String>) -> Dispatched {
     let shutdown = result.is_ok();
     let reply = match result {
         Ok(terminals) => eon_workspace_protocol::stop::Reply::Stopped {
@@ -8555,6 +8574,15 @@ mod tests {
 
     #[test]
     fn c38_fresh_start_services_lifecycle_and_stop_before_registration_finishes() {
+        stop_during_initial_registration(false);
+    }
+
+    #[test]
+    fn c38_registration_completing_during_failed_stop_requires_retry() {
+        stop_during_initial_registration(true);
+    }
+
+    fn stop_during_initial_registration(complete_during_stop: bool) {
         use crate::{
             control,
             session_registry::{Fault, Operation, Registry, Worker},
@@ -8573,17 +8601,28 @@ mod tests {
         let starting = fixture_runtime(&inputs, generation, false);
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let log = super::DiagnosticLog::open_in(Ok(root.join("logs")), generation, "eon");
+        let runtime = root.to_path_buf();
+        let completing = registry.clone();
         let supervisor = std::thread::spawn(move || {
-            control::tests::hold_after_stop_reply(release_rx);
+            if complete_during_stop {
+                sessions::tests::ON_OBSERVE.set(Some(Box::new(move || {
+                    fs::write(registry_root.join(".tmp-test-release"), b"release").unwrap();
+                    wait_until("registration during Stop", Duration::from_secs(3), || {
+                        completing.list().is_ok_and(|list| list.len() == 2)
+                    });
+                })));
+            }
             let pump = listener.start_pump(log);
-            let (reg, r) = super::await_initial_registration(&listener, &mut worker, &starting)?;
+            let (reg, r) =
+                super::await_initial_registration(&listener, &runtime, &mut worker, &starting)?;
+            control::tests::hold_after_stop_reply(release_rx);
             control::ShutdownReply::finish((pump, listener), r);
             Ok::<_, String>(reg)
         });
         let deadline = Instant::now() + Duration::from_secs(5);
         let left = deadline.saturating_duration_since(Instant::now());
         wait_until("registration did not wait", left, || {
-            registry_root.join(".tmp-test-waiting").exists()
+            root.join("registry/.tmp-test-waiting").exists()
         });
         let control::ControlResponse::Lifecycle(
             eon_workspace_protocol::v52::LifecycleResponse::Runtime(status),
@@ -8602,8 +8641,26 @@ mod tests {
             control::EndpointFailureKind::Starting,
             "a competing launch must retry the still-starting supervisor"
         );
+        let stop = || control::send_stop_on(UnixStream::connect(&socket).unwrap(), generation);
+        if complete_during_stop {
+            let (parent, _host) = sessions::tests::paused_host(&root);
+            let first = stop().unwrap();
+            assert!(root.join("orbit.sock.record").exists());
+            sessions::tests::release_host(parent);
+            assert!(matches!(
+                first, eon_workspace_protocol::stop::Reply::Failure { code, detail }
+                    if code == "stop-failed" && detail.contains("terminal process reaping exceeded")
+            ));
+            assert_eq!(registry.list().unwrap().len(), 2);
+            assert!(matches!(
+                control::send_action(&socket, Action::Workspace(WorkspaceAction::InspectRuntime)),
+                Ok(control::ControlResponse::Lifecycle(
+                    eon_workspace_protocol::v52::LifecycleResponse::Runtime(status)
+                )) if !status.attach.available && status.sessions.is_empty()
+            ));
+        }
         assert!(matches!(
-            control::send_stop_on(UnixStream::connect(&socket).unwrap(), generation).unwrap(),
+            stop().unwrap(),
             eon_workspace_protocol::stop::Reply::Stopped { .. }
         ));
         let probe = (!socket.exists()).then(|| control::probe_generation_runtime(&socket));
@@ -8616,12 +8673,15 @@ mod tests {
             control::EndpointFailureKind::Dead
         );
         assert_eq!(supervisor.join().unwrap().unwrap(), None);
-        fs::write(registry_root.join(".tmp-test-release"), b"release").unwrap();
-        while registry.list().is_err() {
-            assert!(Instant::now() < deadline);
-            std::thread::sleep(Duration::from_millis(1));
+        if !complete_during_stop {
+            fs::write(root.join("registry/.tmp-test-release"), b"release").unwrap();
+            wait_until(
+                "registration after shutdown",
+                deadline.saturating_duration_since(Instant::now()),
+                || registry.list().is_ok(),
+            );
+            assert_eq!(registry.list().unwrap().len(), 2);
         }
-        assert_eq!(registry.list().unwrap().len(), 2);
         assert!(!root.join("orbit.sock.record").exists());
     }
 
@@ -12826,6 +12886,150 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
         }
     }
 
+    #[test]
+    fn pick_after_recovery_reclaims_hosts_that_exited_while_files_was_open() {
+        pick_after_recovery(255, "gone", true);
+    }
+
+    #[test]
+    fn capacity_keeps_unconfirmed_records_and_reclaims_reused_pids() {
+        for (count, state) in [
+            (256, "alive"),
+            (255, "alive"),
+            (256, "unreadable"),
+            (255, "unreadable"),
+            (256, "reused"),
+            (255, "reused"),
+        ] {
+            pick_after_recovery(count, state, true);
+        }
+        for state in ["alive", "unreadable", "gone", "reused"] {
+            pick_after_recovery(256, state, false);
+        }
+    }
+
+    fn pick_after_recovery(count: usize, state: &str, files: bool) {
+        use sessions::tests::{
+            OrbitSessions, UNREADABLE, held_records, release_host, retained_hosts,
+        };
+        let root = TempDir::private();
+        let mut parent = Some(if state == "gone" && files {
+            retained_hosts(&root, count)
+        } else {
+            held_records(&root, count)
+        });
+        let generation = ADMISSION_GENERATION;
+        let (recovered, pair) = sessions::recover_sessions(
+            &root,
+            LaunchMode::Workspace,
+            generation,
+            None,
+            Instant::now() + SESSION_CLEANUP_TIMEOUT,
+        )
+        .unwrap();
+        assert!(recovered.is_empty() && !pair);
+        if state == "reused" && count == 256 {
+            sessions::tests::reuse_first_pid(&root);
+        }
+        UNREADABLE.set(state == "unreadable");
+        let mut inputs = crate::fixtures::inputs();
+        inputs.orbit = std::env::var_os("ORBIT_BIN").unwrap().into();
+        inputs.defaults.shell.command = vec!["cat".into()];
+        let log = DiagnosticLog::open_in(Ok(root.join("logs")), generation, "eon");
+        let mut owned = OrbitSessions::default();
+        let mut operate = |op| {
+            apply_session_operation(
+                &inputs,
+                &root,
+                &log,
+                generation,
+                &mut owned.sessions,
+                &mut sessions::FailedStarts::default(),
+                &mut Default::default(),
+                &mut Default::default(),
+                &mut Sockets::default(),
+                op,
+                PairStart::Later,
+                None,
+            )
+        };
+        if !files && state == "gone" {
+            release_host(parent.take().unwrap());
+        }
+        let registry = crate::session_registry::Registry::in_test_directory(root.join("registry"));
+        let registration = registry.create(None).unwrap();
+        let opened = WorkspaceSet::registered_pending(
+            Some(registry),
+            registration,
+            crate::workspace::IdAllocator::new(root.clone(), 0).unwrap(),
+            root.clone(),
+            Some(root.clone()),
+            inputs.defaults.popups.clone(),
+            files,
+            |_, _| {
+                Ok(crate::managed_environment::PreparedCommand {
+                    argv: vec!["cat".into()],
+                    listener: None,
+                })
+            },
+            &mut operate,
+        );
+        let full = matches!(state, "alive" | "unreadable");
+        if count == 256 && full {
+            UNREADABLE.set(false);
+            release_host(parent.unwrap());
+            assert!(opened.err().unwrap().contains("capacity"));
+            assert!(owned.sessions.is_empty());
+            return;
+        }
+        let (mut workspace, unpaired) = opened.unwrap();
+        assert!(unpaired.is_none());
+        if !files {
+            if let Some(parent) = parent {
+                release_host(parent);
+            }
+            assert_eq!(workspace.pane_sessions().len(), 1);
+            assert_eq!(owned.sessions.len(), 1);
+            return;
+        }
+        assert!(workspace.initial_tab_pending());
+        if state == "gone" || count == 256 {
+            release_host(parent.take().unwrap());
+        } else if state == "reused" {
+            sessions::tests::reuse_first_pid(&root);
+        }
+        let pick = Action::Workspace(WorkspaceAction::SetTabDirectory {
+            tab: "t1".into(),
+            directory: root.as_os_str().as_encoded_bytes().to_vec(),
+        });
+        let result = workspace.dispatch("pick", None, pick, |_, _| unreachable!(), operate);
+        UNREADABLE.set(false);
+        if let Some(parent) = parent {
+            release_host(parent);
+        }
+        let old = if full {
+            assert!(result.unwrap_err().detail.contains("capacity"));
+            assert!(workspace.initial_tab_pending());
+            assert_eq!(owned.sessions.len(), 1);
+            assert!(sessions::pending_pair_marker(&owned.sessions[0].endpoint).exists());
+            count
+        } else {
+            result.unwrap();
+            assert_eq!(owned.sessions.len(), 2);
+            if state == "reused" && count == 255 {
+                count - 1
+            } else {
+                0
+            }
+        };
+        let records = fs::read_dir(&root)
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.path().extension().is_some_and(|ext| ext == "record"))
+            .count();
+        assert_eq!(records, old + owned.sessions.len());
+    }
+
     /// A fresh window whose pending tab's Files picker is a real Orbit run,
     /// and inputs that start real Orbit runs.
     fn pending_window(root: &Path, pair_root: &Path) -> (SupervisorState, crate::Inputs) {
@@ -15252,6 +15456,63 @@ rows = 30
             }),
             "{supervisor_log}"
         );
+    }
+
+    #[test]
+    fn natural_end_rechecks_pending_pair() {
+        use orbit_protocol::management::{self as mg, TerminationReason::NaturalExit};
+        use std::io::{BufRead, BufReader};
+        use std::process::Stdio;
+        for held in [true, false] {
+            let root = TempDir::private();
+            let (m, g) = (LaunchMode::Workspace, ADMISSION_GENERATION);
+            let rt = root.join("g").join(g);
+            super::prepare_runtime(&rt).unwrap();
+            let lock = super::lock_supervisor_lifecycle(&root.join("l")).unwrap();
+            // The shell owns and reaps the recovered host. EOF releases it after Stop.
+            let host = "sessions::tests::pending_pair_host";
+            let mut parent = ChildGuard::new(
+                Command::new("sh")
+                    .args(["-c", r#"exec 3<&0; "$@" <&3 & wait "$!""#, "sh"])
+                    .arg(std::env::current_exe().unwrap())
+                    .args(["--exact", host, "--nocapture"])
+                    .env("EON_TEST_PAIR_HOST", &rt)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .spawn()
+                    .unwrap(),
+            );
+            let mut lines = BufReader::new(parent.stdout.take().unwrap()).lines();
+            assert!(lines.any(|line| line.unwrap().ends_with("pair ready")));
+            let until = Instant::now() + crate::test_support::HANG;
+            let (runs, pair) = sessions::recover_sessions(&rt, m, g, None, until).unwrap();
+            let record = rt.join("terminal-2.sock.record");
+            assert!(runs.is_empty() && pair && record.exists());
+            let ctrl = crate::control::ControlListener::bind(&rt.join("eon.sock")).unwrap();
+            let (session, peer, mut end) = sessions::tests::tombstoned_session(&rt, 1, NaturalExit);
+            let state = admission_state(&root, None, vec![session]);
+            let (log, inputs) = (state.log.clone(), crate::fixtures::inputs());
+            let cleanup = super::GenerationCleanup {
+                runtime: &rt,
+                log: &log,
+                file: None,
+            };
+            if !held {
+                assert!(parent.wait().unwrap().success());
+            }
+            end.outcome = mg::ProcessOutcome::ExitCode(23);
+            let bytes = mg::encode_record(&mg::Record::Tombstone(end)).unwrap();
+            fs::write(sessions::tests::record(&state.sessions[0]), bytes).unwrap();
+            drop(peer);
+            let status = super::service(
+                &inputs, &root, &lock, &root, &rt, g, m, &log, state, ctrl, None, None, None,
+            )
+            .unwrap();
+            drop(cleanup);
+            sessions::tests::release_host(parent);
+            assert_eq!(status, 23);
+            assert_eq!((rt.exists(), record.exists()), (held, held));
+        }
     }
 
     #[test]
