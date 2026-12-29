@@ -32,21 +32,24 @@ const PROTOCOL: u8 = 1;
 /// A usage or fixture error: this program, not the request, is wrong.
 const USAGE: u8 = 2;
 
-const SWITCHES: [&str; 7] = [
+const SWITCHES: [&str; 8] = [
     "--disable",
     "--fail",
     "--location",
     "--silent",
+    "--progress-bar",
     "--show-error",
     "--globoff",
     "--tlsv1.2",
 ];
-const VALUED: [&str; 11] = [
+const VALUED: [&str; 13] = [
     "--proto",
     "--proto-redir",
     "--max-redirs",
     "--connect-timeout",
     "--max-time",
+    "--speed-limit",
+    "--speed-time",
     "--max-filesize",
     "--header",
     "--user-agent",
@@ -103,6 +106,11 @@ fn parse(args: &[String]) -> Result<Request, Exit> {
                         .parse()
                         .map_err(|_| usage(format!("--max-filesize {value}")))?,
                 );
+            }
+            "--speed-limit" | "--speed-time" | "--connect-timeout" | "--max-redirs"
+                if value.parse::<u64>().is_err() || value.starts_with('+') =>
+            {
+                return Err(usage(format!("{arg} {value}")));
             }
             "--write-out" if value != STATUS_LINE => {
                 return Err(usage(format!("--write-out {value:?} is unsupported")));
@@ -299,12 +307,11 @@ mod tests {
     }
 
     /// `eon-install`'s argv (installer/src/main.rs, `download`).
-    fn installer_args<'a>(url: &'a str, output: &'a str) -> Vec<&'a str> {
-        vec![
+    fn installer_args<'a>(url: &'a str, output: &'a str, extra: &[&'a str]) -> Vec<&'a str> {
+        let mut args = vec![
             "--disable",
             "--fail",
             "--location",
-            "--silent",
             "--show-error",
             "--globoff",
             "--proto",
@@ -314,15 +321,15 @@ mod tests {
             "--tlsv1.2",
             "--connect-timeout",
             "15",
-            "--max-time",
-            "900",
             "--max-redirs",
             "5",
             "--output",
             output,
             "--url",
             url,
-        ]
+        ];
+        args.extend_from_slice(extra);
+        args
     }
 
     #[test]
@@ -353,11 +360,21 @@ mod tests {
         let net = Net::new("installer");
         let output = net.0.join("downloaded");
         let output = output.to_str().unwrap();
-        let (result, out) = net.run(&installer_args(SUMS, output));
-        assert_eq!((result, out), (Ok(()), Vec::new()));
-        assert_eq!(fs::read_to_string(output).unwrap(), "abc  eon.tar.zst\n");
-        fs::remove_file(output).unwrap();
-        let (result, _) = net.run(&installer_args(&format!("{SUMS}.sig"), output));
+        let meta = ["--silent", "--max-time", "900"];
+        let archive = [
+            "--progress-bar",
+            "--speed-limit",
+            "1024",
+            "--speed-time",
+            "60",
+        ];
+        for extra in [meta.as_slice(), archive.as_slice()] {
+            let (result, out) = net.run(&installer_args(SUMS, output, extra));
+            assert_eq!((result, out), (Ok(()), Vec::new()));
+            assert_eq!(fs::read_to_string(output).unwrap(), "abc  eon.tar.zst\n");
+            fs::remove_file(output).unwrap();
+        }
+        let (result, _) = net.run(&installer_args(&format!("{SUMS}.sig"), output, &meta));
         assert_eq!(result.unwrap_err().0, HTTP_ERROR);
         assert!(!Path::new(output).exists());
     }
@@ -370,6 +387,10 @@ mod tests {
         for bad in [
             vec!["-q", SUMS],
             vec!["--insecure", SUMS],
+            vec!["--limit-rate", "1k", SUMS],
+            vec!["--speed-limit"],
+            vec!["--speed-time", "--limit-rate", "--url", SUMS],
+            vec!["--speed-limit", "fast", "--url", SUMS],
             vec!["--proto", "=http", SUMS],
             vec!["--write-out", "%{http_code}", SUMS],
             vec![SUMS, SUMS],

@@ -174,15 +174,18 @@ fn install_checks_the_host_before_fetching_and_reuses_a_signed_version() {
         &root.join("curl"),
         r#"
         [ "$2" = --version ] && exit 0
-        for arg; do [ "$last" = --output ] && out=$arg; last=$arg; done
+        for arg; do [ "$last" = --output ] && out=$arg; [ "$arg" = --progress-bar ] && printf '###\n' >&2; last=$arg; done
         echo "${last##*/}" >> requests
+        echo "${last##*/}|$*" >> curl-args
         [ -f full ] && exit 23
+        [ -f stall ] && [ "${last##*/}" = "eon-0.2.1-x86_64-linux.tar.zst" ] && { echo "curl: (28) Operation too slow" >&2; exit 28; }
         cat "${last##*/}" > "$out"
     "#,
     );
     let mut wrong = Vec::new();
     let mut check = |code, text: &str, expected: &str| {
         fs::write(&requests, "").unwrap();
+        fs::write(root.join("curl-args"), "").unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_eon-install"))
             .current_dir(root)
             .env("PATH", root)
@@ -197,6 +200,7 @@ fn install_checks_the_host_before_fetching_and_reuses_a_signed_version() {
         let err = String::from_utf8(output.stderr).unwrap();
         if output.status.code() != Some(code)
             || !err.contains(text)
+            || err.contains("###")
             || got != expected
             || (code == 11 && !err.contains("rollback"))
         {
@@ -274,6 +278,19 @@ fn install_checks_the_host_before_fetching_and_reuses_a_signed_version() {
     let sums = "SHA256SUMS\nSHA256SUMS.sig\n";
     let retained = root.join("retained");
     fs::rename(&target, &retained).unwrap();
+    fs::write(root.join("stall"), "").unwrap();
+    check(13, "Operation too slow", &format!("{sums}{archive}\n"));
+    for line in fs::read_to_string(root.join("curl-args")).unwrap().lines() {
+        let is_archive = line.starts_with(archive);
+        assert_eq!(line.contains("--max-time 900"), !is_archive, "{line}");
+        assert_eq!(
+            line.contains("--speed-limit 1024 --speed-time 60"),
+            is_archive,
+            "{line}"
+        );
+        assert!(line.contains("--silent --show-error"), "{line}");
+    }
+    fs::remove_file(root.join("stall")).unwrap();
     check(10, "", &format!("{sums}{archive}\n"));
     assert_eq!(fs::read_link(&current).unwrap(), selected);
     fs::rename(retained, &target).unwrap();

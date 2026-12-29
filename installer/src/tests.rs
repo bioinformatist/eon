@@ -457,24 +457,36 @@ fn only_the_user_and_root_may_own_the_signer_record() {
 
 #[test]
 fn curl_argv_enforces_the_shared_https_policy() {
-    let command = download_command(
-        "https://proof.invalid/eon-0.1.21-x86_64-linux.tar.zst",
-        Path::new("/tmp/out"),
-    );
-    let args: Vec<String> = command
-        .get_args()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    assert_eq!(args.first().map(String::as_str), Some("--disable"));
-    for flag in ["--globoff", "--tlsv1.2"] {
-        assert!(args.iter().any(|arg| arg == flag), "{args:?}");
+    let url = "https://proof.invalid/eon-0.1.21-x86_64-linux.tar.zst";
+    for (archive, terminal) in [(false, false), (false, true), (true, false), (true, true)] {
+        let command = download_command(url, Path::new("/tmp/out"), archive, terminal);
+        let args: Vec<_> = command.get_args().map(|a| a.to_str().unwrap()).collect();
+        let pairs: Vec<_> = args.windows(2).map(|w| (w[0], w[1])).collect();
+        assert_eq!(args.first().copied(), Some("--disable"));
+        for flag in [
+            "--fail",
+            "--location",
+            "--show-error",
+            "--globoff",
+            "--tlsv1.2",
+        ] {
+            assert!(args.contains(&flag), "{args:?}");
+        }
+        for pair in [
+            ("--proto", "=https"),
+            ("--proto-redir", "=https"),
+            ("--connect-timeout", "15"),
+            ("--max-redirs", "5"),
+        ] {
+            assert!(pairs.contains(&pair), "{args:?}");
+        }
+        assert_eq!(args.contains(&"--progress-bar"), archive && terminal);
+        assert_eq!(args.contains(&"--silent"), !(archive && terminal));
+        assert_eq!(args.contains(&"--max-time"), !archive);
+        assert_eq!(pairs.contains(&("--max-time", "900")), !archive);
+        assert_eq!(pairs.contains(&("--speed-limit", "1024")), archive);
+        assert_eq!(pairs.contains(&("--speed-time", "60")), archive);
     }
-    let pairs: Vec<_> = args
-        .windows(2)
-        .map(|window| (window[0].as_str(), window[1].as_str()))
-        .collect();
-    assert!(pairs.contains(&("--proto", "=https")), "{args:?}");
-    assert!(pairs.contains(&("--proto-redir", "=https")), "{args:?}");
 }
 
 #[test]

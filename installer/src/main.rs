@@ -3,7 +3,7 @@ use std::{
     collections::{HashMap, HashSet},
     env, fs,
     fs::{File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     os::{
         fd::OwnedFd,
         unix::{
@@ -447,29 +447,36 @@ fn remove(prefix: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn download_command(url: &str, destination: &Path) -> Command {
+fn download_command(url: &str, destination: &Path, archive: bool, terminal: bool) -> Command {
     // Shared curl HTTPS policy: docs/INSTALLER.md.
     let mut command = Command::new("curl");
+    command.args([
+        "--disable",
+        "--fail",
+        "--location",
+        if archive && terminal {
+            "--progress-bar"
+        } else {
+            "--silent"
+        },
+        "--show-error",
+        "--globoff",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--tlsv1.2",
+        "--connect-timeout",
+        "15",
+        "--max-redirs",
+        "5",
+    ]);
+    if archive {
+        command.args(["--speed-limit", "1024", "--speed-time", "60"]);
+    } else {
+        command.args(["--max-time", "900"]);
+    }
     command
-        .args([
-            "--disable",
-            "--fail",
-            "--location",
-            "--silent",
-            "--show-error",
-            "--globoff",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--tlsv1.2",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "900",
-            "--max-redirs",
-            "5",
-        ])
         .arg("--output")
         .arg(destination)
         .arg("--url")
@@ -478,8 +485,9 @@ fn download_command(url: &str, destination: &Path) -> Command {
     command
 }
 
-fn download(url: &str, destination: &Path) -> io::Result<()> {
-    let status = download_command(url, destination).status()?;
+fn download(url: &str, destination: &Path, archive: bool) -> io::Result<()> {
+    let status =
+        download_command(url, destination, archive, io::stderr().is_terminal()).status()?;
     if status.success() {
         Ok(())
     } else if status.code() == Some(23) {
@@ -652,7 +660,11 @@ fn install(prefix: &Path, url: &str, signers: &Path, dry_run: bool) -> io::Resul
         .then(|| lock_prefix(false))
         .transpose()?;
     for name in ["SHA256SUMS", "SHA256SUMS.sig"] {
-        download(&format!("{base}/{name}"), &downloads.path().join(name))?;
+        download(
+            &format!("{base}/{name}"),
+            &downloads.path().join(name),
+            false,
+        )?;
     }
     let hash = (|| {
         let sums = downloads.path().join("SHA256SUMS");
@@ -672,7 +684,7 @@ fn install(prefix: &Path, url: &str, signers: &Path, dry_run: bool) -> io::Resul
     let target = prefix.join("versions").join(&hash);
     if lock.is_none() || !exists(&target)? {
         let archive = downloads.path().join(filename);
-        download(url, &archive)?;
+        download(url, &archive, true)?;
         let mut digest = Sha256::new();
         let mut input = File::open(&archive)?;
         let mut buffer = [0; 65536];

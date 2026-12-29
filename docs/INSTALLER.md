@@ -57,7 +57,7 @@ still authorizes the downloaded checksums. The installer never downloads or
 trusts a key alongside the archive.
 
 Download the installer, check it against the signed checksums, then install
-with a dry run first, as one chain:
+as one chain:
 
 ```sh
 v=0.2.1
@@ -66,14 +66,18 @@ curl -fL --remote-name-all "$base/eon-install-x86_64-linux" "$base/SHA256SUMS" "
   ssh-keygen -Y verify -f "$HOME/.config/eon/allowed_signers" -I eon-release -n eon-bundle -s SHA256SUMS.sig < SHA256SUMS &&
   sha256sum -c --ignore-missing SHA256SUMS &&
   chmod +x eon-install-x86_64-linux &&
-  ./eon-install-x86_64-linux install "$base/eon-$v-x86_64-linux.tar.zst" --signers "$HOME/.config/eon/allowed_signers" --dry-run &&
   ./eon-install-x86_64-linux install "$base/eon-$v-x86_64-linux.tar.zst" --signers "$HOME/.config/eon/allowed_signers"
 ```
 
 From the download on, each step runs only if the one before it passed, so a
-download that fails either check is never executed. Keep the checks and the installer in one
-chain: the dry run executes the downloaded program too, and a repeated
-download keeps an earlier file's executable bit.
+download that fails either check is never executed. Keep the checks and the
+installer in one chain. A repeated download keeps an earlier file's executable
+bit.
+
+To check a download without touching the prefix, run the install command with
+`--dry-run` as an extra step after the checks pass. A dry run executes the
+downloaded program too. Running the real install afterwards downloads the whole
+archive once more.
 
 The signature check shows that the release key signed the checksums, and
 `sha256sum -c` shows that the installer matches them; `--ignore-missing` skips
@@ -87,7 +91,8 @@ installer's `--help` only after both checks pass.
 The v0.2.0 installer used above and the v0.2.1 installer download the archive
 before locking the prefix, even on reinstall. They do not check retained
 Venus and Orbit executables or distinguish a full disk from a damaged archive
-when unpacking.
+when unpacking. They also apply a 900-second total limit to the archive
+download and hide download progress.
 
 **Installers newer than v0.2.1** check `curl` before downloading. A real
 install also checks `timeout`, locks an existing prefix and checks its
@@ -107,6 +112,10 @@ For a new version the installer downloads, verifies and extracts the archive.
 Both paths run the packaged `eon versions` before selection.
 A dry run always downloads and verifies the signed checksum
 and archive bytes without touching the prefix or requiring `timeout`.
+`SHA256SUMS` and `SHA256SUMS.sig` keep the 900-second total limit and stay
+silent. The archive download has no total time limit. It stops if transfer
+speed stays below 1,024 bytes per second for 60 seconds, and shows curl's
+progress bar only when stderr is a terminal. Curl errors are shown either way.
 
 If curl cannot write a download, check space and permissions in the temporary
 directory or set `TMPDIR` to another directory. Running out of space or quota
@@ -299,7 +308,7 @@ for rollback; installed version directories also list the retained digests.
 In the folder with the verified installer, run the command you need.
 If that folder is gone, [download and check the installer](#install-a-release)
 again in a new, empty folder. Stop after the `chmod` command. Omit its
-final `&&` and both `install` lines. Continue only if every check passes.
+final `&&` and the `install` line. Continue only if every check passes.
 
 To roll back to an installed version, use its digest.
 
@@ -441,8 +450,7 @@ That immutable release provides `eon-VERSION-x86_64-linux.tar.zst`,
 `eon-VERSION-x86_64-linux-sources.tar.zst`, `eon-install-x86_64-linux`,
 `SHA256SUMS` and `SHA256SUMS.sig`. The archive, its source companion, the
 installer and `SHA256SUMS` each have a GitHub build attestation. The
-signature, which the maintainer adds afterwards, has none. Run the install
-command with `--dry-run` first. Run
+signature, which the maintainer adds afterwards, has none. Run
 the installed `PREFIX/bin/eon` on native Wayland; Nix is unnecessary.
 Upgrades and removal keep old payloads and live terminals. Manual download,
 verification and extraction remain available.
