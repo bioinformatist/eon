@@ -94,6 +94,16 @@ pub struct DiagnosticWindow {
     fallback: bool,
 }
 
+impl DiagnosticWindow {
+    /// The existing window listing only when this terminal and run match its inventory.
+    pub fn caller_window_json(&self) -> Option<&str> {
+        if !matches!(self.caller_build, CallerBuild::Known(_)) {
+            return None;
+        }
+        Some(&self.listed.as_ref().ok()?.as_ref()?.json)
+    }
+}
+
 /// Identify the report's window from local records. Wire-level caller validation
 /// reconciles terminals and can change runtime state.
 pub fn diagnostic_window(inputs: &Inputs, include_default: bool) -> DiagnosticWindow {

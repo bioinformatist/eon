@@ -16,7 +16,7 @@ use std::{
     },
     path::{Path, PathBuf},
     process::{Child, Command, ExitStatus, Output, Stdio},
-    sync::atomic::Ordering,
+    sync::{atomic::Ordering, mpsc},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -94,7 +94,7 @@ pub(crate) fn wanted(arguments: &[OsString]) -> bool {
 
 /// Runs `eon update` from `arguments` (the whole command line), prints the
 /// result and returns the exit status.
-pub(crate) fn run(arguments: &[OsString], invoked: Build) -> u8 {
+pub(crate) fn run(arguments: &[OsString], invoked: Build, inputs: eon_runtime::Inputs) -> u8 {
     let mut places = Places::of_this_process(&arguments[0]);
     if let Err((code, message)) = handoff(arguments, &places) {
         let request = parse(&arguments[2..]);
@@ -104,9 +104,9 @@ pub(crate) fn run(arguments: &[OsString], invoked: Build) -> u8 {
                 request.json,
             );
         }
-        let mut report = Report::invalid(request.operation, message.clone());
-        report.error.as_mut().unwrap().code = code;
+        let mut report = Report::resolve_error(request.operation, code, message.clone());
         if code == "install-ambiguous" {
+            report.running = start_running_lookup(inputs).and_then(finish_running_lookup);
             report.invoked = Some(invoked);
             report.owner = Some(message.clone());
             report.availability = unknown(Some(code));
@@ -150,13 +150,14 @@ pub(crate) fn run(arguments: &[OsString], invoked: Build) -> u8 {
             .filter(|path| path.is_absolute()),
     };
     let report = match &request.selection {
-        Ok(_) if config_error.is_some() => {
-            let mut report = Report::invalid(request.operation, config_error.unwrap());
-            report.error.as_mut().unwrap().code = "invalid-configuration";
-            report
-        }
+        Ok(_) if config_error.is_some() => Report::resolve_error(
+            request.operation,
+            "invalid-configuration",
+            config_error.unwrap(),
+        ),
         Ok(selector) => match Signals::new() {
             Ok(_signals) => {
+                let running = start_running_lookup(inputs);
                 let mut report = if request.operation == Some("install") {
                     install(&request, invoked, &places, &system)
                 } else {
@@ -182,6 +183,7 @@ pub(crate) fn run(arguments: &[OsString], invoked: Build) -> u8 {
                         )
                     }
                 };
+                report.running = running.and_then(finish_running_lookup);
                 if INTERRUPTED.swap(false, Ordering::Relaxed) {
                     let stage = report.error.as_ref().map_or("check", |error| error.stage);
                     report.fail(
@@ -202,6 +204,31 @@ pub(crate) fn run(arguments: &[OsString], invoked: Build) -> u8 {
     };
     warn_deprecated(&report);
     print_report(&report, request.json)
+}
+
+type Running = (String, Build);
+
+fn start_running_lookup(inputs: eon_runtime::Inputs) -> Option<mpsc::Receiver<Running>> {
+    env::var_os("EON_TERMINAL")?;
+    let (send, receive) = mpsc::channel();
+    std::thread::Builder::new()
+        .spawn(move || {
+            let window = eon_runtime::diagnostic_window(&inputs, false);
+            let row: Value = serde_json::from_str(window.caller_window_json()?).ok()?;
+            let build = Build {
+                version: Some(row["eon_version"].as_str()?.into()),
+                build: Some(row["active_build"].as_str()?.into()),
+                ..Build::default()
+            };
+            send.send((row["id"].as_str()?.into(), build)).ok()
+        })
+        .ok()?;
+    Some(receive)
+}
+
+fn finish_running_lookup(receive: mpsc::Receiver<Running>) -> Option<Running> {
+    // Context is optional. Never join a worker blocked on a window.
+    receive.recv_timeout(Duration::from_millis(300)).ok()
 }
 
 /// EON-C37's notice. It names the profile link that Install gives Nix, or `/ABS/PROFILE`
@@ -237,6 +264,14 @@ fn print_report(report: &Report, json: bool) -> u8 {
     }
     if let Some(error) = &report.error {
         let _ = writeln!(stderr(), "eon update: {}", error.message);
+        if !json
+            && report.owner.is_none()
+            && error.stage == "resolve"
+            && matches!(error.code, "invalid-configuration" | "selection-failed")
+            && let Some(step) = &error.next_step
+        {
+            let _ = writeln!(stderr(), "{step}");
+        }
     }
     status
 }
@@ -1346,6 +1381,7 @@ struct Report {
     variant_mismatch: bool,
     invoked: Option<Build>,
     installed: Option<Build>,
+    running: Option<Running>,
     checked_at: Option<String>,
     availability: Availability,
     capability: Capability,
@@ -1371,6 +1407,7 @@ impl Report {
             variant_mismatch: false,
             invoked: Some(invoked),
             installed: None,
+            running: None,
             checked_at: Some(rfc3339(now)),
             availability: unknown(None),
             capability: undecided(None),
@@ -1381,6 +1418,10 @@ impl Report {
     }
 
     fn invalid(operation: Option<&'static str>, message: String) -> Self {
+        Self::resolve_error(operation, "invalid-arguments", message)
+    }
+
+    fn resolve_error(operation: Option<&'static str>, code: &'static str, message: String) -> Self {
         Self {
             operation,
             outcome: "failed",
@@ -1396,6 +1437,7 @@ impl Report {
             variant_mismatch: false,
             invoked: None,
             installed: None,
+            running: None,
             checked_at: None,
             availability: unknown(None),
             capability: undecided(None),
@@ -1406,12 +1448,19 @@ impl Report {
             }),
             snapshot: None,
             error: Some(Failure {
-                code: "invalid-arguments",
+                code,
                 stage: "resolve",
                 message,
-                next_step: Some(
-                    "eon update --check [--json] [--profile /ABS/PROFILE --entry ENTRY]".into(),
-                ),
+                next_step: match code {
+                    "invalid-arguments" => Some("eon update --check [--json] [--profile /ABS/PROFILE --entry ENTRY]".into()),
+                    "invalid-configuration" => Some(
+                        "Check the configuration path and correct the reported error before retrying.".into(),
+                    ),
+                    "selection-failed" => Some(
+                        "Check that the external Eon launcher named in the error can run, then retry.".into(),
+                    ),
+                    _ => None,
+                },
             }),
         }
     }
@@ -1434,14 +1483,12 @@ impl Report {
     }
 
     fn json(&self) -> Value {
-        let build = |build: &Option<Build>| {
-            build.as_ref().map(|build| {
-                json!({
-                    "version": build.version,
-                    "build": build.build,
-                    "revision": build.revision,
-                    "platform": build.platform,
-                })
+        let build = |build: &Build| {
+            json!({
+                "version": build.version,
+                "build": build.build,
+                "revision": build.revision,
+                "platform": build.platform,
             })
         };
         json!({
@@ -1455,9 +1502,11 @@ impl Report {
             }))),
             "launcher": self.launcher.as_deref().map(json_path),
             "source": self.source.as_ref().map(Source::json),
-            "invoked": build(&self.invoked),
-            "installed": build(&self.installed),
-            "running": null,
+            "invoked": self.invoked.as_ref().map(build),
+            "installed": self.installed.as_ref().map(build),
+            "running": self.running.as_ref().map(|(window, running)| json!({
+                "window": window, "build": build(running),
+            })),
             "checked_at": self.checked_at,
             "availability": {
                 "state": self.availability.state,
@@ -1478,7 +1527,7 @@ impl Report {
             },
             "selection": self.selection.as_ref().map(|selection| json!({
                 "state": selection.state,
-                "selected": build(&selection.selected),
+                "selected": selection.selected.as_ref().map(build),
                 "source": selection.source.as_ref().map(Source::json),
             })),
             "error": self.error.as_ref().map(|error| json!({
@@ -1557,6 +1606,12 @@ impl Report {
                 .as_ref()
                 .map(|installed| format!("Installed: {}", build(installed))),
         );
+        if let Some((window, running)) = &self.running {
+            lines.push(format!(
+                "Running in {window}: {}",
+                build(running).escape_debug()
+            ));
+        }
         let candidate = self
             .availability
             .candidate
@@ -1744,7 +1799,7 @@ fn check_remote(mut report: Report, host: &dyn Host) -> Report {
         && report.capability.reason != Some("source-unverified");
     report.availability = if !follows {
         unknown(Some(match source.policy {
-            "tag" | "commit" => "pinned",
+            "tag" | "commit" if report.capability.reason == Some("pinned-install") => "pinned",
             "local" => "local-source",
             _ => "source-unverified",
         }))
@@ -1964,7 +2019,8 @@ fn inspect_route(
     // Nix replaces an alias such as `~/.nix-profile`, so its commands name the link itself.
     let link_word = report.profile_word();
     let follows = matches!(source.policy, "main" | "edge") && product.is_some();
-    report.capability = if matches!(source.policy, "tag" | "commit") {
+    let pinned = product.is_some() && matches!(source.policy, "tag" | "commit");
+    report.capability = if pinned {
         let package_selector = if product == Some("no-helix") {
             "#no-helix"
         } else {
@@ -2715,6 +2771,26 @@ mod tests {
     pub(super) const BUILD: &str = "g1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const OTHER_BUILD: &str = "g1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const ATTRIBUTE: &str = "packages.x86_64-linux.default";
+
+    #[test]
+    fn a_stalled_window_leaves_running_unknown() {
+        let (held, receive) = mpsc::channel();
+        assert_eq!(finish_running_lookup(receive), None);
+        drop(held);
+    }
+
+    #[test]
+    fn running_version_cannot_insert_terminal_controls_or_another_line() {
+        let mut report = Report::checking(invoked(), at(0));
+        let version = "0.1.0\n\x1b[2J";
+        let mut caller = invoked();
+        caller.version = Some(version.into());
+        report.running = Some(("window".into(), caller));
+        assert_eq!(report.json()["running"]["build"]["version"], version);
+        let text = report.human();
+        assert!(text.contains(r"0.1.0\n"));
+        assert!(!text.contains('\x1b'));
+    }
 
     /// A fake store, profiles and launchers under one temporary directory.
     pub(super) struct Tree(pub(super) PathBuf);
@@ -3722,6 +3798,7 @@ mod tests {
             for (attribute, suffix) in [
                 (ATTRIBUTE, ""),
                 ("packages.x86_64-linux.no-helix", "#no-helix"),
+                ("packages.x86_64-linux.orbit", "#orbit"),
             ] {
                 let tree = Tree::new();
                 let text = receipt(Some(OLD), BUILD)
@@ -3756,6 +3833,14 @@ mod tests {
                     let report = check(selector, invoked(), &places, &fake, at(0));
                     assert_eq!(report.status(), 0);
                     assert_eq!(report.source.as_ref().unwrap().policy, policy);
+                    assert!(fake.requests.borrow().is_empty());
+                    if suffix == "#orbit" {
+                        assert_eq!(report.capability.reason, Some("source-unverified"));
+                        assert_eq!(report.availability, unknown(Some("source-unverified")));
+                        assert!(!report.human().contains("nix profile remove"));
+                        assert!(!report.json().to_string().contains("nix profile remove"));
+                        continue;
+                    }
                     assert_eq!(report.capability.reason, Some("pinned-install"));
                     let guidance = report.capability.next_step.as_deref().unwrap();
                     let commands = format!(
@@ -3765,7 +3850,6 @@ mod tests {
                     assert!(guidance.ends_with(&commands), "{guidance}");
                     assert_eq!(report.availability, unknown(Some("pinned")));
                     assert!(LocalInstallation::from(report).next_step.is_none());
-                    assert!(fake.requests.borrow().is_empty());
                 }
             }
         }

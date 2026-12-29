@@ -2370,7 +2370,7 @@ fn doctor_verifies_the_calling_build_and_keeps_update_target_separate() {
                 "{request:?}"
             );
             let mut window = previous_runtime(other);
-            window.eon_version = env!("CARGO_PKG_VERSION").into();
+            window.eon_version = "0.0.1".into();
             window.active_build = observed_active.lock().unwrap().clone();
             window.terminal_inventory[0].run = "run-1".into();
             let reply = encode_lifecycle_response(&LifecycleResponse::Runtime(window)).unwrap();
@@ -2402,6 +2402,54 @@ fn doctor_verifies_the_calling_build_and_keeps_update_target_separate() {
     let mismatch = caller(&internal).output().unwrap();
     assert_eq!(mismatch.status.code(), Some(1), "{mismatch:?}");
     assert_eq!(doctor_result(&mismatch, "install")["status"], "FAIL");
+
+    let adopted = "g1-33333333333333333333333333333333";
+    *active.lock().unwrap() = adopted.into();
+    let mut listing = manifest.clone();
+    listing["elements"]["eon"]["originalUrl"] = "github:eonterm/eon/v0.1.21".into();
+    executable(
+        &bin.join("nix"),
+        format!("#!/bin/sh\nprintf '%s\\n' '{listing}'\n"),
+    );
+    let check = |terminal: &str, json: bool| {
+        let mut child = command(&profile_eon, &["update", "--check", "--profile"]);
+        child
+            .arg(&profile)
+            .args(["--entry", "eon"])
+            .env("EON_TERMINAL", terminal);
+        if json {
+            child.arg("--json");
+        }
+        let output = bounded_output(&mut child);
+        assert!(output.status.success(), "{output:?}");
+        output
+    };
+    let stale = check("terminal-1.ended-run", true);
+    let stale: serde_json::Value = serde_json::from_slice(&stale.stdout).unwrap();
+    assert!(stale["running"].is_null());
+    let output = check("terminal-1.run-1", true);
+    let update: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(update["installed"]["build"], current, "{update}");
+    assert_eq!(update["installed"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        update["running"],
+        serde_json::json!({
+            "window": format!("w-{other}"),
+            "build": {"version": "0.0.1", "build": adopted, "revision": null, "platform": null}
+        })
+    );
+    let human = check("terminal-1.run-1", false);
+    assert!(stdout(&human).contains(&format!("eon 0.0.1 {adopted}")));
+
+    let missing = bounded_output(
+        command(&internal, &["update", "--check", "--json"])
+            .env("EON_TERMINAL", "terminal-1.run-1")
+            .env("PATH", &session_bin),
+    );
+    let checked: serde_json::Value = serde_json::from_slice(&missing.stdout).unwrap();
+    assert_eq!(checked["outcome"], "checked");
+    assert_eq!(checked["capability"]["reason"], "install-ambiguous");
+    assert_eq!(checked["running"], update["running"]);
 
     // The generation and its created build stay the same. Only the active build changes.
     *active.lock().unwrap() = current.into();
@@ -6673,6 +6721,14 @@ fn update_handoff_preserves_the_process_boundary_and_bounds_script_recursion() {
     let output = bounded_output(command().args(["update", "--check", "--json"]));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["error"]["code"], "invalid-configuration");
+    let configuration_advice = report["error"]["next_step"].clone();
+    // A malformed file fails before the launcher is chosen.
+    fs::write(config.join("config.toml"), "[updates").unwrap();
+    let output = bounded_output(command().args(["update", "--check", "--json"]));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["error"]["code"], "invalid-configuration");
+    assert_eq!(report["error"]["next_step"], configuration_advice);
+    let config_failure = bounded_output(command().args(["update", "--check"]));
     assert!(!argv.exists());
     fs::remove_file(config.join("config.toml")).unwrap();
     let output = bounded_output(command().args([
@@ -6702,6 +6758,35 @@ fn update_handoff_preserves_the_process_boundary_and_bounds_script_recursion() {
         !argv.exists(),
         "an unrecoverable argv[0] authorized handoff"
     );
+
+    executable(
+        &external.join("eon"),
+        format!("#!{}/missing\n", root.display()),
+    );
+    let output = bounded_output(command().args(["update", "--check", "--json"]));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["error"]["code"], "selection-failed");
+    assert_eq!(report["error"]["stage"], "resolve");
+    let launcher_advice = report["error"]["next_step"].as_str().unwrap();
+    let launcher_failure = bounded_output(command().args(["update", "--check"]));
+    for (failure, advice, subject) in [
+        (launcher_failure, launcher_advice, "launcher"),
+        (
+            config_failure,
+            configuration_advice.as_str().unwrap(),
+            "config",
+        ),
+    ] {
+        assert_eq!(failure.status.code(), Some(1));
+        assert!(failure.stdout.is_empty());
+        let diagnostic = String::from_utf8_lossy(&failure.stderr);
+        assert_eq!(diagnostic.matches(advice).count(), 1, "{diagnostic}");
+        assert!(advice.contains(subject), "{advice}");
+        assert!(
+            !advice.contains("--check") && !advice.contains("nix profile"),
+            "{advice}"
+        );
+    }
 
     // A wrapper may invoke bare eon again; the original internal wrapper resets its bin locator.
     executable(&external.join("eon"), "#!/bin/sh\nexec eon \"$@\"\n");

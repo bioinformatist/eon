@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon update` now shows the calling window’s version when available and gives specific guidance for configuration and launcher failures (`eon-wnrv1`).
+- `eon update --check` no longer suggests removing a pinned profile entry for a package other than Eon (`eon-9h55v`).
 - `eon update` now names both Nix profiles and refuses to choose when separate profiles share a generation (`eon-51v1e`).
 - `eon update --check --json` now preserves its report and exit status when writing to stderr fails (`eon-hjgun`).
 - Archive updates now stop if the allowed signers file changes or disappears while you confirm the installation (`eon-xkrvl`).
