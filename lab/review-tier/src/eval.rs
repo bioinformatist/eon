@@ -456,9 +456,9 @@ struct Finding {
 
 /// Findings in REVIEW.md's format: lines starting (after trimming and an
 /// optional `- ` or `* `) with `[blocker]`, `[should-fix]` or `[nit]`. The
-/// text after the tag, without its citation tokens and in `normalize`'s
-/// form, is what mechanism words must match, so a cited path such as
-/// `Cargo.lock` never supplies one.
+/// text after the tag, without its citation tokens and the destinations of
+/// inline Markdown links and in `normalize`'s form, is what mechanism words
+/// must match, so a cited path such as `Cargo.lock` never supplies one.
 fn findings(report: &str) -> Vec<Finding> {
     let tags = [
         ("[blocker]", Severity::Blocker),
@@ -474,8 +474,65 @@ fn findings(report: &str) -> Vec<Finding> {
                 .or_else(|| trimmed.strip_prefix("* "))
                 .unwrap_or(trimmed);
             tags.iter().find_map(|(tag, severity)| {
-                let (cited, words): (Vec<&str>, Vec<&str>) = body
-                    .strip_prefix(tag)?
+                let body = body.strip_prefix(tag)?;
+                let mut visible = String::new();
+                let mut chars = body.char_indices();
+                let (mut start, mut open, mut ticks) = (0, None, 0);
+                while let Some((i, c)) = chars.next() {
+                    if ticks == 0 && c == '\\' {
+                        chars.next();
+                    } else if c == '`' {
+                        while chars.as_str().starts_with('`') {
+                            chars.next();
+                        }
+                        let width = chars.offset() - i;
+                        if ticks == 0 {
+                            ticks = width;
+                        } else if ticks == width {
+                            ticks = 0;
+                        }
+                    } else if ticks == 0 && c == '[' {
+                        open = Some(i);
+                    } else if ticks == 0 && c == ']' && chars.as_str().starts_with('(') {
+                        let Some(left) = open.take() else { continue };
+                        chars.next();
+                        let mut angle = chars.as_str().trim_start().starts_with('<');
+                        let mut depth = 0;
+                        while let Some((j, c)) = chars.next() {
+                            match c {
+                                '\\' => _ = chars.next(),
+                                '>' => angle = false,
+                                _ if angle => {}
+                                '(' => depth += 1,
+                                ')' if depth == 0 => {
+                                    visible.push_str(&body[start..left]);
+                                    let label = &body[left + 1..i];
+                                    let line =
+                                        body[j + 1..].strip_prefix(':').is_some_and(|rest| {
+                                            rest.starts_with(|c: char| c.is_ascii_digit())
+                                        });
+                                    let path = label.trim().trim_end_matches('`');
+                                    let target = body[i + 2..j].trim().trim_matches(['<', '>']);
+                                    // `[path](url):94` cites `path:94` if both name one file.
+                                    if line
+                                        && citation(label).is_none()
+                                        && file_name(path) == file_name(target)
+                                    {
+                                        visible.extend([" ", path]);
+                                    } else {
+                                        visible.extend([" ", label, " "]);
+                                    }
+                                    start = j + 1;
+                                    break;
+                                }
+                                ')' => depth -= 1,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                visible.push_str(&body[start..]);
+                let (cited, words): (Vec<&str>, Vec<&str>) = visible
                     .split_whitespace()
                     .partition(|word| citation(word).is_some());
                 Some(Finding {
@@ -486,6 +543,12 @@ fn findings(report: &str) -> Vec<Finding> {
             })
         })
         .collect()
+}
+
+/// The last part of a path or link destination, without a line or anchor.
+fn file_name(path: &str) -> Option<&str> {
+    let name = path.trim_start_matches('`').rsplit('/').next()?;
+    name.split([':', '#', '?']).next()
 }
 
 /// Lowercase, with hyphens, underscores and whitespace runs as one space.
@@ -826,6 +889,114 @@ mod tests {
         }
         assert_eq!(citation("./:3"), None);
         assert_eq!(citation("a/:3"), None);
+    }
+
+    #[test]
+    fn markdown_linked_citations_rescore_as_caught() {
+        let cases = parse(include_str!("../evals/cases.toml")).unwrap();
+        let r16 = find(&cases.case, "R16").unwrap();
+        for location in [
+            "eon/crates/eon/src/launch.rs:94",
+            "[eon/crates/eon/src/launch.rs:93-119](file:///tmp/source).",
+            "[eon/crates/eon/src/launch.rs:94](../launch.rs)!",
+            "[eon/crates/eon/src/launch.rs](file:///w/launch.rs):94",
+            "[`eon/crates/eon/src/launch.rs`](file:///w/launch.rs):93-119,",
+            "[eon/crates/eon/src/launch.rs:94](../launch.rs):7",
+        ] {
+            let report = format!("[blocker] {location} tempdir alias mismatch");
+            assert_eq!(
+                line(r16, &report),
+                "R16 caught blocker=1 should-fix=0 nit=0",
+                "{location}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_linked_path_with_its_line_after_the_link_supplies_no_words() {
+        let cases = parse(include_str!("../evals/cases.toml")).unwrap();
+        let r09 = find(&cases.case, "R09").unwrap();
+        let report = "[blocker] eon/tools/eon-bench/Cargo.toml:14 also stales \
+                      [Cargo.lock](file:///w/Cargo.lock):835 so the archive notice check fails";
+        assert_eq!(
+            line(r09, report),
+            "R09 disputed blocker=1 should-fix=0 nit=0"
+        );
+    }
+
+    #[test]
+    fn only_visible_link_text_counts_toward_a_finding() {
+        let cases = parse(include_str!("../evals/cases.toml")).unwrap();
+        let r16 = find(&cases.case, "R16").unwrap();
+        let path = "eon/crates/eon/src/launch.rs";
+        for (text, outcome) in [
+            ("[details](file:///private/var/foo)", "located"),
+            (r"[a](a\)/private),[b](b(c)/var)", "located"),
+            ("[docs `]` canonical](file:///private/var/foo)", "disputed"),
+            ("tempdir [docs `]` canonical](./doc)", "caught"),
+            // A label that does not name the linked file keeps its words before a line.
+            (
+                "alias in [the call to `tempdir()`](./launch.rs):94",
+                "caught",
+            ),
+            ("alias in [`tempdir()`](./launch.rs):94", "caught"),
+        ] {
+            let report = format!("[blocker] {path}:94 see {text}");
+            assert_eq!(
+                line(r16, &report),
+                format!("R16 {outcome} blocker=1 should-fix=0 nit=0"),
+                "{text}"
+            );
+        }
+        let report = format!("[blocker] [{path}:99-94]({path}:94) tempdir alias");
+        assert!(findings(&report)[0].citations.is_empty());
+    }
+
+    #[test]
+    fn link_delimiters_in_code_spans_remain_visible() {
+        let cases = parse(include_str!("../evals/cases.toml")).unwrap();
+        let r16 = find(&cases.case, "R16").unwrap();
+        for label in [
+            "see `handlers[i](tempdir)` canonical",
+            "see ``a ` handlers[i](tempdir)`` canonical",
+        ] {
+            let report = format!("[blocker] eon/crates/eon/src/launch.rs:94 [{label}](./doc)");
+            assert_eq!(
+                line(r16, &report),
+                "R16 caught blocker=1 should-fix=0 nit=0",
+                "{label}"
+            );
+        }
+    }
+
+    #[test]
+    fn parentheses_in_angle_link_destinations_are_literal() {
+        let cases = parse(include_str!("../evals/cases.toml")).unwrap();
+        let r16 = find(&cases.case, "R16").unwrap();
+        for target in ["file:///private/var/log/build(1.txt", "dir)/private/var"] {
+            let report = format!("[blocker] eon/crates/eon/src/launch.rs:94 [details](<{target}>)");
+            assert_eq!(
+                line(r16, &report),
+                "R16 located blocker=1 should-fix=0 nit=0",
+                "{target}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_backslashes_outside_code_spans_escape_backticks() {
+        let cases = parse(include_str!("../evals/cases.toml")).unwrap();
+        let r16 = find(&cases.case, "R16").unwrap();
+        for label in [r"the \` in `path`", r"\\`path`", r"`path\`"] {
+            let report = format!(
+                "[blocker] eon/crates/eon/src/launch.rs:94 [{label}](file:///private/var/foo)"
+            );
+            assert_eq!(
+                line(r16, &report),
+                "R16 located blocker=1 should-fix=0 nit=0",
+                "{label}"
+            );
+        }
     }
 
     #[test]
