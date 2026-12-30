@@ -134,7 +134,16 @@ The default prefix is `$XDG_DATA_HOME/eon/install`, or
 `$HOME/.local/share/eon/install` when the data directory is unset, empty or
 relative, following the
 [XDG Base Directory specification](https://specifications.freedesktop.org/basedir/latest/).
-An explicit `--prefix` accepts an absolute path without `..`, including spaces/apostrophes.
+Use an absolute path without `..` for `--prefix`. Spaces and apostrophes are fine.
+Because colons separate search paths in `PATH`, installers newer than v0.2.1
+refuse to `install` or `rollback` when either the default or explicit prefix
+contains a colon, even with `--dry-run`. This includes a colon revealed by
+resolving symbolic links in the prefix or its nearest existing parent. Both
+commands use the parent directories resolved at startup. Dry runs show that
+location, except that a parent link whose target is missing appears as given.
+You can still use `remove` at such a prefix. If the prefix itself is a symbolic
+link, give `remove` the directory it points to.
+
 The installer creates a private user-owned prefix. It refuses an existing
 directory without its ownership marker and preserves conflicting commands.
 

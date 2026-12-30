@@ -238,17 +238,17 @@ fn install_checks_the_host_before_fetching_and_reuses_a_signed_version() {
     let url = format!("https://proof.invalid/{archive}");
     let damaged = zstd::stream::encode_all(&b"broken tar"[..], 1).unwrap();
     fs::write(root.join(archive), damaged).unwrap();
-    let prefix = root.join("prefix");
+    let prefix = root.join("Eon's prefix");
     let requests = root.join("requests");
     let setup = format!(
         r#"
-        for tool in ssh-keygen cat; do ln -s "$(command -v "$tool")" "$tool"; done
+        for tool in ssh-keygen cat ln; do ln -s "$(command -v "$tool")" "$tool"; done
         ssh-keygen -q -t ed25519 -N '' -f key
         echo "eon-release $(cat key.pub)" > signers
         chmod 600 signers
         sha256sum {archive} > SHA256SUMS
         ssh-keygen -q -Y sign -f key -n eon-bundle SHA256SUMS
-        mkdir -m700 prefix
+        mkdir -m700 "Eon's prefix"
     "#
     );
     assert!(
@@ -262,7 +262,8 @@ fn install_checks_the_host_before_fetching_and_reuses_a_signed_version() {
     script(
         &root.join("curl"),
         r#"
-        [ "$2" = --version ] && exit 0
+        [ -f switch ] && ln -sfn bad:name active
+        [ "$2" = --version ] && { echo probe > probe; exit 0; }
         for arg; do [ "$last" = --output ] && out=$arg; [ "$arg" = --progress-bar ] && printf '###\n' >&2; last=$arg; done
         echo "${last##*/}" >> requests
         echo "${last##*/}|$*" >> curl-args
@@ -271,20 +272,26 @@ fn install_checks_the_host_before_fetching_and_reuses_a_signed_version() {
         cat "${last##*/}" > "$out"
     "#,
     );
+    let bad = root.join("bad:name");
+    let installer = |action: &str, path: Option<&Path>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_eon-install"));
+        cmd.current_dir(root).env("PATH", root).env("TMPDIR", root);
+        if let Some(path) = path {
+            cmd.arg("--prefix").arg(path);
+        } else {
+            cmd.env("XDG_DATA_HOME", &bad);
+        }
+        cmd.arg(action);
+        if action == "install" {
+            cmd.arg(&url).arg("--signers").arg(root.join("signers"));
+        }
+        cmd
+    };
     let mut wrong = Vec::new();
     let mut check = |code, text: &str, expected: &str| {
         fs::write(&requests, "").unwrap();
         fs::write(root.join("curl-args"), "").unwrap();
-        let output = Command::new(env!("CARGO_BIN_EXE_eon-install"))
-            .current_dir(root)
-            .env("PATH", root)
-            .env("TMPDIR", root)
-            .args(["install", &url, "--signers"])
-            .arg(root.join("signers"))
-            .arg("--prefix")
-            .arg(&prefix)
-            .output()
-            .unwrap();
+        let output = installer("install", Some(&prefix)).output().unwrap();
         let got = fs::read_to_string(&requests).unwrap();
         let err = String::from_utf8(output.stderr).unwrap();
         if output.status.code() != Some(code)
@@ -334,7 +341,7 @@ fn install_checks_the_host_before_fetching_and_reuses_a_signed_version() {
         fs::write(version.join(".eon-source"), receipt).unwrap();
         script(
             &version.join("launcher"),
-            "echo checked > smoke; echo eon 0.2.1 fixture",
+            "[ -f switch ] && ln -sfn bad:name active; echo checked > smoke; echo eon 0.2.1 fixture",
         );
         std::os::unix::fs::symlink("launcher", version.join("eon")).unwrap();
         for name in RETAINED_PROGRAMS {
@@ -344,13 +351,8 @@ fn install_checks_the_host_before_fetching_and_reuses_a_signed_version() {
     let current = prefix.join("current");
     let selected = Path::new("versions").join(&old);
     let rollback = || {
-        let status = Command::new(env!("CARGO_BIN_EXE_eon-install"))
-            .current_dir(root)
-            .env("PATH", root)
-            .args(["rollback", &old, "--prefix"])
-            .arg(&prefix)
-            .status()
-            .unwrap();
+        let mut cmd = installer("rollback", Some(&prefix));
+        let status = cmd.arg(&old).status().unwrap();
         assert!(status.success());
         assert_eq!(fs::read_link(&current).unwrap(), selected);
         fs::remove_file(root.join("smoke")).unwrap();
@@ -424,7 +426,7 @@ fn install_checks_the_host_before_fetching_and_reuses_a_signed_version() {
     fs::write(&receipt, before).unwrap();
     check(0, "", sums);
     assert_eq!(
-        fs::read_link(current).unwrap(),
+        fs::read_link(&current).unwrap(),
         Path::new("versions").join(hash)
     );
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -435,4 +437,104 @@ fn install_checks_the_host_before_fetching_and_reuses_a_signed_version() {
             .unwrap()
             .ends_with(&format!("{url}\n"))
     );
+    rollback();
+    // A parent link that moves to a colon directory during the run changes nothing.
+    let active = root.join("active");
+    let hidden = bad.join("Eon's prefix");
+    fs::create_dir_all(&hidden).unwrap();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::copy(prefix.join(".eon-install"), hidden.join(".eon-install")).unwrap();
+    fs::write(root.join("switch"), "").unwrap();
+    let switched = [
+        ("install", "Eon's prefix"),
+        ("rollback", "Eon's prefix"),
+        ("install", "new"),
+    ]
+    .map(|(action, name)| {
+        let _ = fs::remove_file(&active);
+        std::os::unix::fs::symlink(root, &active).unwrap();
+        let mut cmd = installer(action, Some(&active.join(name)));
+        if action == "rollback" {
+            cmd.arg(&old);
+        }
+        let status = cmd.status().unwrap();
+        assert_eq!(fs::read_link(&active).unwrap(), Path::new("bad:name"));
+        (status.code(), fs::read_link(&current).unwrap())
+    });
+    let installed = Path::new("versions").join(hash);
+    // The archive is damaged, so only a retained version can be selected.
+    assert_eq!(
+        switched,
+        [
+            (Some(0), installed),
+            (Some(0), selected.clone()),
+            (Some(10), selected.clone())
+        ]
+    );
+    assert!(root.join("new/.eon-install").exists() && !bad.join("new").exists());
+    assert_eq!(fs::read_dir(&hidden).unwrap().count(), 1);
+    fs::remove_dir_all(&bad).unwrap();
+    fs::remove_file(root.join("switch")).unwrap();
+    fs::remove_file(root.join("smoke")).unwrap();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&prefix, &alias).unwrap();
+    let linked = ["alias", "alias/", "alias/."].map(|name| {
+        let path = root.join(name);
+        let run = |action| installer(action, Some(&path));
+        let install = run("install").status().unwrap();
+        let changed = fs::read_link(&current).unwrap() == Path::new("versions").join(hash);
+        let rollback = run("rollback").arg(&old).status().unwrap();
+        assert_eq!(fs::read_link(&current).unwrap(), selected);
+        (install.success(), changed, rollback.success())
+    });
+    fs::remove_file(&alias).unwrap();
+    std::os::unix::fs::symlink("missing", &alias).unwrap();
+    let dry = ["install", "rollback"].map(|action| {
+        let mut cmd = installer(action, Some(&alias));
+        if action == "rollback" {
+            cmd.arg(hash);
+        }
+        cmd.arg("--dry-run").status().unwrap().success()
+    });
+    assert_eq!(fs::read_link(&alias).unwrap(), Path::new("missing"));
+    assert!(!root.join("missing").exists());
+    fs::remove_file(&alias).unwrap();
+    let ok = (true, true, true);
+    assert_eq!((linked, dry), ([(false, false, false), ok, ok], [true; 2]));
+    fs::remove_file(root.join("smoke")).unwrap();
+    fs::remove_file(root.join("probe")).unwrap();
+    fs::write(&requests, "").unwrap();
+    let reject = |path: Option<&Path>, offending: &Path| {
+        let bytes = offending.as_os_str().as_encoded_bytes();
+        let mut rollback = installer("rollback", path);
+        for cmd in [&mut installer("install", path), rollback.arg(hash)] {
+            for flag in [None, Some("--dry-run")] {
+                let output = cmd.args(flag).output().unwrap();
+                let err = String::from_utf8(output.stderr).unwrap();
+                assert_eq!(output.status.code(), Some(1), "{cmd:?} {err}");
+                assert!(err.as_bytes().windows(bytes.len()).any(|w| w == bytes));
+                assert!(err.contains("colons separate search paths"), "{err}");
+                assert!(!root.join("probe").exists() && !root.join("smoke").exists());
+                assert!(fs::read(&requests).unwrap().is_empty());
+                if bad.exists() {
+                    assert_eq!(fs::read_link(bad.join("current")).unwrap(), selected);
+                }
+            }
+        }
+    };
+    reject(Some(&bad), &bad);
+    reject(None, &bad.join("eon/install"));
+    assert!(!bad.exists());
+    fs::rename(&prefix, &bad).unwrap();
+    std::os::unix::fs::symlink(&bad, &alias).unwrap();
+    let real = bad.canonicalize().unwrap();
+    reject(Some(&alias.join("missing/install")), &real);
+    assert!(!bad.join("missing").exists());
+    reject(Some(&alias), &real);
+    reject(Some(&bad), &bad);
+    assert_eq!(fs::read_link(bad.join("current")).unwrap(), selected);
+    let status = installer("remove", Some(&bad)).status().unwrap();
+    assert!(status.success());
+    assert!(!bad.join("current").is_symlink() && !bad.join("bin/eon").is_symlink());
+    assert!(bad.join(selected).is_dir() && bad.join("versions").join(hash).is_dir());
 }

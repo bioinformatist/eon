@@ -582,6 +582,37 @@ fn exists(path: &Path) -> io::Result<bool> {
     }
 }
 
+/// Only dry runs can treat a dangling link as a missing path.
+fn real(path: &Path, dry_run: bool) -> io::Result<PathBuf> {
+    let present = if dry_run { Path::try_exists } else { exists };
+    match (present(path)?, path.parent(), path.file_name()) {
+        (false, Some(parent), Some(name)) => Ok(real(parent, dry_run)?.join(name)),
+        _ => fs::canonicalize(path),
+    }
+}
+
+/// Resolve parent links up front. Leave a bare final link for the lock to reject.
+fn searchable(prefix: &Path, dry_run: bool) -> io::Result<PathBuf> {
+    let check = |path: PathBuf| match env::join_paths([&path]) {
+        Ok(_) => Ok(path),
+        Err(_) => Err(invalid(format!(
+            "cannot use {} for installation because colons separate search paths",
+            path.display()
+        ))),
+    };
+    let supplied = check(prefix.to_path_buf())?;
+    let path = match (prefix.parent(), prefix.file_name()) {
+        (Some(parent), Some(name)) => check(real(parent, dry_run)?.join(name))?,
+        _ => return Ok(supplied),
+    };
+    let resolved = check(real(&path, dry_run)?)?;
+    let bytes = prefix.as_os_str().as_encoded_bytes();
+    if bytes.ends_with(b"/") || bytes.ends_with(b"/.") {
+        return Ok(resolved);
+    }
+    Ok(path)
+}
+
 fn install(prefix: &Path, url: &str, signers: &Path, dry_run: bool) -> io::Result<()> {
     let (base, filename, root, expected) = release(url)?;
     let invalid_signers = || {
@@ -810,7 +841,7 @@ fn options(args: impl IntoIterator<Item = std::ffi::OsString>) -> io::Result<Opt
     } else if positions[0] == "rollback" && !digest_valid(&positions[1]) {
         return Err(invalid("version must be a lowercase SHA-256 digest"));
     }
-    let prefix = prefix
+    let mut prefix = prefix
         .or_else(|| {
             env::var_os("XDG_DATA_HOME")
                 .map(PathBuf::from)
@@ -829,6 +860,9 @@ fn options(args: impl IntoIterator<Item = std::ffi::OsString>) -> io::Result<Opt
             .any(|c| matches!(c, Component::ParentDir))
     {
         return Err(invalid("prefix must be absolute without parent traversal"));
+    }
+    if positions[0] != "remove" {
+        prefix = searchable(&prefix, dry_run)?;
     }
     Ok(Options {
         command: positions.remove(0),

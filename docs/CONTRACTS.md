@@ -439,6 +439,7 @@ names its socket. CLI JSON names a session `session` and a terminal
   Amended on 2026-11-11 (landing approved by Lucca on 2026-11-12, per the bead) by `eon-igae.15.7`.
   Amended on 2026-12-01 (approved by eon-desk, comment 10757) by `eon-update-button-f10d1.8`: preflight.
   Amended on 2026-12-22 (approved by eon-desk) by `eon-wixpk`: the installer checks who can write the signer file.
+  Amended on 2026-12-29 (approved by eon-desk) by `eon-cci0u`: install and rollback refuse a prefix with a colon.
 - **Consumer:** A user installing Eon without adopting an unrelated toolchain.
 - **Trigger:** Install, upgrade, inspect, roll back or remove a direct Eon bundle.
 - **Result:** The operation affects only the selected Eon bundle and its owned
@@ -458,6 +459,11 @@ names its socket. CLI JSON names a session `session` and a terminal
   runtime-liveness owner. The installer refuses a signer file that another
   non-root user owns or that every user can write, and verifies with a private
   copy taken when it checks the file.
+  Before downloading or creating directories, install and rollback reject with
+  exit status 1 a prefix containing a colon as supplied or after resolving its
+  nearest existing ancestor, identify the offending path and explain that colons
+  separate search paths, leave the current selection unchanged, and allow removal
+  of an existing installation at that prefix.
 - **Boundary:** `eon-p93` approves one Linux bundle and installer development
   sequence. Lucca approved publishing it on 2026-11-06 (`eon-igae.15`): from
   v0.2.0 each release carries the archive, the installer, `SHA256SUMS`, its
