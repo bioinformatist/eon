@@ -46,11 +46,15 @@ let
   tests = runner: installer: ''
     cq=(--cargo-quiet); sl=(); doc=(-q)
     if [ "''${EON_TEST_VERBOSE:-0}" = 1 ]; then cq=(); sl=(--status-level pass); doc=(); fi
+    # Nextest selects its own pager. Pass the policy through the isolated command.
+    pager=(--no-pager)
+    for arg in "$@"; do case $arg in
+      --) break ;; --no-pager) pager=() ;; --cargo-quiet | --cargo-verbose) cq=() ;;
+    esac; done
     case "''${1:-}" in
       list)
         shift
-        for arg in "$@"; do case $arg in --) break ;; --cargo-quiet | --cargo-verbose) cq=(); break ;; esac; done
-        ${runner} ${testTools.cargoNextest}/bin/cargo-nextest nextest list --locked --offline "''${cq[@]}" "$@"
+        ${runner} ${testTools.cargoNextest}/bin/cargo-nextest nextest list --locked --offline "''${pager[@]}" "''${cq[@]}" "$@"
         ;;
       --doc)
         for arg in "$@"; do
@@ -65,20 +69,28 @@ let
         ${runner} cargo test --locked --offline "''${doc[@]}" "$@"
         ;;
       *)
+        progress=(--show-progress=none)
+        ${pkgs.lib.optionalString (runner != "sandbox") ''
+          # Keep automatic progress on interactive terminals outside bubblewrap.
+          if [[ -t 0 && -t 1 && -t 2 && ''${TERM:-dumb} != dumb ]]; then progress=(); fi
+        ''}
+        no_fail_fast=
+        for arg in "$@"; do case $arg in
+          --) break ;; --no-fail-fast | --nff | --fail-fast | --ff | --max-fail | --max-fail=*) no_fail_fast=1 ;;
+          --no-run) no_fail_fast=1; sl=(); progress=() ;;
+          --show-progress | --show-progress=* | --hide-progress-bar) progress=() ;;
+          --status-level | --status-level=*) sl=() ;;
+        esac; done
+        run_flags=("''${pager[@]}" "''${progress[@]}" "''${cq[@]}" "''${sl[@]}")
         if [ "$#" -gt 0 ]; then
-          no_fail_fast=
-          for arg in "$@"; do case $arg in
-            --) break ;; --no-fail-fast | --nff | --fail-fast | --ff | --max-fail | --max-fail=*) no_fail_fast=1 ;;
-            --no-run) no_fail_fast=1; sl=() ;; --cargo-quiet | --cargo-verbose) cq=() ;; --status-level | --status-level=*) sl=() ;;
-          esac; done
           if [ -z "$no_fail_fast" ]; then set -- --no-fail-fast "$@"; fi
-          ${runner} ${testTools.cargoNextest}/bin/cargo-nextest nextest run --locked --offline "''${cq[@]}" "''${sl[@]}" "$@"
+          ${runner} ${testTools.cargoNextest}/bin/cargo-nextest nextest run --locked --offline "''${run_flags[@]}" "$@"
         else
-          ${runner} ${testTools.cargoNextest}/bin/cargo-nextest nextest run --locked --offline "''${cq[@]}" "''${sl[@]}" --no-fail-fast --workspace
+          ${runner} ${testTools.cargoNextest}/bin/cargo-nextest nextest run --locked --offline "''${run_flags[@]}" --no-fail-fast --workspace
           ${runner} cargo test --locked --offline "''${doc[@]}" --workspace --doc
-          ${runner} ${testTools.cargoNextest}/bin/cargo-nextest nextest run --locked --offline "''${cq[@]}" "''${sl[@]}" --manifest-path lab/Cargo.toml -p mac-proof -E 'test(=run::macos_tests::tests::linux_only_list_matches_this_workspace)'
+          ${runner} ${testTools.cargoNextest}/bin/cargo-nextest nextest run --locked --offline "''${run_flags[@]}" --manifest-path lab/Cargo.toml -p mac-proof -E 'test(=run::macos_tests::tests::linux_only_list_matches_this_workspace)'
           ${pkgs.lib.optionalString installer ''
-            ${runner} ${testTools.cargoNextest}/bin/cargo-nextest nextest run --locked --offline "''${cq[@]}" "''${sl[@]}" --no-fail-fast --manifest-path installer/Cargo.toml
+            ${runner} ${testTools.cargoNextest}/bin/cargo-nextest nextest run --locked --offline "''${run_flags[@]}" --no-fail-fast --manifest-path installer/Cargo.toml
           ''}
         fi
         ;;
@@ -481,6 +493,52 @@ let
     }
     RS
     cd "$work/fixture"
+    # Give nextest a terminal without touching the caller's session.
+    cat > "$work/pty" <<'SH'
+    set -eu
+    ${if pkgs.stdenv.isLinux then ''
+      printf -v cmd '%q ' "$@"
+      SHELL="$BASH" exec ${pkgs.util-linux}/bin/script -qec "$cmd" /dev/null
+    '' else ''
+      # BSD script lacks --return. Capture the child's status inside the PTY.
+      rm -f pty.status
+      /usr/bin/script -q /dev/null "$BASH" -c '"$@"; echo "$?" > pty.status' bash "$@"
+      exit "$(cat pty.status)"
+    ''}
+    SH
+    cat > "$work/dispatch" <<'SH'
+    set -euo pipefail
+    ${tests "command" false}
+    SH
+    unset EON_TEST_VERBOSE
+    printf 'touch "%s/paged"\ncat\n' "$work" > "$work/pager"
+    printf '[ui]\npager = ["%s", "%s/pager"]\n' "$BASH" "$work" > "$work/ui.toml"
+    ui=(--user-config-file "$work/ui.toml" --color never)
+    # Prove the sentinel works on an unguarded list before checking the wrapper.
+    TERM=dumb timeout 120 "$BASH" "$work/pty" ${testTools.cargoNextest}/bin/cargo-nextest nextest list \
+      --locked --offline "''${ui[@]}" </dev/null > "$work/list"
+    test -f "$work/paged"
+    rm "$work/paged"
+    for mode in pipe pty; do
+      launch=(timeout 120)
+      if [ "$mode" = pty ]; then launch+=("$BASH" "$work/pty"); export TERM=dumb; else export TERM=xterm; fi
+      launch+=("$BASH" "$work/dispatch")
+      "''${launch[@]}" list "''${ui[@]}" </dev/null > "$work/list"
+      test ! -e "$work/paged" || { echo "FAIL [$mode]: list invoked pager" >&2; exit 1; }
+      grep -Fq tests::fail_first "$work/list"
+      # Help asks for a pager before nextest reads --no-run.
+      "''${launch[@]}" --no-run "''${ui[@]}" --help </dev/null > "$work/help"
+      test ! -e "$work/paged" || { echo "FAIL [$mode]: help invoked pager" >&2; exit 1; }
+      rc=0
+      CTR="$work/ctr-$mode" "''${launch[@]}" "''${ui[@]}" -E 'test(=tests::fail_first)' \
+        </dev/null > "$work/output" 2>&1 || rc=$?
+      if [ "$rc" != 100 ] || [ "$(cat "$work/ctr-$mode")" != 1 ] ||
+         ! grep -Eq 'FAIL.*tests::fail_first' "$work/output" || ! grep -Eq 'Summary.*1 failed' "$work/output"; then
+        echo "FAIL [$mode]: failure report or status ($rc)" >&2
+        cat "$work/output" >&2
+        exit 1
+      fi
+    done
     emit() { printf '%s\0' "$@"; }
     forward() {
       ${tests "emit" false}
@@ -496,17 +554,24 @@ let
       printf '%s\0' "''${expected[@]}" "$@" > "$want"
       cmp "$want" "$got" || { echo "FAIL [$name]: argv mismatch" >&2; exit 1; }
     }
-    check default "--cargo-quiet --no-fail-fast" -p foo
-    for f in --no-fail-fast --fail-fast --ff --nff --no-run --max-fail=1; do check "c_$f" "--cargo-quiet" "$f" -p foo; done
-    check max_fail "--cargo-quiet" --max-fail 1 -p foo
-    check after_dashdash "--cargo-quiet --no-fail-fast" -- --fail-fast
-    check cargo_verbose "--no-fail-fast" --cargo-verbose -p foo
-    check list_default "--cargo-quiet" list -p foo
-    check list_quiet "" list --cargo-quiet -p foo
-    check list_verbose "" list --cargo-verbose -p foo
-    EON_TEST_VERBOSE=1 check verbose "--status-level pass --no-fail-fast" -p foo
-    EON_TEST_VERBOSE=1 check verbose_sl "--no-fail-fast" --status-level fail -p foo
-    EON_TEST_VERBOSE=1 check verbose_no_run "" --no-run -p foo
+    output="--no-pager --show-progress=none"
+    TERM=xterm check default "$output --cargo-quiet --no-fail-fast" -p foo
+    for f in --no-fail-fast --fail-fast --ff --nff --max-fail=1; do check "c_$f" "$output --cargo-quiet" "$f" -p foo; done
+    check no_run "--no-pager --cargo-quiet" --no-run -p foo
+    check max_fail "$output --cargo-quiet" --max-fail 1 -p foo
+    check after_dashdash "$output --cargo-quiet --no-fail-fast" -- --fail-fast --show-progress=bar --no-pager
+    check progress "--no-pager --cargo-quiet --no-fail-fast" --show-progress bar
+    check overrides "--cargo-quiet --no-fail-fast" --no-pager --show-progress=counter
+    check hide "--no-pager --cargo-quiet --no-fail-fast" --hide-progress-bar
+    check cargo_verbose "$output --no-fail-fast" --cargo-verbose -p foo
+    check list_default "--no-pager --cargo-quiet" list -p foo
+    check list_quiet "--no-pager" list --cargo-quiet -p foo
+    check list_verbose "--no-pager" list --cargo-verbose -p foo
+    check list_explicit "" list --cargo-quiet --no-pager
+    check list_after_dd "--no-pager --cargo-quiet" list -- --no-pager
+    EON_TEST_VERBOSE=1 check verbose "$output --status-level pass --no-fail-fast" -p foo
+    EON_TEST_VERBOSE=1 check verbose_sl "$output --no-fail-fast" --status-level fail -p foo
+    EON_TEST_VERBOSE=1 check verbose_no_run "--no-pager" --no-run -p foo
     check doc_default "-q" --doc -p foo
     for f in -v -rv -rq; do check "doc_$f" "" --doc "$f" -p foo; done
     check doc_pvenus "-q" --doc -pvenus
