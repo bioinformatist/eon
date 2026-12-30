@@ -115,7 +115,9 @@ XDG_CONFIG_HOME is unset, empty or relative. The fallback ignores an empty or
 relative HOME too. If Eon has found its own configuration home but the fallback
 has no path left, the error is `cannot locate config: set ROTA_CONFIG`.
 A present Eon file wins even when ROTA_CONFIG is set;
-an unreadable or invalid Eon file exits 2 instead of falling back. The fallback
+an unreadable or invalid Eon file exits 2 instead of falling back.
+A broken link at `agent.toml` fails instead of falling back.
+When `agent.toml` is absent, a broken link at the fallback path fails and an empty `ROTA_CONFIG` is refused rather than treated as unset. The fallback
 is transitional and is removed with rota retirement (`eon-eon-agent-lr8sx.20`).
 No command migrates or rewrites these configuration files.
 Without a nonempty EON_CONFIG_HOME or an absolute XDG_CONFIG_HOME, HOME must be an absolute path.

@@ -324,3 +324,61 @@ fn popup_pin_refuses_without_rescue_from_an_available_backend_or_fallback() {
         }
     }
 }
+
+#[test]
+fn broken_links_and_empty_rota_config_fail_without_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    config(root, "claude", "");
+    let xdg = root.join("xdg");
+    let xdg_cfg = xdg.join("rota/config.toml");
+    fs::create_dir_all(xdg_cfg.parent().unwrap()).unwrap();
+    fs::copy(root.join("agent.toml"), &xdg_cfg).unwrap();
+    let (broken, good) = (root.join("broken.toml"), root.join("good.toml"));
+    std::os::unix::fs::symlink(root.join("missing"), &broken).unwrap();
+    std::os::unix::fs::symlink(root.join("agent.toml"), &good).unwrap();
+    let invoke = |envs: &[(&str, &std::ffi::OsStr)]| {
+        Command::new(env!("CARGO_BIN_EXE_rota"))
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .envs(envs.iter().copied())
+            .current_dir(root)
+            .args(["launch", "--popup", "--dry-run"])
+            .output()
+            .unwrap()
+    };
+    let mut failures = Vec::new();
+    let mut check_err = |envs: &[(&str, &std::ffi::OsStr)], expect: &str| {
+        let out = invoke(envs);
+        let (code, stderr) = (out.status.code(), String::from_utf8(out.stderr).unwrap());
+        let want = format!("rota: {expect}\n");
+        if code != Some(2) || stderr != want {
+            failures.push(format!(
+                "{envs:?}: code={code:?} stderr={stderr:?} want={want:?}"
+            ));
+        }
+    };
+    let (x, empty) = (xdg.as_os_str(), std::ffi::OsStr::new(""));
+    check_err(
+        &[("ROTA_CONFIG", broken.as_os_str()), ("XDG_CONFIG_HOME", x)],
+        &format!("cannot read config: broken link {}", broken.display()),
+    );
+    check_err(
+        &[("ROTA_CONFIG", empty), ("XDG_CONFIG_HOME", x)],
+        "ROTA_CONFIG is set but empty",
+    );
+    check_err(&[("ROTA_CONFIG", empty)], "ROTA_CONFIG is set but empty");
+    fs::remove_file(&xdg_cfg).unwrap();
+    std::os::unix::fs::symlink(root.join("missing"), &xdg_cfg).unwrap();
+    check_err(
+        &[("XDG_CONFIG_HOME", x)],
+        &format!("cannot read config: broken link {}", xdg_cfg.display()),
+    );
+    for rota in [std::ffi::OsStr::new("agent.toml"), good.as_os_str()] {
+        let out = invoke(&[("ROTA_CONFIG", rota)]);
+        if !out.status.success() {
+            failures.push(format!("{rota:?}: {out:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}

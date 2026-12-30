@@ -10,6 +10,12 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- On Linux, `eon agent` and an Agent popup with the `auto` command now fail
+  instead of falling back when `agent.toml` is a broken link, or when
+  `agent.toml` is absent and the rota fallback is a broken link or
+  `ROTA_CONFIG` is set but empty. Standalone `rota`, also on Linux, now reports
+  a broken link at its configuration path and refuses an empty `ROTA_CONFIG`
+  (`eon-zipwh`, `eon-yyzgw`).
 - Eon's Bash adds your Carapace directory once before `~/.bashrc` runs, preserving command pins set there. Later `PATH` changes can still clear pins when Eon moves the Atuin fallback, updates the Carapace directory or activates mise (eon-g7yjb).
 - Eon waits up to two seconds to find Atuin and mise, though shell commands can still wait for a slow `PATH` folder. When its Atuin integration is on, a folder stays silent and no Atuin turns up, Eon names the folder and leaves Atuin history search off in that shell (eon-0o1o7).
 - Boat's local fallback respects shell job control and `nohup` and, for a

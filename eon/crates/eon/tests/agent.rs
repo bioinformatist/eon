@@ -207,6 +207,16 @@ fn agent_config_prefers_eon_then_rota_and_preserves_bad_primary() {
     status(&fallback, "fallback");
     config(&primary, "primary");
     status(&primary, "primary");
+    let empty_rota = Command::new(env!("CARGO_BIN_EXE_eon"))
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", root)
+        .env("EON_CONFIG_HOME", root.join("eon"))
+        .env("ROTA_CONFIG", "")
+        .args(["agent", "status", "--json"])
+        .output()
+        .unwrap();
+    assert!(empty_rota.status.success(), "{empty_rota:?}");
     let output = run(root, &["status"]);
     assert!(
         String::from_utf8(output.stdout)

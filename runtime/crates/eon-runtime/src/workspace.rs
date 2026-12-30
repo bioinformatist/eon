@@ -2685,7 +2685,7 @@ impl Workspace {
         prepare: &mut impl FnMut(&PopupCommand, &Path) -> Result<PreparedCommand, String>,
     ) -> Result<SessionOperation, Failure> {
         let prepared = prepare(&definition.command, &popup.launch_directory)
-            .map_err(|detail| action_error("popup-command", detail))?;
+            .map_err(|detail| super::control::failure("popup-command", detail))?;
         let command = if definition.id == FILES_ENTRY {
             LaunchCommand::Files {
                 argv: prepared.argv,

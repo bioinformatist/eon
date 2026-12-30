@@ -91,34 +91,52 @@ fn usage(host: &Host<'_>) -> String {
     }
 }
 
+fn fallback_config_candidate(
+    var: impl Fn(&'static str) -> Option<std::ffi::OsString>,
+) -> Result<Option<PathBuf>, String> {
+    if let Some(value) = var("ROTA_CONFIG") {
+        if value.is_empty() {
+            return Err("ROTA_CONFIG is set but empty".into());
+        }
+        return Ok(Some(PathBuf::from(value)));
+    }
+    let abs = |name| var(name).map(PathBuf::from).filter(|p| p.is_absolute());
+    Ok(abs("XDG_CONFIG_HOME")
+        .or_else(|| abs("HOME").map(|home| home.join(".config")))
+        .map(|root| root.join("rota/config.toml")))
+}
+
 fn fallback_config_path(
     var: impl Fn(&'static str) -> Option<std::ffi::OsString>,
 ) -> Result<PathBuf, String> {
-    let abs = |name| var(name).map(PathBuf::from).filter(|p| p.is_absolute());
-    var("ROTA_CONFIG")
-        .map(PathBuf::from)
-        .or_else(|| {
-            abs("XDG_CONFIG_HOME")
-                .or_else(|| abs("HOME").map(|home| home.join(".config")))
-                .map(|root| root.join("rota/config.toml"))
-        })
-        .ok_or_else(|| "cannot locate config: set ROTA_CONFIG".into())
+    fallback_config_candidate(var)?.ok_or_else(|| "cannot locate config: set ROTA_CONFIG".into())
 }
 
 /// Locates configuration without parsing it or running any backend checks.
 /// Relative candidates use `directory`; reported paths keep their literal spelling.
 pub fn config_source(primary: Option<&Path>, directory: &Path) -> Result<Option<PathBuf>, String> {
-    let exists = |path: &Path| match fs::metadata(directory.join(path)) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(format!("cannot read config: {error}")),
+    let exists = |path: &Path| {
+        let full = directory.join(path);
+        match fs::symlink_metadata(&full) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(format!("cannot read config: {error}")),
+            Ok(meta) if !meta.is_symlink() => Ok(true),
+            Ok(_) => match fs::metadata(&full) {
+                Ok(_) => Ok(true),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(format!(
+                    "cannot read config: broken link {}",
+                    path.display()
+                )),
+                Err(error) => Err(format!("cannot read config: {error}")),
+            },
+        }
     };
     if let Some(path) = primary
         && exists(path)?
     {
         return Ok(Some(path.to_owned()));
     }
-    let Ok(path) = fallback_config_path(env::var_os) else {
+    let Some(path) = fallback_config_candidate(env::var_os)? else {
         return Ok(None);
     };
     Ok(exists(&path)?.then_some(path))
@@ -431,6 +449,18 @@ mod tests {
                 .map(PathBuf::from)
                 .ok_or_else(|| "cannot locate config: set ROTA_CONFIG".into());
             assert_eq!(fallback_config_path(var), expected, "{xdg:?} {home:?}");
+        }
+        for (rota, expected) in [
+            ("", Err("ROTA_CONFIG is set but empty")),
+            ("rel.toml", Ok("rel.toml")),
+        ] {
+            let var = |name: &str| match name {
+                "ROTA_CONFIG" => Some(rota.into()),
+                "XDG_CONFIG_HOME" => Some("/x".into()),
+                _ => None,
+            };
+            let expected = expected.map(PathBuf::from).map_err(String::from);
+            assert_eq!(fallback_config_path(var), expected, "{rota:?}");
         }
     }
 

@@ -17161,6 +17161,113 @@ fn agent_auto_popup_pins_the_resume_store_and_shares_cli_admission() {
     check_agent_auto_popup(true, None, true);
 }
 
+#[cfg(target_os = "linux")]
+fn check_agent_auto_popup_refusal(case: &str) {
+    use eon_workspace_protocol::v52::MAX_DETAIL_BYTES;
+    let window = PairWindow::new();
+    let launched = window.root.join("launched");
+    executable(
+        &window.root.join("session-bin/claude"),
+        format!("#!/bin/sh\necho ran >> '{}'\n", launched.display()),
+    );
+    let valid = window.root.join("valid.toml");
+    fs::write(&valid, "state_file='s'\nlog_file='l'\n[[backends]]\nname='ok'\nroles=['implement']\nguard=['true']\nallow_unknown_quota=true\n[backends.commands]\nmedium=['true','{prompt}']\nhigh=['true','{prompt}']\n").unwrap();
+    let xdg = window.root.join("xdg-config");
+    let link_err = |path: &Path| {
+        symlink(window.root.join("missing"), path).unwrap();
+        format!("cannot read config: broken link {}", path.display())
+    };
+    let (rota, expect) = match case {
+        "broken-primary" => (valid.clone(), link_err(&window.config.join("agent.toml"))),
+        "broken-fallback" => {
+            let path = window.root.join("broken.toml");
+            let err = link_err(&path);
+            (path, err)
+        }
+        "broken-long-fallback" => {
+            let dir = (0..6).fold(window.root.clone(), |p, _| p.join("d".repeat(200)));
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("broken.toml");
+            assert!(path.is_absolute() && path.as_os_str().len() > MAX_DETAIL_BYTES);
+            let err = link_err(&path);
+            (path, err)
+        }
+        "empty-with-xdg" => {
+            fs::create_dir_all(xdg.join("rota")).unwrap();
+            fs::copy(&valid, xdg.join("rota/config.toml")).unwrap();
+            (PathBuf::new(), "ROTA_CONFIG is set but empty".into())
+        }
+        _ => (PathBuf::new(), "ROTA_CONFIG is set but empty".into()),
+    };
+    let mut command = window.scrollback_command();
+    command
+        .env("ROTA_CONFIG", &rota)
+        .env("XDG_CONFIG_HOME", &xdg);
+    let mut supervisor = window.start_ready(command);
+    pick_editor_popup_tab(&window);
+    let Response::Failure(error) = window.invoke_popup("agent-bad", "agent", None) else {
+        panic!("{case}: Agent popup must refuse");
+    };
+    assert_eq!(error.code, "popup-command", "{case}: {error:?}");
+    if expect.len() > MAX_DETAIL_BYTES {
+        assert!(
+            error.detail.starts_with("cannot read config: broken link "),
+            "{case}: {error:?}"
+        );
+        assert!(error.detail.len() <= MAX_DETAIL_BYTES, "{case}: {error:?}");
+        assert!(expect.starts_with(&error.detail), "{case}: {error:?}");
+    } else {
+        assert_eq!(error.detail, expect, "{case}");
+    }
+    assert!(!launched.exists(), "{case}: built-in agent started");
+    let cli = eon_command(&window.binary)
+        .env("HOME", &window.home)
+        .env("EON_CONFIG_HOME", &window.config)
+        .env("XDG_CONFIG_HOME", &xdg)
+        .env("ROTA_CONFIG", &rota)
+        .current_dir(&window.home)
+        .args(["agent", "status"])
+        .output()
+        .unwrap();
+    assert_eq!(cli.status.code(), Some(2), "{case}: {cli:?}");
+    assert_eq!(
+        String::from_utf8(cli.stderr).unwrap().trim(),
+        format!("eon agent: {expect}"),
+        "{case}"
+    );
+    window.stop_generation(&mut supervisor);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_auto_popup_and_cli_refuse_broken_primary_link() {
+    check_agent_auto_popup_refusal("broken-primary");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_auto_popup_and_cli_refuse_broken_fallback_link() {
+    check_agent_auto_popup_refusal("broken-fallback");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_auto_popup_and_cli_refuse_long_broken_fallback_link() {
+    check_agent_auto_popup_refusal("broken-long-fallback");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_auto_popup_and_cli_refuse_empty_rota_config_with_xdg() {
+    check_agent_auto_popup_refusal("empty-with-xdg");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn agent_auto_popup_and_cli_refuse_empty_rota_config_without_xdg() {
+    check_agent_auto_popup_refusal("empty-no-xdg");
+}
+
 /// The built-in Agent popup reopens its tab's Claude conversation, and the record
 /// of it ends with the tab and with the window, not with a lost supervisor (EON-C10).
 #[test]
