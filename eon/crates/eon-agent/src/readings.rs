@@ -606,9 +606,15 @@ fn read_quota(
 
 pub fn recheck_cap(backend: &Backend, reading: &mut Reading) -> Result<(), String> {
     if let Some(cap) = &backend.cap {
-        reading.running = running(cap)?;
+        let busy = |count| format!("busy ({count} running)");
+        reading.running = running(cap).inspect_err(|problem| {
+            if reading.problem.is_none() || reading.problem == Some(busy(reading.running)) {
+                reading.problem = Some(problem.clone());
+            }
+            reading.running = 0;
+        })?;
         if reading.running >= cap.max {
-            return Err(format!("busy ({} running)", reading.running));
+            return Err(busy(reading.running));
         }
     }
     Ok(())

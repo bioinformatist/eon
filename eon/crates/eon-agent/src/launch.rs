@@ -450,7 +450,6 @@ pub(crate) fn prepare_pick(
     }
     if let Err(problem) = readings::recheck_cap(backend, &mut readings[pick.index]) {
         log(config, entry, readings, None, None)?;
-        attempt.reason(&backend.name, &problem);
         return Err((wait::HOLD, problem));
     }
     in_time(config, entry, readings, attempt, false)
@@ -824,6 +823,20 @@ pub(crate) fn admit_with(
     if mode == AdmitMode::Real || (mode == AdmitMode::Precheck && result.is_err()) {
         log(config, &entry, &readings, result.as_ref().ok(), None)?;
     }
+    let pick = result.map_err(|e| (e.code, e.message)).and_then(|pick| {
+        let trust = match (mode, &config.backends[pick.index].trusted_settings) {
+            (AdmitMode::Real, Some(p)) => trust_bytes(p, cwd).map_err(io_failure)?.map(|b| (p, b)),
+            _ => None,
+        };
+        in_time(config, &entry, &readings, attempt, dry_run)?;
+        if let Some((path, bytes)) = trust {
+            atomic_write(path, &bytes).map_err(io_failure)?;
+        }
+        if mode == AdmitMode::Real {
+            prepare_pick(config, &entry, &pick, &mut readings, attempt)?;
+        }
+        Ok(pick)
+    });
     print_readings(
         config,
         &indices,
@@ -832,20 +845,8 @@ pub(crate) fn admit_with(
         host.program,
         attempt,
     );
-    let pick = result.map_err(|e| (e.code, e.message))?;
-    let trust = match (mode, &config.backends[pick.index].trusted_settings) {
-        (AdmitMode::Real, Some(p)) => trust_bytes(p, cwd).map_err(io_failure)?.map(|b| (p, b)),
-        _ => None,
-    };
-    in_time(config, &entry, &readings, attempt, dry_run)?;
-    if let Some((path, bytes)) = trust {
-        atomic_write(path, &bytes).map_err(io_failure)?;
-    }
-    if mode == AdmitMode::Real {
-        prepare_pick(config, &entry, &pick, &mut readings, attempt)?;
-    }
     Ok(Admission {
-        pick,
+        pick: pick?,
         project: projects::Chosen::of(project.as_ref()),
         readings,
         ledger,
@@ -874,9 +875,11 @@ fn start(
     let project = projects::Chosen::selected(project.as_ref(), config);
     let backend = &config.backends[pick.index];
     if pick.fallback {
-        eprintln!(
+        let _ = writeln!(
+            std::io::stderr(),
             "{}: FALLBACK {} (no normal backend available)",
-            host.program, backend.name
+            host.program,
+            backend.name
         );
     }
     if options.json {
@@ -887,7 +890,10 @@ fn start(
             backend.name
         );
     } else {
-        println!("pick: {}", backend.name);
+        let result = crate::cli::output(format_args!("pick: {}", backend.name));
+        if options.dry_run {
+            result?;
+        }
     }
     let command = argv_of(options, backend).expect("admission checked the popup command");
     let overlay =
@@ -909,11 +915,10 @@ fn start(
     };
     let parts = command::expand(&command, &values);
     if options.dry_run {
-        println!(
+        return crate::cli::output(format_args!(
             "command: {}",
             display(backend, &parts, &prepared.prompt_path)
-        );
-        return Ok(());
+        ));
     }
     let prompt = prepared
         .brief

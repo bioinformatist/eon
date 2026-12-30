@@ -220,9 +220,9 @@ fn run(
     if matches!(args.as_slice(), [h] if is_help(h))
         || matches!(args.as_slice(), [c, h] if own_help(c) && is_help(h))
     {
-        println!("{usage}");
+        output(usage)?;
         if let Some(notice) = host.notice {
-            println!("{notice}");
+            output(notice)?;
         }
         return Ok(0);
     }
@@ -239,7 +239,7 @@ fn run(
     }
     if args.first().is_some_and(|s| s == "retire") {
         if args[1..] == ["--help"] || args[1..] == ["-h"] {
-            println!("{}", crate::cleanup::help(host.program));
+            output(crate::cleanup::help(host.program))?;
             return Ok(0);
         }
         let options = crate::cleanup::parse(&args[1..])?;
@@ -356,13 +356,13 @@ fn run(
             }
             value
         }).collect();
-        println!("{}", serde_json::to_string_pretty(&status).unwrap());
+        output(serde_json::to_string_pretty(&status).unwrap())?;
     } else {
         if host.report_config_file {
-            println!("config: {}", config_path.display());
+            output(format_args!("config: {}", config_path.display()))?;
         }
         for (b, r) in config.backends.iter().zip(&readings) {
-            println!(
+            output(format_args!(
                 "{}: implement={} review={} lead={} running={} {}",
                 b.name,
                 status_for(&config, b, r, Role::Implement, host.program),
@@ -370,7 +370,7 @@ fn run(
                 status_for(&config, b, r, Role::Lead, host.program),
                 r.running,
                 r.detail
-            );
+            ))?;
         }
     }
     Ok(0)
@@ -411,6 +411,13 @@ pub fn main(arguments: impl Iterator<Item = std::ffi::OsString>, host: &Host<'_>
             print_error(host.program, &message);
             ExitCode::from(code)
         }
+    }
+}
+
+pub(crate) fn output(line: impl std::fmt::Display) -> Result<(), launch::Failure> {
+    match writeln!(std::io::stdout(), "{line}") {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(launch::io_failure(e)),
+        _ => Ok(()),
     }
 }
 

@@ -3,6 +3,46 @@
 
 use std::{fs, process::Command};
 
+fn help_and_status(check: impl Fn(&mut Command)) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    let text = "state_file='state'\nlog_file='log'\n[[backends]]\nname='test'\nroles=[]\n\
+                guard=['true']\nallow_unknown_quota=true\n[backends.commands]\n\
+                medium=['true','{prompt}']\nhigh=['true','{prompt}']";
+    fs::write(&config, text).unwrap();
+    for args in ["status --json", "status", "--help", "retire --help"] {
+        check(
+            Command::new(env!("CARGO_BIN_EXE_rota"))
+                .env("ROTA_CONFIG", &config)
+                .current_dir(dir.path())
+                .args(args.split_whitespace()),
+        );
+    }
+}
+
+#[test]
+fn closed_stdout_keeps_help_and_status_successful() {
+    help_and_status(|cmd| {
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        let out = cmd.stdout(writer).output().unwrap();
+        assert!(
+            out.status.success() && out.stderr.is_empty(),
+            "{cmd:?}: {out:?}"
+        );
+    });
+}
+
+#[test]
+fn result_write_errors_fail_help_and_status() {
+    help_and_status(|cmd| {
+        let full = fs::File::options().write(true).open("/dev/full").unwrap();
+        let out = cmd.stdout(full).output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{cmd:?}: {out:?}");
+        assert_eq!(String::from_utf8(out.stderr).unwrap().lines().count(), 1);
+    });
+}
+
 #[test]
 fn status_reports_quota_and_never_refreshes() {
     let dir = tempfile::tempdir().unwrap();

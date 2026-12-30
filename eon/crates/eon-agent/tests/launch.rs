@@ -212,6 +212,50 @@ fn exec_wait_needs_the_executable_argv_and_environment() {
 }
 
 #[test]
+fn closed_output_preserves_the_launch_and_backend_exit_status() {
+    for (fallback, dry_run) in [(false, false), (true, false), (false, true)] {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        let config = dir.join("config.toml");
+        let route = if fallback { "fallback='test'" } else { "" };
+        let roles = if fallback { "[]" } else { "['implement']" };
+        let command = "['sh', '-c', 'touch started && exit 37', '{prompt}']";
+        fs::write(dir.join("brief"), "work").unwrap();
+        fs::write(
+            &config,
+            format!(
+                "state_file='state/last'\nlog_file='state/log'\n{route}\n\
+                 [[backends]]\nname='test'\nroles={roles}\nguard=['true']\n\
+                 allow_unknown_quota=true\n[backends.commands]\nmedium={command}\nhigh={command}\n"
+            ),
+        )
+        .unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_rota"));
+        cmd.env("ROTA_CONFIG", config).current_dir(dir);
+        cmd.arg("launch").args(dry_run.then_some("--dry-run"));
+        let (reader, writer) = std::io::pipe().unwrap();
+        drop(reader);
+        if fallback {
+            cmd.stderr(writer);
+        } else {
+            cmd.stdout(writer);
+        }
+        let out = cmd.arg("brief").output().unwrap();
+        let code = if dry_run { 0 } else { 37 };
+        assert_eq!(dir.join("started").exists(), !dry_run, "{out:?}");
+        assert_eq!(out.status.code(), Some(code), "{out:?}");
+        if dry_run {
+            let notices = String::from_utf8(out.stderr).unwrap().lines().count();
+            let full = fs::File::options().write(true).open("/dev/full").unwrap();
+            let out = cmd.stdout(full).output().unwrap();
+            assert_eq!(out.status.code(), Some(1), "{out:?}");
+            let lines = String::from_utf8(out.stderr).unwrap().lines().count();
+            assert_eq!(lines, notices + 1);
+        }
+    }
+}
+
+#[test]
 fn dry_run_picks_in_order_renders_and_changes_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let dir = fs::canonicalize(dir.path()).unwrap();
@@ -302,12 +346,12 @@ high = ['never-start-this', '--model', 'high', '{{prompt}}']
 #[test]
 fn process_cap_follows_account_directory_and_executable_symlinks() {
     use rota::{config::Cap, readings::running};
-    let dir = tempfile::tempdir().unwrap();
-    let dir = fs::canonicalize(dir.path()).unwrap();
+    let root = tempfile::tempdir().unwrap();
+    let dir = fs::canonicalize(root.path()).unwrap().join("work");
+    fs::create_dir(&dir).unwrap();
     let account = dir.join("account");
     let alias = dir.join("alias");
     fs::create_dir(&account).unwrap();
-    symlink(&account, &alias).unwrap();
     let cap = Cap {
         max: 1,
         executable: "bash".into(),
@@ -326,17 +370,42 @@ fn process_cap_follows_account_directory_and_executable_symlinks() {
         .spawn()
         .unwrap();
     wait_for_exec(&mut child, &tool("bash"));
+    let before = running(&cap);
+    symlink(&account, &alias).unwrap();
     let count = running(&cap);
     let mut config =
         rota::config::Config::parse(include_str!("../config.example.toml"), "rota").unwrap();
     config.backends[0].cap = Some(cap);
     let mut reading = rota::decision::Reading::default();
     let rechecked = rota::readings::recheck_cap(&config.backends[0], &mut reading);
+    reading.problem = rechecked.err();
+    // As in a pre-refresh refusal, keep the busy reading, then make /proc/PID/cwd unreadable.
+    let next = root.path().join("next");
+    for _ in 0..18 {
+        fs::create_dir(&next).unwrap();
+        fs::rename(&dir, next.join("x".repeat(240))).unwrap();
+        fs::rename(&next, &dir).unwrap();
+    }
+    let mut last = reading.clone();
+    let error = rota::readings::recheck_cap(&config.backends[0], &mut last);
+    let mut blocked = rota::decision::Reading {
+        problem: Some("guard failed".into()),
+        quota_problem: Some("quota unreadable".into()),
+        ..Default::default()
+    };
+    let blocked_error = rota::readings::recheck_cap(&config.backends[0], &mut blocked);
     child.kill().unwrap();
     child.wait().unwrap();
-    assert_eq!(count.unwrap(), 1);
-    assert!(rechecked.unwrap_err().contains("busy"));
+    assert_eq!((before.unwrap(), count.unwrap()), (0, 1));
+    assert!(reading.problem.unwrap().contains("busy"));
     assert_eq!(reading.running, 1);
+    let error = error.unwrap_err();
+    assert_eq!(error, "cannot inspect matching process working directory");
+    assert_eq!(blocked_error.unwrap_err(), error);
+    assert_eq!(blocked.problem.as_deref(), Some("guard failed"));
+    assert_eq!(blocked.quota_problem.as_deref(), Some("quota unreadable"));
+    assert_eq!(last.running, 0);
+    assert_eq!(last.problem, Some(error));
 }
 
 #[test]

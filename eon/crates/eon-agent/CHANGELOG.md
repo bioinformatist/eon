@@ -5,6 +5,11 @@ see.
 
 ## Unreleased
 
+- When a backend fills up or its process count becomes unreadable during
+  preparation, `rota launch` and `rota run` report the final reason in both
+  the terminal and the decision log (eon-zcrdo).
+- Closing an output pipe no longer interrupts `rota --help`, `rota retire --help`,
+  `rota status` or `rota launch`, including dry runs (eon-py5re).
 - `rota run` checks the brief and working directory paths before admission,
   stops workers across subgroups and keeps the command's exit status when the
   main process exits and its cgroup entry shows the unit root itself as deleted

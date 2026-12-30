@@ -828,6 +828,10 @@ fn admit(
         readings::check(backend, cwd, mode, &ledger, host.session)
     });
     log(config, &entry, &readings, pick.as_ref().ok(), None)?;
+    let pick = pick.map_err(|e| (e.code, e.message)).and_then(|pick| {
+        prepare_pick(config, &entry, &pick, &mut readings, attempt)?;
+        Ok(pick)
+    });
     print_readings(
         config,
         &indices,
@@ -836,10 +840,8 @@ fn admit(
         host.program,
         attempt,
     );
-    let pick = pick.map_err(|e| (e.code, e.message))?;
-    prepare_pick(config, &entry, &pick, &mut readings, attempt)?;
     Ok(Admission {
-        pick,
+        pick: pick?,
         project: projects::Chosen::of(project.as_ref()),
         readings,
         ledger,

@@ -814,6 +814,65 @@ fn assert_refused(f: &Fixture, message: &str) {
     assert!(decisions.contains(r#""decision":"REFUSAL""#));
 }
 
+fn assert_cap_refusal(prepare: &str, reason: &str) {
+    use std::os::unix::process::CommandExt;
+    let run = "run --role review --name t --timeout 30 --brief ../brief.md";
+    let results = ["launch ../brief.md", run].map(|args| {
+        let f = fixture("", "", &run_table("brief", "['false']"));
+        // Only this launcher matches argv[0]. Initially its account alias is absent.
+        let name = f.dir.file_name().unwrap().to_str().unwrap();
+        let cap = format!(
+            "roles=['implement']\nprepare=[['sh','-ec','{prepare}']]\n\
+             cap={{max=1, executable='{name}', env={{ROTA_CONFIG='alias'}}}}"
+        );
+        let config = fs::read_to_string(&f.config).unwrap();
+        fs::write(&f.config, config.replace("roles = []", &cap)).unwrap();
+        let cwd = f.dir.join("work");
+        fs::create_dir(&cwd).unwrap();
+        let out = Command::new(env!("CARGO_BIN_EXE_rota"))
+            .arg0(name)
+            .current_dir(cwd)
+            .env("ROTA_CONFIG", &f.config)
+            .args(args.split_whitespace())
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(75), "{args}: {out:?}");
+        let log = fs::read_to_string(f.dir.join("state/decisions.jsonl")).unwrap();
+        (args, text(&out.stderr), log)
+    });
+    for (args, err, log) in results {
+        let mut rows = log
+            .lines()
+            .map(|s| serde_json::from_str::<serde_json::Value>(s).unwrap());
+        assert_eq!(rows.next().unwrap()["decision"], "pick", "{log}");
+        let last = rows.next_back().unwrap();
+        assert_eq!(last["decision"], "REFUSAL");
+        let reading = &last["readings"][0];
+        assert_eq!(reading["availability"], reason, "{log}");
+        if reason.starts_with("busy") {
+            assert_eq!(reading["reading"]["running"], 1);
+        } else {
+            assert_eq!(reading["reading"]["problem"], reason);
+        }
+        assert_eq!(err.matches("fake [").count(), 1, "{args}: {err}");
+        assert!(err.contains(&format!("fake [{reason}]")), "{args}: {err}");
+    }
+}
+
+#[test]
+fn launch_and_run_report_a_busy_cap_after_prepare() {
+    assert_cap_refusal("ln -s ../config.toml alias", "busy (1 running)");
+}
+
+#[test]
+fn launch_and_run_report_an_unreadable_cap_after_prepare() {
+    // Move the launcher's cwd beyond the /proc link buffer, leaving config and log in place.
+    assert_cap_refusal(
+        "cd ..; for i in $(seq 18); do mkdir next; mv work next/$(printf %0240d 0); mv next work; done",
+        "cannot inspect matching process working directory",
+    );
+}
+
 #[test]
 fn guard_and_quota_refusals_start_nothing() {
     let marker = "['touch', 'ran']";
