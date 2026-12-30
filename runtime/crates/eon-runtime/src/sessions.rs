@@ -768,9 +768,10 @@ pub(super) fn untracked_runs(
     generation: &str,
     owned: &[RunningSession],
     deadline: Instant,
-) -> Result<Vec<ManagedCandidate>, String> {
+) -> Result<(Vec<ManagedCandidate>, usize), String> {
     let mut scan = Scan::default();
-    discover(root, mode, generation, owned, deadline, &mut scan, |_| {})
+    let runs = discover(root, mode, generation, owned, deadline, &mut scan, |_| {})?;
+    Ok((runs, scan.pending.len()))
 }
 
 #[derive(Default)]
@@ -2442,6 +2443,10 @@ impl RunningSession {
         matches!(self.reap, Reap::Pending(_))
     }
 
+    pub(super) fn reaping(&self) -> bool {
+        matches!(self.reap, Reap::Pending(_) | Reap::Reported)
+    }
+
     pub(super) fn record_reap_failure(&mut self) -> bool {
         std::mem::replace(&mut self.reap, Reap::Reported) != Reap::Reported
     }
@@ -2604,6 +2609,8 @@ impl FailedStarts {
             if Instant::now() >= deadline {
                 return Err("failed terminal start cleanup is unconfirmed; retained children are still running".into());
             }
+            #[cfg(test)]
+            drop(tests::FINISH_GATE.take());
             thread::sleep(Duration::from_millis(1));
         }
     }
@@ -3765,7 +3772,8 @@ pub(crate) mod tests {
     };
 
     thread_local! {
-        pub(super) static REAP_GATE: std::cell::Cell<Option<std::process::ChildStdin>> = const { std::cell::Cell::new(None) };
+        pub(crate) static REAP_GATE: std::cell::Cell<Option<std::process::ChildStdin>> = const { std::cell::Cell::new(None) };
+        pub(crate) static FINISH_GATE: std::cell::Cell<Option<std::process::ChildStdin>> = const { std::cell::Cell::new(None) };
         static WAIT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
         pub(crate) static UNREADABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(crate) static ON_OBSERVE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
@@ -3791,7 +3799,7 @@ pub(crate) mod tests {
         let run = leased_orbit(&root, "exec sleep 300");
         let run_id = run.run_id().to_owned();
         release_lease(run);
-        let candidates = super::untracked_runs(
+        let (candidates, pending) = super::untracked_runs(
             &root,
             super::LaunchMode::Workspace,
             "g1-00000000000000000000000000000001",
@@ -3799,6 +3807,7 @@ pub(crate) mod tests {
             Instant::now() + Duration::from_secs(5),
         )
         .unwrap();
+        assert_eq!(pending, 0);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].identity.run_id, run_id);
         // Discovery still has its candidates, yet another caller can lease the same live run.
@@ -5324,6 +5333,10 @@ pub(crate) mod tests {
         tombstoned_host(root, number, reason, None)
     }
 
+    pub(crate) fn wait_for_host(session: &mut RunningSession) {
+        assert!(session.child.as_mut().unwrap().wait().unwrap().success());
+    }
+
     pub(crate) fn tombstoned_host(
         root: &Path,
         number: usize,
@@ -6180,6 +6193,24 @@ pub(crate) mod tests {
             fs::remove_file(&record).unwrap();
         }
         (super::FailedStarts(vec![start], vec![]), input, pid, hold)
+    }
+
+    pub(crate) fn retain_published(mut session: RunningSession) -> super::FailedStarts {
+        let start = super::FailedStart {
+            child: session.child.take().unwrap(),
+            claim: super::ReadyClaim {
+                file: fs::File::open(&session.record).unwrap(),
+                path: session.record.clone(),
+                object: session.record_object,
+            },
+            terminal: session.id.clone(),
+            run_id: session.run_id().into(),
+            generation: session.identity.component_generation.clone(),
+            socket: session.endpoint.clone(),
+            exited: false,
+        };
+        release_lease(session);
+        super::FailedStarts(vec![start], vec![])
     }
 
     fn wait_reaped(failed: &mut super::FailedStarts, log: &DiagnosticLog) {

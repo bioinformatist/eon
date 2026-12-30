@@ -2203,7 +2203,7 @@ fn control(
             caller,
             action,
             &snapshot,
-            (tab, target_label),
+            (tab, target_label, None),
             (json, yes),
         );
     }
@@ -3025,7 +3025,7 @@ fn close_inspected(
     caller: Option<String>,
     action: Action,
     snapshot: &Snapshot,
-    (tab, target_label): (&str, String),
+    (tab, target_label, window): (&str, String, Option<String>),
     (json, yes): (bool, bool),
 ) -> Result<i32, String> {
     let socket = &resolved.socket;
@@ -3034,8 +3034,11 @@ fn close_inspected(
     let warn = !yes && !json && std::io::stdin().is_terminal();
     // A popup hide outside a terminal asks only about runs in no tab, and takes no --yes.
     let (retry, refusal) = if popup {
+        let selector = window
+            .map(|id| format!(" --window {id}"))
+            .unwrap_or_default();
         let refusal = format!(
-            "hiding {target_label} would also stop runs in no tab; nothing was stopped; use eon tab close {tab} --yes"
+            "hiding {target_label} would also stop runs in no tab; nothing was stopped; use eon{selector} tab close {tab} --yes"
         );
         ("rerun", Some(refusal))
     } else {
@@ -3410,10 +3413,13 @@ fn hide_popup(
         Ok(caller) => caller,
         Err(error) => return report_failure(&error, json),
     };
+    let explicit_window = target.window.is_some();
     let resolved = match resolve_workspace(inputs, target, caller.as_deref()) {
         Ok(resolved) => resolved,
         Err(error) => return report_failure(&error, json),
     };
+    let window = explicit_window
+        .then(|| windows::canonical_window_id(resolved.window.as_deref(), &resolved.generation));
     let snapshot = match inspect(&resolved.socket, caller.as_deref(), &resolved.label) {
         Ok(snapshot) => snapshot,
         Err(error) => return report_failure(&error, json),
@@ -3436,7 +3442,7 @@ fn hide_popup(
         caller,
         action,
         &snapshot,
-        (&tab.id, format!("popup {popup}")),
+        (&tab.id, format!("popup {popup}"), window),
         (json, false),
     )
 }
@@ -7343,6 +7349,29 @@ mod tests {
             close_tab(&snap, &close_t2, true).unwrap_err().code,
             "unknown-tab"
         );
+
+        let mut snap = base_snapshot();
+        snap.tabs[1].columns[0].panes[0].label = PANE_LABEL.into();
+        snap.entries[0].label = DISPLAY_NAME.into();
+        snap.busy.as_mut().unwrap().terminals = vec![
+            busy_item("t2", TargetId::Pane("p2".into()), "s2", PANE_LABEL),
+            busy_item("t2", TargetId::Popup("u1".into()), "s4", DISPLAY_NAME),
+        ];
+        let expected = "{\"focus\":null,\"created_build\":\"g1-00000000000000000000000000000001\",\"active_build\":\"g1-00000000000000000000000000000001\",\
+             \"active_tab\":\"t1\",\"input_locked\":false,\"geometry\":{\"side_margin\":0,\"vertical_margin\":0},\
+             \"entries\":[{\"id\":\"git\",\"label\":\"A\u{2028}\u{202e}\u{301}B\",\"keybinding\":null,\"overridden_by\":null,\"default_keybinding\":null}],\
+             \"tabs\":[{\"id\":\"t1\",\"directory\":\"/\",\"pending\":false,\"selected_pane\":\"p1\",\"selected_popup\":null,\"attention_rollup\":null,\
+             \"panes\":[{\"id\":\"p1\",\"column\":1,\"expanded\":true,\"terminal\":\"s1\",\"live\":true,\"label\":\"p1\",\
+             \"pinned_name\":null,\"tag\":null,\"attention\":null}],\"popups\":[]},{\"id\":\"t2\",\"directory\":\"/\",\"pending\":false,\
+             \"selected_pane\":\"p2\",\"selected_popup\":null,\"attention_rollup\":null,\"panes\":[{\"id\":\"p2\",\"column\":1,\"expanded\":true,\
+             \"terminal\":\"s2\",\"live\":true,\"label\":\"p2  A\u{2028}\u{301}B\",\"pinned_name\":null,\"tag\":null,\"attention\":null},\
+             {\"id\":\"p3\",\"column\":1,\"expanded\":false,\"terminal\":\"s3\",\"live\":true,\"label\":\"p3\",\"pinned_name\":null,\"tag\":null,\"attention\":null}],\
+             \"popups\":[{\"id\":\"u1\",\"entry\":\"git\",\"terminal\":\"s4\",\"chosen\":false,\"attention\":null}]}],\"sidebar\":\"off\",\
+             \"codex_quota\":null,\"claude_quota\":null,\"google_quota\":null,\"codex_quota_failure\":null,\"claude_quota_failure\":null,\
+             \"google_quota_failure\":null,\"attention_queue\":[],\"running\":null,\"busy\":{\"terminals\":[{\"session\":\"s1\",\"tab\":\"t2\",\
+             \"pane\":\"p2\",\"popup\":null,\"terminal\":\"s2\",\"name\":\"p2  A\u{2028}\u{301}B\"},{\"session\":\"s1\",\"tab\":\"t2\",\
+             \"pane\":null,\"popup\":\"u1\",\"terminal\":\"s4\",\"name\":\"A\u{2028}\u{202e}\u{301}B\"}],\"omitted\":0}}\n";
+        assert_eq!(json_line(&json_output(&snap)), expected);
     }
 
     #[test]

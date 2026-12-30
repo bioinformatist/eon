@@ -2645,7 +2645,10 @@ names its socket. CLI JSON names a session `session` and a terminal
     that would end the window and stop a run in no tab stops nothing and
     fails `not-confirmed` (exit 1). Its detail is `hiding popup POPUP would
     also stop runs in no tab; nothing was stopped; use eon tab close TAB
-    --yes`. JSON has the error fields only, without `close`.
+    --yes`. If the command names a window with `--window`, the suggested
+    command names that same window by its full ID:
+    `eon --window ID tab close TAB --yes`. JSON has the error fields only,
+    without `close`.
   - `eon files reveal PATH [--tab TAB] [--json]` selects Files in the
     target tab of the addressed session. An explicit TAB may be inactive.
     With no TAB, the validated caller's tab is used, or the addressed

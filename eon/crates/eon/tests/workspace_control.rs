@@ -22044,6 +22044,10 @@ fn before_window_ends(action: ProtocolAction) -> Response {
 
 // Reply with a final close question. A second run appears before the JSON retry.
 fn final_question(args: &[&str], answer: Option<&[u8]>) -> (Output, usize) {
+    close_question(args, answer, last_popup_snapshot())
+}
+
+fn last_popup_snapshot() -> Snapshot {
     let Response::Snapshot(mut snapshot) =
         before_window_ends(ProtocolAction::Workspace(Action::Inspect))
     else {
@@ -22052,7 +22056,7 @@ fn final_question(args: &[&str], answer: Option<&[u8]>) -> (Output, usize) {
     snapshot.tabs[0].pending = false;
     snapshot.entries[0].id = "anima".into();
     snapshot.tabs[0].popups[0].entry = "anima".into();
-    close_question(args, answer, snapshot)
+    snapshot
 }
 
 fn close_question(args: &[&str], answer: Option<&[u8]>, snapshot: Snapshot) -> (Output, usize) {
@@ -22072,10 +22076,21 @@ fn answer_close(
     loose: &'static [usize],
     run: impl FnOnce(&mut Command, &Path) -> Output,
 ) -> (Output, usize) {
-    use eon_workspace_protocol::current as v;
     let root = temporary_directory();
-    let runtime = root.join("r");
-    let listener = generation_listener(&runtime, OTHER_BUILD);
+    let finish = close_server(&root.join("r"), snapshot, loose);
+    let output = run(quit_command(&root).args(args), &root);
+    let (attempts, _) = finish();
+    fs::remove_dir_all(root).unwrap();
+    (output, attempts)
+}
+
+fn close_server(
+    runtime: &Path,
+    snapshot: Snapshot,
+    loose: &'static [usize],
+) -> impl FnOnce() -> (usize, Vec<Request>) + use<> {
+    use eon_workspace_protocol::current as v;
+    let listener = generation_listener(runtime, OTHER_BUILD);
     let socket = listener
         .local_addr()
         .unwrap()
@@ -22084,18 +22099,25 @@ fn answer_close(
         .to_owned();
     let server = thread::spawn(move || {
         let mut attempts = 0;
+        let mut accepted = Vec::new();
         loop {
             let (mut stream, _) = listener.accept().unwrap();
             let bytes = read_request(&mut stream);
             if stop::is_reserved(&bytes) {
-                return attempts;
+                return (attempts, accepted);
             }
             let request = decode_request(&bytes).unwrap();
-            let response = match request.action {
+            let response = match request.action.clone() {
                 ProtocolAction::Workspace(Action::InspectPresentation | Action::InspectRuntime) => {
                     encode_lifecycle_response(&LifecycleResponse::Runtime(previous_runtime(
                         OTHER_BUILD,
                     )))
+                }
+                ProtocolAction::Workspace(Action::Inspect) if request.caller.is_some() => {
+                    encode_response(&Response::Failure(v::Failure {
+                        code: "unknown-caller".into(),
+                        detail: "caller belongs to another window".into(),
+                    }))
                 }
                 ProtocolAction::Workspace(Action::Inspect) => {
                     encode_response(&Response::Snapshot(snapshot.clone()))
@@ -22155,7 +22177,7 @@ fn answer_close(
                                 run: format!("run-{id}"),
                             });
                         }
-                        let ends = request.consent.map_or(loose.is_empty(), |grant| {
+                        let ends = request.consent.as_ref().map_or(loose.is_empty(), |grant| {
                             grant.end != v::CloseEnd::Target
                                 && scope
                                     .untracked
@@ -22163,6 +22185,7 @@ fn answer_close(
                                     .all(|item| grant.runs.contains(&item.run))
                         });
                         if ends {
+                            accepted.push(request);
                             let ended = Response::Ended(v::Ended {
                                 generation: OTHER_BUILD.into(),
                             });
@@ -22177,28 +22200,18 @@ fn answer_close(
             stream.write_all(&response).unwrap();
         }
     });
-    let mut cmd = quit_command(&root);
-    cmd.args(["--window", "w-default"]).args(args);
-    let output = run(&mut cmd, &root);
-    UnixStream::connect(socket)
-        .unwrap()
-        .write_all(&stop::encode_request(OTHER_BUILD).unwrap())
-        .unwrap();
-    let attempts = server.join().unwrap();
-    fs::remove_dir_all(root).unwrap();
-    (output, attempts)
+    move || {
+        UnixStream::connect(socket)
+            .unwrap()
+            .write_all(&stop::encode_request(OTHER_BUILD).unwrap())
+            .unwrap();
+        server.join().unwrap()
+    }
 }
 
 // Hides or closes the window's last popup from a script, returning the input it left unread.
 fn scripted_close(args: &[&str], input: &str, loose: &'static [usize]) -> (Output, usize, String) {
-    let Response::Snapshot(mut snapshot) =
-        before_window_ends(ProtocolAction::Workspace(Action::Inspect))
-    else {
-        unreachable!()
-    };
-    snapshot.tabs[0].pending = false;
-    snapshot.entries[0].id = "anima".into();
-    snapshot.tabs[0].popups[0].entry = "anima".into();
+    let snapshot = last_popup_snapshot();
     let mut rest = String::new();
     let (output, attempts) = answer_close(args, snapshot, loose, |cmd, root| {
         let path = root.join("stdin");
@@ -22217,6 +22230,73 @@ fn scripted_close(args: &[&str], input: &str, loose: &'static [usize]) -> (Outpu
 
 const LOOSE_RUN_REFUSAL: &str = "hiding popup u1 would also stop runs in no tab; \
      nothing was stopped; use eon tab close t1 --yes";
+
+#[test]
+fn a_popup_hide_retry_targets_the_full_window_id_from_another_window() {
+    let (root, other) = quit_workspace();
+    let runtime = root.join("r");
+    let caller = quit_caller(&runtime);
+    let socket = generation_runtime(&runtime).join("eon.sock");
+    let before = held_snapshot(&socket, "before-retry", None);
+    let windows = runtime.join("w");
+    fs::create_dir_all(&windows).unwrap();
+    fs::set_permissions(&windows, fs::Permissions::from_mode(0o700)).unwrap();
+    let finish = close_server(&windows.join("abcd1234"), last_popup_snapshot(), &[1]);
+    let run = |words: &str| {
+        bounded_output(
+            quit_command(&root)
+                .env_remove("EON_TAB")
+                .args(words.split_whitespace()),
+        )
+    };
+    let hide = run("--window w-abcd popup hide u1 --json");
+    json_error(&hide, "not-confirmed", 1);
+    let result: serde_json::Value = serde_json::from_slice(&hide.stdout).unwrap();
+    let detail = result["error"]["detail"].as_str().unwrap();
+    let (_, command) = detail.split_once("use eon ").unwrap();
+    let blocked = bounded_output(
+        quit_command(&root)
+            .env("EON_TERMINAL", OsStr::from_bytes(&caller))
+            .args(command.split_whitespace()),
+    );
+    let retry = run(command);
+    let (attempts, accepted) = finish();
+    assert_eq!(quit_caller(&runtime), caller);
+    let after = held_snapshot(&socket, "after-retry", None);
+    stop_pane_wait_window(root, other);
+    assert_eq!(after.active_tab, before.active_tab);
+    assert_eq!(after.tabs.len(), 1);
+    assert_eq!(accepted.len(), 1);
+    let close = &accepted[0];
+    assert_eq!(
+        close.action,
+        ProtocolAction::Workspace(Action::CloseTab { tab: "t1".into() })
+    );
+    let grant = close.consent.as_ref().unwrap();
+    assert_eq!(grant.tab.as_deref(), Some("t1"));
+    assert_eq!(grant.generation, OTHER_BUILD);
+    assert_eq!(grant.end, eon_workspace_protocol::current::CloseEnd::Window);
+    assert_eq!(grant.runs, ["run-1", "run-7"]);
+    assert_eq!(blocked.status.code(), Some(3), "{blocked:?}");
+    assert!(String::from_utf8_lossy(&blocked.stderr).contains("unknown-caller"));
+    assert!(retry.status.success(), "{retry:?}");
+    assert_eq!(attempts, 3);
+    assert_eq!(command, "--window w-abcd1234 tab close t1 --yes");
+}
+
+#[test]
+fn a_popup_hide_refusal_names_the_default_window_lifetime() {
+    let args = ["--window", "w-default", "popup", "hide", "u1", "--json"];
+    let (output, attempts, rest) = scripted_close(&args, "y\n", &[1]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!((attempts, rest.as_str()), (1, "y\n"));
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["error"]["code"], "not-confirmed");
+    assert_eq!(
+        result["error"]["detail"],
+        LOOSE_RUN_REFUSAL.replace("eon tab", &format!("eon --window w-{OTHER_BUILD} tab"))
+    );
+}
 
 #[test]
 fn a_json_popup_hide_refuses_to_stop_a_run_in_no_tab() {
