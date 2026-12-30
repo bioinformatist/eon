@@ -505,6 +505,44 @@ fn assert_started(run: &Output) {
 }
 
 #[test]
+fn launch_preserves_unrelated_pane_outcomes() {
+    for (folder, marked, mode) in [
+        ("state/pane-ABC123", true, 0o600),
+        ("project", false, 0o600),
+        ("project/pane-ABC123", true, 0o600),
+        ("state/pane-short", true, 0o600),
+        ("state/pane-DEF456", false, 0o600),
+        ("state/pane-GHI789", true, 0o644),
+    ] {
+        let root = root();
+        let at = recent();
+        root.config(&backend(
+            "wrapper-a",
+            "['implement']",
+            &fixed(80, at),
+            "account = 'acct-1'",
+            IMPLEMENT_LIMIT,
+        ));
+        fs::create_dir(root.p("state")).unwrap();
+        fs::set_permissions(root.p("state"), fs::Permissions::from_mode(0o700)).unwrap();
+        let dir = root.path.join(folder);
+        fs::create_dir_all(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        if marked {
+            fs::File::create_new(dir.join(".eon-pane")).unwrap();
+        }
+        let file = dir.join("outcome.json");
+        fs::write(&file, "keep").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+        let out = root.rota(&["launch", "--_pane-outcome", file.to_str().unwrap(), "brief"]);
+        assert!(out.status.success(), "{folder}: {out:?}");
+        assert_eq!(fs::read_to_string(file).unwrap(), "keep");
+        assert!(root.exists("launched-wrapper-a"));
+        assert_eq!(root.spent("acct-1"), Some(at));
+    }
+}
+
+#[test]
 fn a_failed_ledger_write_refuses_launch_and_run_before_their_command() {
     let root = root();
     let at = recent();

@@ -425,9 +425,14 @@ Custom popup and headless argv remain your explicit command choices too.
   `trusted_settings`, `required_files` and `excluded_roots` paths against the
   caller's folder. Both checks use that folder for relative paths in
   `[backends.cap.env]` filters. The launch pins `--name` (`<= 24` chars) and
-  optional `--bead` tag, closes and confirms gone any pane whose inner
-  admission holds or refuses (`75`/`69`, or exit `1` `pane-close-failed` if
-  unconfirmed), polls for `working` attention within `check_seconds`, and
+  optional `--bead` tag. After a successful create, an inner hold or refusal
+  closes the pane and confirms it is gone (`75`/`69`, or exit `1`
+  `pane-close-failed` if unconfirmed). Before reporting `pane-create-indeterminate`,
+  Eon checks this launch's private outcome once and returns a recorded `75` or
+  `69` with its reasons if no agent started. With a wrapper the error stays
+  indeterminate, because the wrapper may retry.
+  A lost reply can leave a pane.
+  Eon polls for `working` attention within `check_seconds` and
   registers `--bead` launches with the request inbox (`warning` only on
   failure). Older builds reject `[pane]`: stage with `EON_CONFIG_HOME` or
   upgrade every reader of a shared config before setting it.

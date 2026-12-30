@@ -3835,11 +3835,15 @@ fn managed_orbit_helper() {
     } else {
         None
     };
-    publish_management_record(
-        &record_path,
-        &ManagementRecord::Live(identity.clone()),
-        ready_delay.map(|delay| delay.trim().parse().unwrap()),
-    );
+    // Let the pane test publish the child's exit as the first management record.
+    let capture = std::env::var_os("EON_TEST_EARLY_OUTCOME").filter(|p| Path::new(p).exists());
+    if capture.is_none() {
+        publish_management_record(
+            &record_path,
+            &ManagementRecord::Live(identity.clone()),
+            ready_delay.map(|delay| delay.trim().parse().unwrap()),
+        );
+    }
     if let Some(log) = std::env::var_os("EON_TEST_ORBIT_LOG") {
         let mut log = fs::OpenOptions::new()
             .create(true)
@@ -4292,6 +4296,10 @@ fn managed_orbit_helper() {
         let requested_exit =
             std::env::var_os("EON_TEST_STOP").is_some_and(|path| Path::new(&path).exists());
         if child_status.is_some() || initial_exit || requested_exit {
+            if let Some(path) = capture {
+                let i = command.iter().position(|a| a == "--_pane-outcome").unwrap();
+                fs::copy(&command[i + 1], path).unwrap();
+            }
             drop(child.take());
             let outcome = child_status.map_or_else(
                 || {
@@ -17561,6 +17569,7 @@ fn agent_launch_pane_lands_in_the_named_tab_or_the_callers() {
     fs::write(at("foreground"), "child").unwrap();
     let mut command = window.scrollback_command();
     command
+        .env("EON_TEST_EARLY_OUTCOME", at("outcome"))
         .env("EON_TEST_ORBIT_FOREGROUND", at("foreground"))
         .env("EON_TEST_ORBIT_PROGRAM", &program);
     let mut supervisor = window.start_ready(command);
@@ -17628,6 +17637,38 @@ fn agent_launch_pane_lands_in_the_named_tab_or_the_callers() {
     let after = window.inspect("agent-pane-caller");
     let open = after.tabs[0].panes().find(|shown| shown.id == pane(2));
     assert!(open.unwrap().live);
+
+    let ids = || {
+        let session = stable_workspace_json(&window.eon(&["session", "--json"]));
+        let tabs = session["tabs"].as_array().unwrap();
+        tabs.iter()
+            .flat_map(|t| t["panes"].as_array().unwrap())
+            .map(|p| p["id"].clone())
+            .collect::<Vec<_>>()
+    };
+    let (panes, starts) = (ids(), log_lines(&launched));
+    let config = window.config.join("agent.toml");
+    // The precheck consumes the only permit and installs the inner configuration.
+    let outer = fs::read_to_string(&config).unwrap().replace(
+        &format!("'test', '-e', '{root}/admit'"),
+        &format!("'mv', '{root}/admit', '{}'", config.display()),
+    );
+    let disabled = outer.replace("[[backends]]", "[[backends]]\nenabled = false");
+    for (status, reason, inner) in [(75, "guard", &outer), (69, "disabled", &disabled)] {
+        fs::write(&config, &outer).unwrap();
+        fs::write(at("admit"), inner).unwrap();
+        fs::write(at("outcome"), "").unwrap();
+        let (code, reply) = launch(&[]);
+        let bytes = fs::read(at("outcome")).unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(record["code"], status, "{record}");
+        let detail = record["reasons"][0]["detail"].as_str().unwrap();
+        assert!(detail.contains(reason), "{record}");
+        assert_eq!(ids(), panes);
+        assert_eq!(log_lines(&launched), starts);
+        assert_eq!(code, Some(status), "{record} -> {reply}");
+        assert_eq!(reply["error"]["reasons"], record["reasons"]);
+    }
     window.stop_generation(&mut supervisor);
 }
 

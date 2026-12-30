@@ -63,15 +63,20 @@ No `eon rota`, rota aliases, old configuration import, or new daemon is added.
   and caller-base paths into the inner pane so relative `state_file`,
   `log_file`, `trusted_settings`, `required_files` and `excluded_roots` resolve
   identically across tab directories. The same rule applies to paths in
-  `[backends.cap.env]` filters. The launch uses an owner-only
-  `0o700` no-clobber outcome handback (re-checked before returning any
-  post-create failure) so an inner hold or refusal closes the pane and confirms
-  it is gone before exiting 75 or 69 (or exits 1 `pane-close-failed` when
-  cleanup cannot be confirmed). A create call that never started, or that Eon
-  refused first, created nothing; after any other create failure it says that a
-  pane may exist (exit 4 as Eon gave it, else exit 1
-  `pane-create-indeterminate`). Every later failure names the pane. It polls
-  within `[pane].check_seconds`
+  `[backends.cap.env]` filters. Each launch gets a private `0o700`
+  directory for its no-clobber outcome file, checked again before returning
+  any post-create failure. Once creation returns both IDs, an inner hold or
+  refusal makes the launcher close the pane and confirm it is gone before
+  exiting 75 or 69 (or exit 1 `pane-close-failed` if it cannot confirm
+  cleanup). A create call that never started, or that Eon
+  refused first, created nothing. Exit 4 keeps Eon's error and warns that a
+  pane may exist. Before returning exit 1 `pane-create-indeterminate` with
+  that warning, the launcher reads this launch's private outcome once. An
+  inner hold (75) or refusal (69) returns its status, detail and reasons
+  if it proves no agent started. With a wrapper it proves nothing, because
+  the wrapper could retry, so the error stays indeterminate. A lost reply can
+  leave a pane. The error names the pane whenever its ID is known. The
+  launcher polls within `[pane].check_seconds`
   (default 90) reserving `child::REAP` before each CLI call, and registers
   `--bead` launches with the request inbox (`inbox::register_watch`) after
   confirmed `working`.

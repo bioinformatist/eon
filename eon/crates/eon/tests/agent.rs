@@ -711,12 +711,14 @@ fn pane_launch_wires_host_guards_and_shared_ledger() {
     let st = format!(
         "state_file='rel/a'\nlog_file='rel/d'\n[[backends]]\nname='cx'\naccount='cx'\nroles=['implement']\nguard=['true']\n[backends.commands]\nmedium=['true','{{prompt}}']\nhigh=['true','{{prompt}}']\n[backends.quota]\nparser='remaining_json'\ncommand=['printf','{{\"week\":80,\"observed_at\":{ms}}}']\n[backends.limits.implement.min_remaining]\n'*'=20\n"
     );
-    fs::write(&scfg, st).unwrap();
-    let (odir, loose) = (r.join("hb"), r.join("loose"));
+    fs::write(&scfg, &st).unwrap();
+    let (odir, loose) = (c.join("rel/pane-ABC123"), r.join("loose"));
     for (d, mode) in [(&odir, 0o700), (&loose, 0o755)] {
         fs::create_dir_all(d).unwrap();
         fs::set_permissions(d, fs::Permissions::from_mode(mode)).unwrap();
     }
+    fs::set_permissions(c.join("rel"), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::File::create_new(odir.join(".eon-pane")).unwrap();
     let (op, lop) = (odir.join("outcome.json"), loose.join("outcome.json"));
     let base = format!(
         "launch --_pane-config {} --_pane-base {} --brief {bs}",
@@ -726,9 +728,36 @@ fn pane_launch_wires_host_guards_and_shared_ledger() {
     assert_eq!(run_in(&ta, &base), Some(0));
     let spent = format!("{base} --_pane-outcome {}", op.display());
     assert_eq!(run_in(&tb, &spent), Some(75));
-    let out: serde_json::Value = serde_json::from_str(&fs::read_to_string(&op).unwrap()).unwrap();
+    let held = fs::read(&op).unwrap();
+    let out: serde_json::Value = serde_json::from_slice(&held).unwrap();
     assert_eq!(out["code"], 75);
     assert_eq!(out["reasons"][0]["backend"], "cx");
+    // A wrapper retries the same command after a reload, then under the original root.
+    fs::write(&scfg, st.replace("rel/a", "fresh/a")).unwrap();
+    assert_eq!(run_in(&tb, &spent), Some(0));
+    assert!(c.join("fresh/admissions.json").exists());
+    assert_eq!(fs::read(&op).unwrap(), held);
+    fs::write(&scfg, st).unwrap();
+    let ledger = c.join("rel/admissions.json");
+    fs::remove_file(&ledger).unwrap();
+    assert_eq!(run_in(&tb, &spent), Some(0));
+    assert_eq!(fs::read(&op).unwrap(), held);
+    fs::remove_file(&op).unwrap();
+    fs::create_dir(&op).unwrap();
+    fs::remove_file(&ledger).unwrap();
+    assert_eq!(run_in(&tb, &spent), Some(0));
+    assert!(ledger.exists());
+    fs::remove_dir(&op).unwrap();
+    // The previous attempt's record may be oversized or truncated.
+    for record in ["x".repeat(70_000), "{".into()] {
+        fs::remove_file(&ledger).unwrap();
+        fs::write(&op, &record).unwrap();
+        fs::set_permissions(&op, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(run_in(&tb, &spent), Some(0));
+        assert_eq!(fs::read_to_string(&op).unwrap(), record);
+    }
+    fs::remove_file(&ledger).unwrap();
+    assert_eq!(run_in(&ta, &base), Some(0));
     fs::write(&op, "keep").unwrap();
     assert_eq!(run_in(&tb, &spent), Some(75));
     assert_eq!(fs::read_to_string(&op).unwrap(), "keep");

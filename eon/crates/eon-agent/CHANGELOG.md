@@ -5,6 +5,9 @@ see.
 
 ## Unreleased
 
+- `eon agent launch --pane` reports recorded startup holds (75) and refusals (69)
+  with reasons for direct launches and warns about duplicate agents when a failed
+  or incomplete create reply leaves a wrapped launch uncertain (eon-k4zy1).
 - Both checks of `eon agent launch --pane` now resolve relative paths in
   `[backends.cap.env]` from the caller's folder, even when the target tab
   uses a different folder (eon-mfg5h).

@@ -237,13 +237,14 @@ When it fails, the exit code and the text say whether a pane may exist:
 
 | Exit | Pane |
 | --- | --- |
-| Any, naming a pane (`error.pane` with `--json`) | That pane may still run, except after 75 or 69, when Eon has closed it |
+| 75 or 69 | No agent started, unless a `[pane].wrapper` ran the launch again: the pane that is gone may already have had an agent. When creation returns both IDs, Eon confirms the pane is gone. A lost or incomplete reply can leave a pane even when its ID is unknown |
+| Any other exit naming a pane (`error.pane` with `--json`) | That pane may still run |
 | 1 or 4, naming no pane | One may exist if the text says so, otherwise none was created. With `--json`, exit 1 then has the code `pane-create-indeterminate` |
 | Any other failure | None was created |
 
-When a pane may exist, check `eon session` before you launch again: a retry can
-start a second agent, and a later refusal does not prove that the first request
-created nothing.
+When a pane may exist, check `eon session` before you launch again. After an
+indeterminate failure or exit 4, a retry can start a second agent. A later
+refusal does not prove that the first request created nothing.
 
 If the agent asks whether to trust the folder, Eon never answers. The launch
 fails with the question as its reason when Eon recognises it, and otherwise

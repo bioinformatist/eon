@@ -80,19 +80,29 @@ impl Io<'_> {
         self.out_json(v, Some(pane));
         (1, d)
     }
-    fn handle_inner(&mut self, pane: &str, o: InnerOutcome, close: bool) -> Failure {
-        if o.code == wait::HOLD || o.code == wait::REFUSED {
-            for r in &o.reasons {
-                if let (Some(b), Some(d)) = (r["backend"].as_str(), r["detail"].as_str()) {
-                    let why = readings::reason_line(d.as_bytes());
-                    (self.emit)(false, &format!("{}: {b} [{why}]", self.program));
-                }
+    fn inner_reasons(&mut self, reasons: &[Value]) {
+        for r in reasons {
+            if let (Some(b), Some(d)) = (r["backend"].as_str(), r["detail"].as_str()) {
+                let why = readings::reason_line(d.as_bytes());
+                (self.emit)(false, &format!("{}: {b} [{why}]", self.program));
             }
+        }
+    }
+    fn handle_inner(&mut self, pane: &str, o: InnerOutcome, close: bool, path: &Path) -> Failure {
+        if o.code == wait::HOLD || o.code == wait::REFUSED {
             let gone = if close {
                 confirm_gone(pane, self.cli)
             } else {
                 Ok(())
             };
+            // After a confirmed close, only report an outcome that is still present.
+            // An unconfirmed close reports `o` as it was read.
+            if gone.is_ok()
+                && !matches!(slots::private::read::<InnerOutcome>(path, "pane"), Ok(Some(now)) if now == o)
+            {
+                return self.not_working(pane, format!("pane {pane} exited before becoming ready"));
+            }
+            self.inner_reasons(&o.reasons);
             return match gone {
                 Ok(()) => {
                     let d = format!("pane {pane}: {}", o.detail);
@@ -477,10 +487,21 @@ fn run_with(o: &Options, host: &Host<'_>, mut io: Io<'_>) -> Result<(), Failure>
     };
     create.extend(sv(&["--json", "--no-focus", "--"]));
     create.extend(inner);
-    let indet = |why: String, io: &mut Io<'_>| -> Failure {
-        let d = format!("{why}; {MAYBE}");
+    let indet = |why: String, pane: Option<&str>, io: &mut Io<'_>| -> Failure {
+        let at = pane.map_or(String::new(), |p| format!("pane {p}: "));
+        if let Ok(Some(o)) = slots::private::read::<InnerOutcome>(&opath, "pane")
+            // A wrapper could still retry after this outcome.
+            && cfg.pane.wrapper.is_empty()
+            && matches!(o.code, wait::HOLD | wait::REFUSED)
+        {
+            io.inner_reasons(&o.reasons);
+            let d = at + &o.detail;
+            io.admit_err(o.code, &d, &o.reasons, pane);
+            return (o.code, d);
+        }
+        let d = format!("{at}{why}; {MAYBE}");
         let v = json!({"error":{"code":"pane-create-indeterminate","detail":d}});
-        io.out_json(v, None);
+        io.out_json(v, pane);
         (1, d)
     };
     let cr = match call(io.cli, &create, CREATE_LIMIT) {
@@ -488,14 +509,13 @@ fn run_with(o: &Options, host: &Host<'_>, mut io: Io<'_>) -> Result<(), Failure>
         Err(e) if created_nothing(&e) => return Err(io.cli_err(e, None)),
         // The request may have been sent before Eon stopped answering.
         Err((4, c, d)) => return Err(io.cli_err((4, c, format!("{d}; {MAYBE}")), None)),
-        Err(e) => return Err(indet(human(&e), &mut io)),
+        Err(e) => return Err(indet(human(&e), None, &mut io)),
     };
-    let (Some(tab), Some(pane)) = (
-        cr["created"]["tab"].as_str(),
-        cr["created"]["pane"].as_str(),
-    ) else {
+    let pane = cr["created"]["pane"].as_str();
+    let (Some(tab), Some(pane)) = (cr["created"]["tab"].as_str(), pane) else {
         return Err(indet(
             "eon create reply omitted tab/pane id".into(),
+            pane,
             &mut io,
         ));
     };
@@ -508,7 +528,7 @@ fn run_with(o: &Options, host: &Host<'_>, mut io: Io<'_>) -> Result<(), Failure>
     let resolve = |cl: bool, fb: Result<String, CliErr>, io: &mut Io<'_>| match slots::private::read(
         &opath, "pane",
     ) {
-        Ok(Some(inc)) => io.handle_inner(&pane, inc, cl),
+        Ok(Some(inc)) => io.handle_inner(&pane, inc, cl, &opath),
         Err(m) => io.not_working(&pane, format!("pane {pane}: {m}")),
         Ok(None) => match fb {
             Ok(msg) => io.not_working(&pane, msg),
@@ -577,7 +597,7 @@ fn run_with(o: &Options, host: &Host<'_>, mut io: Io<'_>) -> Result<(), Failure>
     );
     match polled {
         Ok(Poll::Work) => {}
-        Ok(Poll::Inner(inc)) => return Err(io.handle_inner(&pane, inc, true)),
+        Ok(Poll::Inner(inc)) => return Err(io.handle_inner(&pane, inc, true, &opath)),
         Ok(Poll::Dead(r)) => return Err(resolve(false, Ok(r), &mut io)),
         Ok(Poll::Fatal(r)) => return Err(resolve(true, Ok(r), &mut io)),
         Ok(Poll::Cli(e)) => return Err(resolve(true, Err(e), &mut io)),
@@ -751,6 +771,7 @@ mod tests {
         /// Answers of `eon events`, in turn.
         events: Vec<CliOut>,
         outcome: Option<u8>,
+        outcome_mode: u32,
         outcome_at: usize,
         opath: Option<PathBuf>,
         calls: Vec<Vec<String>>,
@@ -772,6 +793,7 @@ mod tests {
                 polls,
                 events: vec![refusal("unknown-target")],
                 outcome: None,
+                outcome_mode: 0o600,
                 outcome_at: 2,
                 opath: None,
                 calls: Vec::new(),
@@ -786,14 +808,16 @@ mod tests {
                 && self.outcome_at == step
             {
                 if code == 0 {
-                    return fs::write(op, "not a record").unwrap();
+                    fs::write(op, "not a record").unwrap();
+                } else {
+                    let rec = InnerOutcome {
+                        code,
+                        detail: "why".into(),
+                        reasons: vec![json!({"backend":"b1","detail":"cap"})],
+                    };
+                    launch::write_outcome(op, &rec);
                 }
-                let rec = InnerOutcome {
-                    code,
-                    detail: "why".into(),
-                    reasons: vec![json!({"backend":"b1","detail":"cap"})],
-                };
-                launch::write_outcome(op, &rec);
+                fs::set_permissions(op, fs::Permissions::from_mode(self.outcome_mode)).unwrap();
             }
         }
         fn step(&mut self, a: &[String], lim: Duration) -> CliOut {
@@ -959,7 +983,10 @@ mod tests {
         // Only a refusal before anything starts promises that no pane exists.
         let ind = "pane-create-indeterminate";
         let (caller, choose) = ("caller-required", "choose-directory-first");
-        let cases: [(CliOut, u8, &str); 13] = [
+        let down = "supervisor-unavailable";
+        let spawn = Err(Other(format!("{NO_START}: no such file")));
+        let cases = [
+            (spawn, 1, "eon-cli-failed"),
             (errj(1, "terminal-start", "x"), 1, ind),
             (errj(1, "terminal-start", "cannot start eon here"), 1, ind),
             (errj(1, caller, "x"), 1, caller),
@@ -972,21 +999,56 @@ mod tests {
             (Ok((None, Vec::new())), 1, ind),
             (broken, 1, ind),
             (errj(3, "unknown-tab", "x"), 3, "unknown-tab"),
-            (
-                errj(4, "supervisor-unavailable", "x"),
-                4,
-                "supervisor-unavailable",
-            ),
+            (errj(4, down, "x"), 4, down),
         ];
-        let spawn = Err(Other(format!("{NO_START}: no such file")));
-        for (bad, ex, code) in cases.into_iter().chain([(spawn, 1, "eon-cli-failed")]) {
+        let start = || errj(1, "terminal-start", "x");
+        let partial = || okj(json!({"created":{"pane":"p9"}}));
+        let lost = || Err(ReapedTimeout("eon pane timed out".into()));
+        let hold = "agent-unavailable";
+        let records = [
+            (start(), 1, ind, Some(0), 0o600, None),
+            (start(), 1, ind, Some(75), 0o644, None),
+            (start(), 1, ind, Some(2), 0o600, None),
+            (errj(4, down, "x"), 4, down, Some(75), 0o600, None),
+            (start(), 1, ind, Some(75), 0o600, None),
+            (lost(), 1, ind, Some(75), 0o600, None),
+            (partial(), 1, ind, Some(75), 0o600, Some("p9")),
+            (partial(), 1, ind, None, 0o600, Some("p9")),
+            (partial(), 1, ind, Some(75), 0o644, Some("p9")),
+        ];
+        let (_dir, direct) = mk_env(&OK_B[OK_B.find("[[backends]]").unwrap()..], true);
+        let unwrapped = [
+            (start(), 1, ind, Some(75), 0o644, None),
+            (start(), 1, ind, Some(2), 0o600, None),
+            (start(), 75, hold, Some(75), 0o600, None),
+            (start(), 69, "agent-unsupported", Some(69), 0o600, None),
+            (partial(), 75, hold, Some(75), 0o600, Some("p9")),
+            (lost(), 69, "agent-unsupported", Some(69), 0o600, None),
+        ];
+        let absent = cases.map(|(r, e, c)| (r, e, c, None, 0o600, None));
+        let wrapped = absent.into_iter().chain(records).map(|row| (&p, row));
+        for (p, (bad, ex, code, outcome, mode, pane)) in
+            wrapped.chain(unwrapped.map(|row| (&direct, row)))
+        {
             let mut mt = Mock::new(&p[1], vec![]);
+            (mt.outcome, mt.outcome_mode) = (outcome, mode);
             mt.create_res = Some(bad);
-            let (rt, ot, _, _) = run_m(&p, "--pane --project eon --name t1 --json", &mut mt);
+            let (rt, ot, errs, _) = run_m(p, "--pane --project eon --name t1 --json", &mut mt);
             let (e, v) = (rt.unwrap_err(), jv(&ot[0]));
             let got = (e.0, v["error"]["code"].clone(), mt.calls.len());
             assert_eq!(got, (ex, json!(code), 2), "{}", e.1);
+            assert_eq!(v["error"]["pane"], json!(pane));
+            if matches!(ex, 75 | 69) {
+                assert_eq!(e.1, pane.map_or("why", |_| "pane p9: why"));
+                assert_eq!(v["error"]["detail"], e.1);
+                let reasons = json!([{"backend":"b1","detail":"cap"}]);
+                assert_eq!(v["error"]["reasons"], reasons);
+                assert!(errs.iter().any(|line| line.contains("b1 [cap]")));
+            }
             for text in [&e.1, v["error"]["detail"].as_str().unwrap()] {
+                if let Some(id) = pane {
+                    assert!(text.contains(id), "{text}");
+                }
                 assert_eq!(text.contains(MAYBE), code == ind || ex == 4, "{text}");
             }
         }
@@ -1329,6 +1391,21 @@ mod tests {
         );
         let m0 = mk_m(Some(75), 2, empty.clone());
         check("hold-ok", m0, 75, "agent-unavailable", 1);
+        let mut retry = mk_m(Some(75), 2, empty.clone());
+        let (result, out, _, _) = drive(
+            &p,
+            "--pane --project eon --name retry --json",
+            &no_s,
+            &mut |args, limit| {
+                let reply = retry.step(args, limit);
+                if retry.closes == 1 {
+                    fs::remove_file(retry.opath.as_ref().unwrap()).unwrap();
+                }
+                reply
+            },
+        );
+        assert_eq!(result.unwrap_err().0, 1);
+        assert_eq!(jv(&out[0])["error"]["code"], "agent-not-working");
         let mut mi = mk_m(Some(69), 2, empty.clone());
         mi.close_err = unk;
         check("ref-unk", mi, 69, "agent-unsupported", 1);

@@ -9088,9 +9088,15 @@ A missing or nonexecutable agy is `start`; an invalid reset timestamp is
      create call that cannot start `eon`, exits 2 or 3, or fails with
      `caller-required` or `choose-directory-first` created nothing, and keeps
      its exit status, with `eon`'s own code when it gave one. After any other
-     failure a pane may exist. Exit 4 keeps its code and status, and the rest
-     exit 1 (`pane-create-indeterminate`). Both say that a pane may exist and
-     that a retry can start a second agent. The command pins `--name` as the
+     failure a pane may exist. Exit 4 keeps its code and status. The default
+     for the rest is exit 1 (`pane-create-indeterminate`). Both say that a pane
+     may exist and that a retry can start a second agent. Before reporting
+     `pane-create-indeterminate`, read the private inner outcome once. A valid
+     75 or 69 returns that status, detail and reasons, with JSON code
+     `agent-unavailable` or `agent-unsupported` respectively. Otherwise retain
+     the indeterminate error and warning. The outcome must belong to this launch
+     and prove that no agent started, and the answer names any known pane
+     without ruling out a pane after a lost reply. The command pins `--name` as the
      pane's name and `--bead` (when given) as its tag via `eon pane rename`,
      then polls `eon session --json` up to `[pane].check_seconds` (2 to 3600, default 90) for
      `attention.state == "working"`. Eon CLI failures exiting 3 or 4 are
@@ -9102,10 +9108,10 @@ A missing or nonexecutable agy is `start`; an invalid reset timestamp is
      that stays open in `needs-input`, `error`, or `finished`, or does not
      report `working` in time, stays open for inspection; a pane whose command exits is removed by Eon (EON-C10);
      both exit 1 naming the pane and state, with `--json` as
-     `{"error": {"code": "agent-not-working", "detail", "pane"}}`. If the
-     inner admission holds or refuses (reported through an owner-only,
-     no-clobber handback file, re-checked before returning any post-create
-     failure), the command closes that pane and confirms it is gone before
+     `{"error": {"code": "agent-not-working", "detail", "pane"}}`. After a
+     successful create, if the inner admission holds or refuses (reported
+     through an owner-only, no-clobber handback file, re-checked before returning
+     any post-create failure), the command closes that pane and confirms it is gone before
      exiting 75 or 69 with `reasons` on stderr and in `--json`, so a clean
      hold or refusal leaves no pane; if close fails and the pane cannot be
      confirmed gone, it exits 1 (`pane-close-failed`) naming the pane, close
@@ -9425,6 +9431,11 @@ A missing or nonexecutable agy is `start`; an invalid reset timestamp is
   resolves relative `[backends.cap.env]` paths from the caller's directory.
   The checks are `readings::tests` and `tests/launch.rs` in
   `eon/crates/eon-agent`.
+
+  Amended on 2026-12-29 (approved by eon-desk) by `eon-k4zy1`: clause 9
+  preserves an inner hold or refusal during pane creation. The checks are
+  `pane::tests` in `eon/crates/eon-agent` and `tests/workspace_control.rs`
+  in `eon/crates/eon`.
 - **Consumer:** A person or local agent choosing and starting a coding-agent
   CLI, inspecting availability or tracking an attempt, with workspace effects
   governed by C10.
