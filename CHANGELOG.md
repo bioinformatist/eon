@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon-bench response` now scales its trace limit with the requested samples per case, leaves extra room for the busy writers of `--topology-screen yes`, and reports the limit and completed sample count on overflow (eon-p5iu7).
+- When no frame appears at startup, `eon-bench response` reports the wait time and number of skipped frames (eon-i7cl8).
 - On Linux, NVIDIA driver staging removes unused damaged copies after repair, falls back to Mesa when different libraries need the same filename, and reports a missing cache home when `HOME` is empty and `XDG_CACHE_HOME` is unset (eon-46l7r).
 - On Linux, `eon agent` and an Agent popup with the `auto` command now fail
   instead of falling back when `agent.toml` is a broken link, or when

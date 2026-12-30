@@ -485,15 +485,110 @@ impl Drop for Collector {
     }
 }
 
+fn check_trace_bound(
+    events: &[Event],
+    samples: usize,
+    topology_screen: bool,
+    completed: usize,
+) -> Result {
+    // The busy writers of the topology screen write a fixed amount, whatever the sample count.
+    let fixed = if topology_screen { 1_000_000 } else { 100_000 };
+    // Roughly twice the observed 4,266 records per warm round.
+    let limit = fixed + 9_000 * samples;
+    if events.len() >= limit {
+        return Err(format!(
+            "trace record limit {limit} exceeded after {completed} samples across cases"
+        ));
+    }
+    Ok(())
+}
+
 struct Session {
     launch: Headless,
     collector: Collector,
     pressure: Pressure,
     deadline: Instant,
     events: Vec<Event>,
+    samples_per_case: usize,
+    topology_screen: bool,
+    completed: usize,
     targets: HashMap<String, Rect>,
+    pending_targets: HashMap<String, Rect>,
     grid: Option<[f64; 3]>,
 }
+
+fn update_targets(
+    targets: &mut HashMap<String, Rect>,
+    pending: &mut HashMap<String, Rect>,
+    event: &Event,
+) -> Result {
+    // A pump may stop between a frame's grid, targets and presentation marker.
+    if event.stage == "present_revision" {
+        std::mem::swap(targets, pending);
+        pending.clear();
+    } else if event.stage == "target"
+        && let Some((name, rect)) = event.detail.split_once(' ')
+    {
+        let rect = Rect::parse(rect).ok_or("bad target rectangle")?;
+        pending.insert(name.into(), rect);
+    }
+    Ok(())
+}
+
+fn frame_matches(revision: &Event, present: Option<&Event>, after: u64, expected: &str) -> bool {
+    let Some(present) = present else {
+        return false;
+    };
+    revision.at >= after
+        && present.at >= revision.at
+        && !revision.detail.ends_with(" None")
+        && present.detail.split_whitespace().any(|word| {
+            if expected == "popup=+" {
+                word.starts_with("popup=") && word != "popup=-"
+            } else {
+                word == expected
+            }
+        })
+}
+
+struct Action(u64);
+
+impl Action {
+    fn run(now: impl FnOnce() -> u64, send: impl FnOnce() -> Result) -> Result<Self> {
+        let after = now();
+        send()?;
+        Ok(Self(after))
+    }
+
+    fn matches(&self, events: &[Event], expected: &str) -> bool {
+        let latest = |stage: &str| latest_venus(events, stage);
+        // Venus sends grid before any targets, then the revision and state.
+        latest("grid")
+            .zip(latest("present_revision"))
+            .is_some_and(|(grid, revision)| {
+                grid.at >= self.0
+                    && grid.at <= revision.at
+                    && frame_matches(revision, latest("present"), self.0, expected)
+            })
+    }
+}
+
+fn latest_venus<'a>(events: &'a [Event], stage: &str) -> Option<&'a Event> {
+    events
+        .iter()
+        .rev()
+        .find(|e| e.owner == "venus" && e.stage == stage)
+}
+
+fn focus_kind(target: &str, snapshot: &Value) -> Result<Option<&'static str>> {
+    let (kind, selected) = if target.starts_with('t') {
+        ("tab", field(snapshot, "active_tab")?)
+    } else {
+        ("pane", field(active_tab(snapshot)?, "selected_pane")?)
+    };
+    Ok((selected != target).then_some(kind))
+}
+
 impl Session {
     fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         self.launch.command(program)
@@ -536,17 +631,16 @@ impl Session {
     }
     fn pump(&mut self) -> Result {
         for event in self.collector.receiver.try_iter() {
-            if self.events.len() >= 1_000_000 {
-                return Err("trace record bound exceeded".into());
-            }
+            check_trace_bound(
+                &self.events,
+                self.samples_per_case,
+                self.topology_screen,
+                self.completed,
+            )?;
             if event.owner == "venus"
-                && event.stage == "target"
-                && let Some((name, rect)) = event.detail.split_once(' ')
+                && matches!(event.stage.as_str(), "target" | "present_revision")
             {
-                self.targets.insert(
-                    name.into(),
-                    Rect::parse(rect).ok_or("bad target rectangle")?,
-                );
+                update_targets(&mut self.targets, &mut self.pending_targets, &event)?;
             }
             if event.owner == "venus" && event.stage == "grid" {
                 let numbers: Vec<f64> = event
@@ -649,6 +743,14 @@ impl Session {
         &mut self,
         seconds: u64,
         error: &str,
+        check: impl FnMut(&mut Self) -> Result<Option<T>>,
+    ) -> Result<T> {
+        self.poll(seconds, |_| error.into(), check)
+    }
+    fn poll<T>(
+        &mut self,
+        seconds: u64,
+        timeout: impl FnOnce(&Self) -> String,
         mut check: impl FnMut(&mut Self) -> Result<Option<T>>,
     ) -> Result<T> {
         let deadline = Instant::now() + Duration::from_secs(seconds);
@@ -658,44 +760,32 @@ impl Session {
                 return Ok(value);
             }
             if Instant::now() >= deadline {
-                return Err(error.into());
+                return Err(timeout(self));
             }
             thread::sleep(Duration::from_millis(10));
         }
     }
-    fn latest_venus(&self, stage: &str) -> Option<&Event> {
-        self.events
-            .iter()
-            .rev()
-            .find(|e| e.owner == "venus" && e.stage == stage)
-    }
-    fn wait(&mut self, after: u64, expected: &str) -> Result {
-        self.until(15, &format!("no presented {expected}"), |session| {
-            let has_frame = session
-                .latest_venus("present_revision")
-                .is_some_and(|event| !event.detail.ends_with(" None"));
-            Ok((has_frame
-                && session.latest_venus("present").is_some_and(|event| {
-                    event.at >= after
-                        && event.detail.split_whitespace().any(|word| {
-                            if expected == "popup=+" {
-                                word.starts_with("popup=") && word != "popup=-"
-                            } else {
-                                word == expected
-                            }
-                        })
-                }))
-            .then_some(()))
+    fn wait(&mut self, action: &Action, expected: &str) -> Result {
+        let seconds = 15;
+        let timeout = |s: &Self| presentation_timeout(&s.events, expected, seconds);
+        self.poll(seconds, timeout, |session| {
+            Ok(action.matches(&session.events, expected).then_some(()))
         })
     }
     fn focus(&mut self, target: &str) -> Result {
-        let tab = target.starts_with('t');
-        if tab {
-            self.eon(&["tab", "switch", target, "--json"])?;
-        } else {
-            self.eon(&["focus", target, "--json"])?;
-        }
-        self.wait(0, &format!("{}={target}", if tab { "tab" } else { "pane" }))
+        let snapshot = self.eon(&["session", "--json"])?;
+        let Some(kind) = focus_kind(target, &snapshot)? else {
+            return Ok(());
+        };
+        let action = Action::run(monotonic_ns, || {
+            if kind == "tab" {
+                self.eon(&["tab", "switch", target, "--json"])?;
+            } else {
+                self.eon(&["focus", target, "--json"])?;
+            }
+            Ok(())
+        })?;
+        self.wait(&action, &format!("{kind}={target}"))
     }
     fn verify_focus(&mut self) -> Result {
         let tree = Value::parse(&self.call("swaymsg", &["-t", "get_tree", "-r"])?)?;
@@ -718,6 +808,10 @@ impl Session {
     }
     fn key(&mut self, key: &str) -> Result {
         self.native(&["key", key])
+    }
+    fn key_wait(&mut self, key: &str, expected: &str) -> Result {
+        let action = Action::run(monotonic_ns, || self.key(key))?;
+        self.wait(&action, expected)
     }
     fn click(&mut self, target: &str) -> Result {
         let rect = *self
@@ -749,6 +843,22 @@ impl Session {
     fn reference(&mut self, name: &str, rect: Rect) -> Result<Vec<u8>> {
         self.capture(name, None)?.0.crop(rect)
     }
+}
+
+fn presentation_timeout(events: &[Event], expected: &str, seconds: u64) -> String {
+    let venus = events.iter().filter(|e| e.owner == "venus");
+    if expected == "popup=+"
+        && !venus.clone().any(|e| {
+            matches!(
+                e.stage.as_str(),
+                "slot_scene" | "present_revision" | "present"
+            )
+        })
+    {
+        let skips = venus.filter(|e| e.stage == "rune_skip").count();
+        return format!("no frame presented in {seconds} s ({skips} skipped)");
+    }
+    format!("no presented {expected}")
 }
 
 fn start(options: &Options) -> Result<Session> {
@@ -791,7 +901,11 @@ fn start(options: &Options) -> Result<Session> {
         // Every warm case's pressure window is bounded, so pressure adds at most its total.
         deadline: Instant::now() + Duration::from_secs(15 * 60) + options.pressure.total(),
         events: Vec::new(),
+        samples_per_case: options.samples,
+        topology_screen: options.topology_screen,
+        completed: 0,
         targets: HashMap::new(),
+        pending_targets: HashMap::new(),
         grid: None,
     };
     let executable = session.launch.eon.clone();
@@ -799,12 +913,11 @@ fn start(options: &Options) -> Result<Session> {
     fs::write(out.join("versions.txt"), versions).map_err(failure)?;
     session.launch.start_compositor(BusPolicy::Session)?;
     session.launch.spawn("wdotool", &["prime"], "prime.log")?;
-    session.launch.start_eon()?;
+    let action = Action::run(monotonic_ns, || session.launch.start_eon())?;
     session.pressure.track(&session.launch.processes.known);
-    session.wait(0, "popup=+")?;
+    session.wait(&action, "popup=+")?;
     // Escape is the documented startup-picker dismissal; no shell/zoxide timing dependency.
-    session.key("Escape")?;
-    session.wait(0, "popup=-")?;
+    session.key_wait("Escape", "popup=-")?;
     Ok(session)
 }
 
@@ -1040,7 +1153,7 @@ fn measure(
         if ingress.len() != expected_inputs {
             verdict = Verdict::Uncorrelated;
         }
-        let expected = session.latest_venus("present").is_some_and(|e| {
+        let expected = latest_venus(&session.events, "present").is_some_and(|e| {
             e.at >= begin
                 && e.detail
                     .split_whitespace()
@@ -1135,6 +1248,7 @@ fn attempt(
     match measure(session, options, case, ordinal) {
         Ok((sample, verdict)) => {
             samples.push(sample);
+            session.completed += 1;
             Ok(verdict)
         }
         Err(error) => {
@@ -1237,8 +1351,8 @@ fn cases(
     session.focus("p1")?;
     let cold_begin = monotonic_ns();
     let cold_event = session.events.len();
-    session.key("alt+shift+j")?;
-    session.wait(0, "popup=+")?;
+    let action = Action::run(|| cold_begin, || session.key("alt+shift+j"))?;
+    session.wait(&action, "popup=+")?;
     let popup = terminal_pid(session, None)?;
     distinct_barcodes([p1, p2, p3, popup])?;
     let popup_rect = terminal_rect(session)?;
@@ -1286,12 +1400,12 @@ fn cases(
             ),
         ),
     ]));
+    session.completed += 1;
     if !cold_visible {
         return Err("cold popup did not visibly respond within six seconds".into());
     }
     timing_failures += usize::from(cold_verdict != Verdict::OnTime);
-    session.key("alt+shift+j")?;
-    session.wait(0, "popup=-")?;
+    session.key_wait("alt+shift+j", "popup=-")?;
     cases.push(Case {
         name: "popup",
         initial: "p1".into(),
@@ -1303,8 +1417,7 @@ fn cases(
             rect: popup_rect,
         },
     });
-    session.key("alt+slash")?;
-    session.wait(0, "viewer=true")?;
+    session.key_wait("alt+slash", "viewer=true")?;
     let rect = *session
         .targets
         .get("dialog")
@@ -1384,11 +1497,11 @@ fn cases(
         ),
         ("stimuli", Value::Array(controls)),
     ]));
+    session.completed += 1;
     if !captured {
         return Err("dialog did not separately capture both control inputs".into());
     }
-    session.key("Escape")?;
-    session.wait(0, "viewer=false")?;
+    session.key_wait("Escape", "viewer=false")?;
     cases.extend(
         [
             ("shortcuts-key", Stimulus::Key("alt+slash")),
@@ -1408,19 +1521,16 @@ fn cases(
             },
         }),
     );
-    session.key("alt+q")?;
-    session.wait(0, "inbox=true")?;
+    session.key_wait("alt+q", "inbox=true")?;
     let filter = *session
         .targets
         .get("filter-NeedsInput")
         .ok_or("missing inbox filter rectangle")?;
-    session.click("filter-NeedsInput")?;
-    session.wait(0, "filter=NeedsInput")?;
+    let action = Action::run(monotonic_ns, || session.click("filter-NeedsInput"))?;
+    session.wait(&action, "filter=NeedsInput")?;
     let reference = session.reference("filter-reference.ppm", filter)?;
-    session.key("Left")?;
-    session.wait(0, "filter=All")?;
-    session.key("Escape")?;
-    session.wait(0, "inbox=false")?;
+    session.key_wait("Left", "filter=All")?;
+    session.key_wait("Escape", "inbox=false")?;
     cases.push(Case {
         name: "menu-click",
         initial: "p1".into(),
@@ -1457,9 +1567,9 @@ fn cases(
                 session.focus(&case.initial)?;
                 session.key("Escape")?;
                 if case.name == "menu-click" {
-                    session.key("alt+q")?;
-                    session.wait(0, "inbox=true")?;
-                    session.wait(0, "filter=All")?;
+                    let action = Action::run(monotonic_ns, || session.key("alt+q"))?;
+                    session.wait(&action, "inbox=true")?;
+                    session.wait(&action, "filter=All")?;
                 }
                 if let Oracle::Terminal {
                     pid, ref mut count, ..
@@ -1496,18 +1606,11 @@ fn cases(
                     count_verdict(verdict, &mut timing_failures, name, ordinal)?;
                 }
                 match case.name {
-                    "popup" => {
-                        session.key("alt+shift+j")?;
-                        session.wait(0, "popup=-")?;
-                    }
+                    "popup" => session.key_wait("alt+shift+j", "popup=-")?,
                     "shortcuts-click" | "shortcuts-key" => {
-                        session.key("Escape")?;
-                        session.wait(0, "viewer=false")?;
+                        session.key_wait("Escape", "viewer=false")?
                     }
-                    "menu-click" => {
-                        session.key("Escape")?;
-                        session.wait(0, "inbox=false")?;
-                    }
+                    "menu-click" => session.key_wait("Escape", "inbox=false")?,
                     _ => {}
                 }
             }
@@ -1655,11 +1758,15 @@ fn verify_screen_layout(layout: &Value, expected: &[&str]) -> Result {
     Ok(())
 }
 
+fn zoom_ready(rect: Option<&Rect>, width: u32, change: std::cmp::Ordering) -> Option<()> {
+    (rect?.w.cmp(&width) == change).then_some(())
+}
+
 fn toggle_zoom(session: &mut Session, change: std::cmp::Ordering) -> Result {
     let width = terminal_rect(session)?.w;
     session.key("alt+shift+z")?;
     session.until(15, "zoom did not resize the selected pane", |s| {
-        Ok((terminal_rect(s)?.w.cmp(&width) == change).then_some(()))
+        Ok(zoom_ready(s.targets.get("terminal"), width, change))
     })
 }
 
@@ -1705,8 +1812,7 @@ fn screen(
                 toggle_zoom(session, std::cmp::Ordering::Greater)?;
             }
             let (target, expected) = if ordinal == 4 {
-                session.key("alt+shift+j")?;
-                session.wait(0, "popup=+")?;
+                session.key_wait("alt+shift+j", "popup=+")?;
                 (popup, format!("popup={popup_id}"))
             } else {
                 (p1, "pane=p1".to_owned())
@@ -1747,8 +1853,7 @@ fn screen(
                 }
             }
             if ordinal == 4 {
-                session.key("alt+shift+j")?;
-                session.wait(0, "popup=-")?;
+                session.key_wait("alt+shift+j", "popup=-")?;
             }
             if ordinal == 3 {
                 toggle_zoom(session, std::cmp::Ordering::Less)?;
@@ -1873,7 +1978,7 @@ pub fn run(options: &Options) -> Result {
                 );
             }
             pumped?;
-            events = session.events.clone();
+            events = std::mem::take(&mut session.events);
             collected?;
             trace_complete(&events)?;
             fixtures_finished?;
@@ -2252,6 +2357,82 @@ use std::os::fd::AsFd;
 mod tests {
     use super::*;
     #[test]
+    fn focus_skips_the_live_selection() {
+        let state = r#"{"active_tab":"t1","tabs":[{"id":"t1","selected_pane":"p1"}]}"#;
+        let snapshot = Value::parse(state).unwrap();
+        assert_eq!(focus_kind("p2", &snapshot).unwrap(), Some("pane"));
+        assert_eq!(focus_kind("p1", &snapshot).unwrap(), None);
+        assert_eq!(focus_kind("t1", &snapshot).unwrap(), None);
+    }
+
+    #[test]
+    fn zoom_waits_through_a_missing_viewport() {
+        use std::cmp::Ordering::Greater;
+        assert_eq!(zoom_ready(None, 80, Greater), None);
+        let rect = Rect::parse("0 0 100 50").unwrap();
+        assert_eq!(zoom_ready(Some(&rect), 80, Greater), Some(()));
+    }
+
+    #[test]
+    fn an_action_waits_for_the_whole_frame_after_its_cutoff() {
+        let clock = std::cell::Cell::new(101);
+        let action = Action::run(
+            || clock.get(),
+            || {
+                clock.set(105);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(clock.get(), 105);
+        let event = |at: u64, stage: &str, detail: &str| {
+            Event::parse(&format!("venus\t42\t1\t{at}\t0\t{stage}\t{detail}")).unwrap()
+        };
+        let mut events = [
+            event(97, "grid", "10 20 0"),
+            event(98, "target", "dialog 1 2 3 4"),
+            event(99, "present_revision", "1 Some(2)"),
+            event(100, "present", "viewer=true"),
+        ];
+        assert!(!action.matches(&events, "viewer=true"));
+        events[2].at = 103;
+        events[3].at = 104;
+        assert!(!action.matches(&events, "viewer=true"));
+        events[0].at = 101;
+        events[1].at = 102;
+        assert!(action.matches(&events, "viewer=true"));
+    }
+
+    #[test]
+    fn a_drawn_slot_counts_before_publication() {
+        let drawn = Event::parse("venus\t42\t1\t100\t0\tslot_scene\tterminal").unwrap();
+        assert_eq!(
+            presentation_timeout(&[drawn], "popup=+", 15),
+            "no presented popup=+"
+        );
+    }
+
+    #[test]
+    fn trace_bound_tracks_repetitions_and_reports_completed_samples() {
+        let record = Event::parse("venus\t42\t1\t100\t0\tpresent\tpopup=-").unwrap();
+        let mut events = Vec::new();
+        for (samples, topology_screen, limit, completed) in [
+            (1, false, 109_000, 7),
+            (2, false, 118_000, 13),
+            (1, true, 1_009_000, 7),
+        ] {
+            events.resize(limit - 1, record.clone());
+            check_trace_bound(&events, samples, topology_screen, completed).unwrap();
+            events.push(record.clone());
+            let error =
+                check_trace_bound(&events, samples, topology_screen, completed).unwrap_err();
+            assert!(error.contains(&limit.to_string()), "{error}");
+            assert!(error.contains(&format!("{completed} samples")), "{error}");
+            check_trace_bound(&events, samples + 1, topology_screen, completed).unwrap();
+        }
+    }
+
+    #[test]
     fn busy_writer_requires_a_start_and_every_dsr_in_order() {
         let event = |stage: &str, detail: u64| {
             Event::parse(&format!("fixture\t42\t1\t100\t0\t{stage}\t{detail}")).unwrap()
@@ -2274,6 +2455,28 @@ mod tests {
         assert_eq!(get(&events, 42, "requested_bytes"), 15_728_640u64.into());
         events[1].detail = "2".into();
         assert_eq!(complete(&events, 42), Some(false));
+    }
+
+    #[test]
+    fn startup_timeout_distinguishes_skips_from_a_missing_picker() {
+        let event = |owner: &str, stage: &str, detail: &str| {
+            Event::parse(&format!("{owner}\t42\t1\t100\t0\t{stage}\t{detail}")).unwrap()
+        };
+        let mut events = vec![
+            event("venus", "rune_skip", "1"),
+            event("runtime", "rune_skip", "2"),
+            event("venus", "rune_skip", "3"),
+        ];
+        let skipped = presentation_timeout(&events, "popup=+", 15);
+        events.push(event("venus", "present_revision", "1 Some(2)"));
+        events.push(event("venus", "present", "popup=-"));
+        assert_eq!(
+            presentation_timeout(&events, "popup=+", 15),
+            "no presented popup=+"
+        );
+        assert!(skipped.contains("no frame"), "{skipped}");
+        assert!(skipped.contains("15 s"), "{skipped}");
+        assert!(skipped.contains("2 skipped"), "{skipped}");
     }
 
     #[test]
@@ -2350,6 +2553,43 @@ mod tests {
         assert_eq!(classify(60, None, 50, false), Verdict::Missing);
         assert_eq!(classify(60, Some(80), 50, true), Verdict::Late);
     }
+    #[test]
+    fn setup_wait_requires_a_frame_presented_after_the_action() {
+        let revision = Event::parse("venus\t42\t1\t100\t0\tpresent_revision\t1 Some(2)").unwrap();
+        let present = Event::parse("venus\t42\t2\t102\t0\tpresent\tinbox=true").unwrap();
+        let matches = |after| frame_matches(&revision, Some(&present), after, "inbox=true");
+        assert!(matches(99));
+        assert!(!matches(103));
+        assert!(!matches(101), "the frame was drawn before the action");
+    }
+
+    #[test]
+    fn a_replacement_frame_retires_only_the_previous_targets() {
+        let mut targets = HashMap::new();
+        let mut pending = HashMap::new();
+        for (stage, detail) in [
+            ("grid", "10 20 0"),
+            ("target", "dialog 1 2 3 4"),
+            ("present_revision", "1 Some(2)"),
+            ("present", "viewer=true"),
+            ("grid", "10 20 0"),
+            ("target", "terminal 10 20 30 40"),
+            ("target", "pane-p2 50 60 70 80"),
+            ("present_revision", "1 Some(3)"),
+            ("present", "viewer=false"),
+        ] {
+            let event = Event::parse(&format!("venus\t42\t1\t100\t0\t{stage}\t{detail}")).unwrap();
+            update_targets(&mut targets, &mut pending, &event).unwrap();
+            if detail == "viewer=true" || detail.starts_with("pane-p2") {
+                assert_eq!(targets["dialog"].x, 1);
+                assert!(!targets.contains_key("terminal"));
+            }
+        }
+        assert_eq!(targets["terminal"].x, 10);
+        assert_eq!(targets["pane-p2"].x, 50);
+        assert!(!targets.contains_key("dialog"));
+    }
+
     #[test]
     fn complete_trace_needs_all_owners_no_gaps_and_an_end() {
         let mut events = Vec::new();
