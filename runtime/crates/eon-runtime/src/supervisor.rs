@@ -32,15 +32,15 @@ use super::{
     update::UpdateListener,
     workspace::{self, LaunchCommand, SessionEnd, SessionOperation, WorkspaceSet},
 };
-use eon_workspace_protocol::launch::{
-    LEVELS, Levels, NEW_WINDOW_EXECUTABLE, NEW_WINDOW_PREFIX, remove_inherited,
-};
-use eon_workspace_protocol::v52::{
+use eon_workspace_protocol::current::{
     Action, Availability, BusyTerminals, CloseConsent, CloseEnd, CloseScope, CloseTerminal,
     Editing, Ended, Failure, Focus, InvokeIntent, LifecycleResponse, PROJECT_ENTRY, Request,
     Response, Runtime, Screen, SendTarget, Sent, Snapshot, TargetId, TerminalHistory,
     TerminalInput, TerminalKey, TerminalText, UntrackedRun, VERSION, WindowEntry, WindowState,
     WorkspaceAction, WorkspaceTarget,
+};
+use eon_workspace_protocol::launch::{
+    LEVELS, Levels, NEW_WINDOW_EXECUTABLE, NEW_WINDOW_PREFIX, remove_inherited,
 };
 use orbit_protocol::management::{LeaseInput, ProcessOutcome, Screen as OrbitScreen};
 use std::{
@@ -966,7 +966,7 @@ impl NativeFocus {
     }
 
     fn read(&mut self, stream: &UnixStream) -> Result<bool, FocusFailure> {
-        use eon_workspace_protocol::v52::{
+        use eon_workspace_protocol::current::{
             HEADER_BYTES, declared_focus_report_len, decode_focus_report,
         };
         let mut buffer = [0; 64];
@@ -1107,9 +1107,10 @@ impl PresentationProcess {
                         .ok_or_else(not_ready)
                 };
                 if let Some(snapshot) = snapshot {
-                    let bytes =
-                        eon_workspace_protocol::v52::encode_response(&Response::Snapshot(snapshot))
-                            .map_err(|error| format!("cannot encode startup snapshot: {error}"))?;
+                    let bytes = eon_workspace_protocol::current::encode_response(
+                        &Response::Snapshot(snapshot),
+                    )
+                    .map_err(|error| format!("cannot encode startup snapshot: {error}"))?;
                     let mut remaining = bytes.as_slice();
                     while !remaining.is_empty() {
                         bound_io(
@@ -2690,7 +2691,10 @@ impl SupervisorState {
                     })?;
                     self.workspace_snapshot_in(Some(&reuse.workspace))
                 })
-                .map_or_else(Response::Failure, Response::Snapshot);
+                .map_or_else(Response::Failure, |snapshot| Response::Edited {
+                    snapshot,
+                    target: TargetId::Popup(reuse.popup),
+                });
             self.serve_subscribers(Instant::now());
             if let Some(stream) = stream {
                 super::control::complete(stream, ControlResponse::Workspace(reply));
@@ -3162,94 +3166,89 @@ fn reap_finished_sessions_at(
     }
 }
 
-fn close_workspace_tab(
+fn close_target(
     request: &Request,
-    tab: &str,
     state: &mut SupervisorState,
     runtime: &Path,
     generation: &str,
+    code: &str,
 ) -> Result<Response, Failure> {
     let started = Instant::now();
-    let result: Result<Option<String>, Failure> = (|| {
-        let caller = caller_session(state, request)?;
-        let workspace = state
-            .workspaces
-            .as_mut()
-            .ok_or_else(|| failure("session-unavailable", "eonbase has no Eon session"))?;
-        let reply_workspace = workspace.caller_workspace_id(caller.as_deref())?;
-        let sessions = workspace.prepare_close_tab(&request.id, caller.as_deref(), tab)?;
-
-        state.log.record(&format!(
-            "closing tab {tab}: stopping {}",
-            sessions.join(", ")
-        ));
-        stop_closed_sessions(state, sessions, "tab-close-failed", &[], None)?;
-        Ok(reply_workspace)
-    })();
-    let elapsed = started.elapsed().as_millis();
-    state.log.record(&match &result {
-        Ok(_) => format!("closed tab {tab} in {elapsed} ms"),
-        Err(error) => format!(
-            "tab {tab} close failed after {elapsed} ms: {}",
-            error.detail
-        ),
-    });
-    let reply_workspace = result?;
-    closed_response(
-        state,
-        runtime,
-        generation,
-        "tab-close-failed",
-        reply_workspace.as_deref(),
-    )
-}
-
-fn close_workspace_pane(
-    request: &Request,
-    pane: &str,
-    state: &mut SupervisorState,
-    runtime: &Path,
-    generation: &str,
-) -> Result<Response, Failure> {
     let caller = caller_session(state, request)?;
-    let workspace = state
+    let reply = state
         .workspaces
-        .as_mut()
-        .ok_or_else(|| failure("session-unavailable", "eonbase has no Eon session"))?;
-    let reply_workspace = workspace.caller_workspace_id(caller.as_deref())?;
-    let (sessions, final_tab) =
-        workspace.prepare_close_pane(&request.id, caller.as_deref(), pane)?;
-    let paneless: Vec<_> = workspace
-        .paneless_after_end(&sessions[0])
-        .into_iter()
-        .collect();
-    let timeout = (!final_tab).then_some(PANE_CLOSE_TIMEOUT);
-    stop_closed_sessions(state, sessions, "pane-close-failed", &[], timeout)?;
-    settle_idle_popups(state, &paneless, "pane-close-failed")?;
-    closed_response(
-        state,
-        runtime,
-        generation,
-        "pane-close-failed",
-        reply_workspace.as_deref(),
-    )
+        .as_ref()
+        .ok_or_else(|| failure("session-unavailable", "eonbase has no Eon session"))?
+        .caller_workspace_id(caller.as_deref())?;
+    let (scope, candidates) = close_scope(request, state, runtime, generation, code)?;
+    let grant = request.consent.as_deref();
+    let place = &scope.terminals[0].target;
+    let busy = matches!(
+        request.action,
+        Action::ClosePane { .. } | Action::Workspace(WorkspaceAction::CloseTab { .. })
+    ) && grant.is_none_or(|c| c.check_busy)
+        && scope.terminals.iter().any(|t| t.busy);
+    let session = matches!(
+        request.action,
+        Action::Workspace(WorkspaceAction::CloseWorkspace { .. })
+    );
+    if grant.is_some_and(|c| {
+        c.generation != generation
+            || c.workspace != place.workspace
+            || c.tab.as_ref() != (!session).then_some(&place.tab)
+            || c.end < scope.end
+            || !c.override_ids.is_empty()
+            || !c.runs.is_empty()
+                && scope
+                    .terminals
+                    .iter()
+                    .map(|t| &t.run)
+                    .chain(scope.untracked.iter().map(|u| &u.run))
+                    .any(|run| !c.runs.contains(run))
+    }) || (busy || !scope.untracked.is_empty()) && grant.is_none_or(|c| c.runs.is_empty())
+    {
+        return Ok(Response::Confirm(scope));
+    }
+    let paneless = scope.pane.as_ref().and_then(|_| {
+        state
+            .workspaces
+            .as_ref()?
+            .paneless_after_end(&place.terminal)
+    });
+    let result = stop_consented(state, &scope, candidates, code);
+    if let Some(tab) = paneless {
+        state.settle_paneless(&[tab], false);
+    }
+    if let Action::Workspace(WorkspaceAction::CloseTab { tab }) = &request.action {
+        let elapsed = started.elapsed().as_millis();
+        state.log.record(&match &result {
+            Ok(()) => format!("closed tab {tab} in {elapsed} ms"),
+            Err(error) => format!(
+                "tab {tab} close failed after {elapsed} ms: {}",
+                error.detail
+            ),
+        });
+    }
+    result?;
+    scoped_close_response(state, runtime, generation, code, reply.as_deref())
 }
 
 fn close_workspace_column(
     request: &Request,
-    pane: &str,
+    _pane: &str,
     consent: Option<&CloseConsent>,
     state: &mut SupervisorState,
     runtime: &Path,
     generation: &str,
 ) -> Result<Response, Failure> {
-    let (scope, candidates) = column_close_scope(request, pane, state, runtime, generation)?;
+    let (scope, candidates) =
+        close_scope(request, state, runtime, generation, "column-close-failed")?;
     if !consent.is_some_and(|consent| consent_matches(consent, &scope, generation)) {
         return Ok(Response::Confirm(scope));
     }
     // Keep topology fixed between comparing the scope and sending its stops.
     let reply_workspace = scope.terminals[0].target.workspace.clone();
-    stop_consented(state, &scope, candidates)?;
+    stop_consented(state, &scope, candidates, "column-close-failed")?;
     scoped_close_response(
         state,
         runtime,
@@ -3260,19 +3259,50 @@ fn close_workspace_column(
 }
 
 /// Rebuild the exact scope in this supervisor turn; marks never decide consent.
-fn column_close_scope(
+fn close_scope(
     request: &Request,
-    pane: &str,
     state: &mut SupervisorState,
     runtime: &Path,
     generation: &str,
+    code: &str,
 ) -> Result<(CloseScope, Vec<ManagedCandidate>), Failure> {
     let caller = caller_session(state, request)?;
     let workspace = state
         .workspaces
         .as_mut()
         .ok_or_else(|| failure("session-unavailable", "eonbase has no Eon session"))?;
-    let (closing, end) = workspace.prepare_close_column(&request.id, caller.as_deref(), pane)?;
+    let caller = caller.as_deref();
+    let (mut closing, pane, column_end) = match &request.action {
+        Action::CloseColumn { pane, .. } => {
+            let (runs, end) = workspace.prepare_close_column(&request.id, caller, pane)?;
+            (runs, Some(pane.clone()), Some(end))
+        }
+        Action::ClosePane { pane } => (
+            workspace.prepare_close_pane(&request.id, caller, pane)?.0,
+            Some(pane.clone()),
+            None,
+        ),
+        Action::Workspace(WorkspaceAction::CloseWorkspace { workspace: target }) => (
+            workspace.prepare_close_workspace(&request.id, caller, target)?,
+            None,
+            None,
+        ),
+        Action::Workspace(WorkspaceAction::CloseTab { tab }) => (
+            workspace.prepare_close_tab(&request.id, caller, tab)?,
+            None,
+            None,
+        ),
+        action => {
+            let tab = workspace
+                .paneless_dismissal(caller, action)
+                .expect("last popup");
+            (
+                workspace.prepare_close_tab(&request.id, caller, &tab)?,
+                None,
+                None,
+            )
+        }
+    };
     let mut snapshots = workspace.snapshots();
     for snapshot in &mut snapshots {
         state.pane_labels.present(snapshot, workspace.home());
@@ -3281,6 +3311,48 @@ fn column_close_scope(
         .attention
         .as_ref()
         .map(|attention| attention.busy_terminals(&snapshots, &state.sessions, Instant::now()));
+    // Pickers are excluded from busy detection, but their runs still belong to a tab close.
+    for tab in snapshots.iter_mut().flat_map(|s| &mut s.tabs) {
+        tab.pending = false;
+    }
+    let (addressed, tab) = snapshots
+        .iter()
+        .find_map(|s| {
+            s.tabs
+                .iter()
+                .find(|tab| {
+                    tab.panes().any(|p| closing.contains(&p.session))
+                        || tab.popups.iter().any(|p| closing.contains(&p.session))
+                })
+                .map(|tab| (s, tab))
+        })
+        .ok_or_else(|| failure(code, "close target has no live terminals"))?;
+    let whole = tab.panes().all(|p| closing.contains(&p.session));
+    let conditional = column_end.is_none() && pane.is_some() && whole && !tab.popups.is_empty();
+    if conditional
+        && busy.as_ref().is_some_and(|busy| {
+            !busy
+                .iter()
+                .any(|b| tab.popups.iter().any(|p| p.session == b.target.terminal))
+        })
+    {
+        closing.extend(tab.popups.iter().map(|p| p.session.clone()));
+    }
+    let end = column_end.unwrap_or(
+        if !whole
+            || (addressed.tabs.len() != 1
+                && !matches!(
+                    request.action,
+                    Action::Workspace(WorkspaceAction::CloseWorkspace { .. })
+                ))
+        {
+            CloseEnd::Target
+        } else if snapshots.len() > 1 {
+            CloseEnd::Session
+        } else {
+            CloseEnd::Window
+        },
+    );
     let (targets, _) = attention::targets(&snapshots);
     let mut terminals = Vec::new();
     for terminal in targets
@@ -3294,7 +3366,7 @@ fn column_close_scope(
             .find(|session| session.id == terminal.target.terminal)
             .ok_or_else(|| {
                 failure(
-                    "column-close-failed",
+                    code,
                     format!(
                         "terminal {} is missing from the supervisor",
                         terminal.target.terminal
@@ -3302,23 +3374,17 @@ fn column_close_scope(
                 )
             })?;
         terminals.push(CloseTerminal {
-            busy: busy
-                .as_ref()
-                .is_none_or(|busy| busy.iter().any(|item| item.target == terminal.target)),
+            busy: busy.as_ref().is_none_or(|busy| {
+                (column_end.is_none()
+                    && busy.len() > eon_workspace_protocol::current::MAX_BUSY_TERMINALS)
+                    || busy.iter().any(|item| item.target == terminal.target)
+            }),
             target: terminal.target,
             run: run.run_id().into(),
             name: terminal.name,
         });
     }
-    let addressed = snapshots
-        .iter()
-        .find(|snapshot| {
-            snapshot
-                .tabs
-                .iter()
-                .any(|tab| tab.panes().any(|candidate| candidate.id == pane))
-        })
-        .expect("validated live pane");
+
     let session = addressed
         .workspaces
         .iter()
@@ -3326,7 +3392,7 @@ fn column_close_scope(
         .and_then(|member| member.name.as_deref())
         .unwrap_or(&addressed.workspace)
         .to_owned();
-    let candidates = if end == CloseEnd::Window {
+    let candidates = if end == CloseEnd::Window && closing.len() == state.sessions.len() {
         untracked_runs(
             runtime,
             LaunchMode::Workspace,
@@ -3334,7 +3400,7 @@ fn column_close_scope(
             &state.sessions,
             Instant::now() + SESSION_CLEANUP_TIMEOUT,
         )
-        .map_err(|detail| failure("column-close-failed", detail))?
+        .map_err(|detail| failure(code, detail))?
     } else {
         Vec::new()
     };
@@ -3347,8 +3413,10 @@ fn column_close_scope(
         .collect();
     Ok((
         CloseScope {
+            conditional,
+            required_ids: Vec::new(),
             generation: generation.into(),
-            pane: pane.into(),
+            pane,
             end,
             session,
             terminals,
@@ -3366,7 +3434,10 @@ fn consent_matches(consent: &CloseConsent, scope: &CloseScope, generation: &str)
         .chain(scope.untracked.iter().map(|run| &run.run))
         .collect();
     let actual: std::collections::HashSet<_> = consent.runs.iter().collect();
-    consent.generation == generation
+    scope.terminals.first().is_some_and(|item| {
+        item.target.workspace == consent.workspace && Some(&item.target.tab) == consent.tab.as_ref()
+    }) && consent.override_ids == scope.required_ids
+        && consent.generation == generation
         && scope.generation == generation
         && consent.end == scope.end
         && actual.len() == consent.runs.len()
@@ -3377,20 +3448,22 @@ fn stop_consented(
     state: &mut SupervisorState,
     scope: &CloseScope,
     candidates: Vec<ManagedCandidate>,
+    code: &str,
 ) -> Result<(), Failure> {
     let untracked = acquire_runs(
         candidates,
         state.log.orbit_directory().ok(),
         Instant::now() + SESSION_CLEANUP_TIMEOUT,
     )
-    .map_err(|detail| failure("column-close-failed", detail))?;
-    stop_consented_runs(state, scope, untracked)
+    .map_err(|detail| failure(code, detail))?;
+    stop_consented_runs(state, scope, untracked, code)
 }
 
 fn stop_consented_runs(
     state: &mut SupervisorState,
     scope: &CloseScope,
     untracked: Vec<RunningSession>,
+    code: &str,
 ) -> Result<(), Failure> {
     state.sessions.extend(untracked);
     let untracked: Vec<_> = scope
@@ -3398,13 +3471,24 @@ fn stop_consented_runs(
         .iter()
         .map(|run| run.terminal.clone())
         .collect();
-    let closing = scope
+    let mut closing = scope
         .terminals
         .iter()
-        .map(|terminal| terminal.target.terminal.clone())
+        .map(|t| t.target.terminal.clone())
         .chain(untracked.iter().cloned())
-        .collect();
-    let mut result = stop_closed_sessions(state, closing, "column-close-failed", &untracked, None);
+        .collect::<Vec<_>>();
+    // Only a confirmed pane end permits the automatic cleanup of its idle popups.
+    let mut result = if code == "pane-close-failed" {
+        // The pane precedes its popups in attention::targets.
+        let pane = closing.remove(0);
+        let timeout = (scope.end == CloseEnd::Target).then_some(PANE_CLOSE_TIMEOUT);
+        stop_closed_sessions(state, vec![pane], code, &[], timeout)
+    } else {
+        Ok(())
+    };
+    if result.is_ok() && !closing.is_empty() {
+        result = stop_closed_sessions(state, closing, code, &untracked, None);
+    }
     if let Err(error) = &mut result
         && !scope.untracked.is_empty()
     {
@@ -3418,7 +3502,7 @@ fn stop_consented_runs(
         if state.sessions.is_empty() {
             state.stopping = Some(StopReason::StopRequired);
             *error = scoped_close_failure(
-                "column-close-failed",
+                code,
                 state.window.as_deref(),
                 &scope.generation,
                 &error.detail,
@@ -3483,7 +3567,7 @@ fn scoped_close_response(
                     .iter()
                     .map(|run| {
                         format!(
-                            "{} started while the close ran and was not stopped",
+                            "some terminals have already ended; {} started while the close ran and was not stopped",
                             run.identity.session_id
                         )
                     })
@@ -3499,30 +3583,6 @@ fn scoped_close_response(
             ))
         }
     }
-}
-
-fn close_workspace(
-    request: &Request,
-    target: &WorkspaceTarget,
-    state: &mut SupervisorState,
-    runtime: &Path,
-    generation: &str,
-) -> Result<Response, Failure> {
-    let caller = caller_session(state, request)?;
-    let workspace = state
-        .workspaces
-        .as_mut()
-        .ok_or_else(|| failure("session-unavailable", "eonbase has no Eon session"))?;
-    let reply_workspace = workspace.caller_workspace_id(caller.as_deref())?;
-    let sessions = workspace.prepare_close_workspace(&request.id, caller.as_deref(), target)?;
-    stop_closed_sessions(state, sessions, "session-close-failed", &[], None)?;
-    closed_response(
-        state,
-        runtime,
-        generation,
-        "session-close-failed",
-        reply_workspace.as_deref(),
-    )
 }
 
 /// Stops a close's terminals together and prunes each confirmed end in close
@@ -3578,33 +3638,6 @@ fn settle_idle_popups(
     let result = stop_closed_sessions(state, stops, code, &[], None);
     state.settle_paneless(paneless, false);
     result
-}
-
-/// A close that stopped the window's last terminal ends its generation, and
-/// leaves no workspace to snapshot. As Stop does, it first stops any run of
-/// the generation that no tab tracks, such as a terminal that became ready
-/// after its start timed out; failing that, it fails as Stop does.
-fn closed_response(
-    state: &mut SupervisorState,
-    runtime: &Path,
-    generation: &str,
-    code: &str,
-    reply_workspace: Option<&str>,
-) -> Result<Response, Failure> {
-    if !state.sessions.is_empty()
-        && state
-            .workspaces
-            .as_ref()
-            .is_some_and(WorkspaceSet::has_sessions)
-    {
-        let snapshot = state.workspace_snapshot_in(reply_workspace)?;
-        return Ok(Response::Snapshot(snapshot));
-    }
-    stop_generation_sessions(state, runtime, LaunchMode::Workspace)
-        .map_err(|detail| failure(code, detail))?;
-    Ok(Response::Ended(Ended {
-        generation: generation.into(),
-    }))
 }
 
 /// Answers the detach notice's actions (EON-C8). Quit first asks through the
@@ -3758,10 +3791,8 @@ fn live_caller_row<'a>(state: &'a SupervisorState, caller: &str) -> Option<&'a R
     })
 }
 
-/// Records the terminals that have exited, once per turn and before any
-/// request is admitted. This is the exits' work, which the supervisor's loop
-/// does before every accept whether or not a request arrives, so no request
-/// path reconciles after admission.
+/// Records terminal exits before admission. Closes can repeat this step
+/// while a host finishes reaping its worker after lease EOF.
 fn reconcile(state: &mut SupervisorState, inputs: &Inputs, config: &Path) {
     reap_finished_sessions_at(state, inputs, config, Instant::now());
     state.settle_initial_reservation();
@@ -4616,7 +4647,33 @@ fn dispatch_as(
     }
     super::diagnostics::bench_trace("dispatch_begin", "");
     if state.stopping.is_none() {
+        let deadline = Instant::now() + Duration::from_secs(1);
         reconcile(state, inputs, config);
+        if matches!(
+            request.action,
+            Action::ClosePane { .. }
+                | Action::CloseColumn { .. }
+                | Action::Workspace(
+                    WorkspaceAction::CloseTab { .. } | WorkspaceAction::CloseWorkspace { .. }
+                )
+                | Action::DismissPopup(_)
+                | Action::InvokePopup {
+                    intent: InvokeIntent::Toggle,
+                    expected_instance: Some(_),
+                    ..
+                }
+        ) {
+            // Orbit can close its lease before its host exits. Share one
+            // deadline across all peers before deciding what would survive.
+            while state.sessions.iter().any(RunningSession::reap_pending) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                thread::sleep(IDLE.min(left));
+                reconcile(state, inputs, config);
+            }
+        }
     }
     let required = match admit_request(principal, &request, state, generation) {
         Ok(required) => required,
@@ -4744,6 +4801,9 @@ fn admit_request(
     generation: &str,
 ) -> Result<admission::Required, Failure> {
     let action = &request.action;
+    if matches!(action, Action::Protect(_) | Action::Unprotect(_)) {
+        return Err(failure("unavailable", "close permission is unavailable"));
+    }
     if state.stopping.is_some()
         && !matches!(
             action,
@@ -5059,16 +5119,24 @@ fn dispatch_registered_request(
             }
         }
         Request {
-            action: Action::Workspace(WorkspaceAction::CloseWorkspace { ref workspace }),
+            action: Action::Workspace(WorkspaceAction::CloseWorkspace { .. }),
             ..
-        } => closed(close_workspace(
-            &request, workspace, state, runtime, generation,
+        } => closed(close_target(
+            &request,
+            state,
+            runtime,
+            generation,
+            "session-close-failed",
         )),
         Request {
-            action: Action::Workspace(WorkspaceAction::CloseTab { ref tab }),
+            action: Action::Workspace(WorkspaceAction::CloseTab { .. }),
             ..
-        } => closed(close_workspace_tab(
-            &request, tab, state, runtime, generation,
+        } => closed(close_target(
+            &request,
+            state,
+            runtime,
+            generation,
+            "tab-close-failed",
         )),
         Request {
             action:
@@ -5086,10 +5154,14 @@ fn dispatch_registered_request(
             generation,
         )),
         Request {
-            action: Action::ClosePane { ref pane },
+            action: Action::ClosePane { .. },
             ..
-        } => closed(close_workspace_pane(
-            &request, pane, state, runtime, generation,
+        } => closed(close_target(
+            &request,
+            state,
+            runtime,
+            generation,
+            "pane-close-failed",
         )),
         Request {
             action:
@@ -5182,11 +5254,9 @@ fn dispatch_registered_request(
             if matches!(
                 action,
                 Action::ToggleSidebar | Action::SetSidebar { open: true }
-            ) && state
-                .attention
-                .as_ref()
-                .is_none_or(|owner| owner.sidebar() == eon_workspace_protocol::v52::Sidebar::Off)
-            {
+            ) && state.attention.as_ref().is_none_or(|owner| {
+                owner.sidebar() == eon_workspace_protocol::current::Sidebar::Off
+            }) {
                 return (
                     ControlResponse::Workspace(Response::Failure(failure(
                         "unavailable",
@@ -5291,6 +5361,18 @@ fn dispatch_registered_request(
                     if workspace.attention_destination(caller.as_deref(), tab).is_some())
                 });
             let dismissal = workspace.paneless_dismissal(caller.as_deref(), &action);
+            if dismissal
+                .as_ref()
+                .is_some_and(|tab| workspace.last_popup(tab))
+            {
+                return closed(close_target(
+                    &Request { action, ..request },
+                    state,
+                    runtime,
+                    generation,
+                    "popup-stop",
+                ));
+            }
             let venus = state.venus.as_ref().and_then(|venus| venus.name);
             let mut operate = |operation| {
                 mark_before_start(snapshot.as_ref(), &mut marked, operation, |operation| {
@@ -5310,6 +5392,7 @@ fn dispatch_registered_request(
                     )
                 })
             };
+            let mut edited = None;
             let result = match (&jump, &action) {
                 (Some((target_workspace, _)), Action::FocusAttention { tab, target }) => workspace
                     .jump(
@@ -5339,9 +5422,14 @@ fn dispatch_registered_request(
                         },
                         &mut operate,
                     )
-                    .and_then(|reuse| match reuse {
-                        Some(reuse) => enqueue_edit_reuse(&mut state.edit_queues, reuse),
-                        None => Ok(()),
+                    .and_then(|outcome| match outcome {
+                        workspace::EditOutcome::Reuse(reuse) => {
+                            enqueue_edit_reuse(&mut state.edit_queues, reuse)
+                        }
+                        workspace::EditOutcome::Started(target) => {
+                            edited = Some(target);
+                            Ok(())
+                        }
                     }),
                 _ => workspace.apply_action(
                     &request.id,
@@ -5461,7 +5549,10 @@ fn dispatch_registered_request(
                 }
                 Ok(()) => state
                     .workspace_snapshot_in(reply_workspace.as_deref())
-                    .map_or_else(Response::Failure, Response::Snapshot),
+                    .map_or_else(Response::Failure, |snapshot| match edited {
+                        Some(target) => Response::Edited { snapshot, target },
+                        None => Response::Snapshot(snapshot),
+                    }),
                 Err(error) => Response::Failure(error),
             };
             (ControlResponse::Workspace(reply), false)
@@ -6068,8 +6159,8 @@ mod tests {
     use crate::platform::{test_children as children, test_program as program};
     use rustix::process::{Pid, Resource, Signal, getrlimit, kill_process, setrlimit};
     fn focus_frame(window_focused: bool) -> Vec<u8> {
-        eon_workspace_protocol::v52::encode_focus_report(
-            &eon_workspace_protocol::v52::FocusReport {
+        eon_workspace_protocol::current::encode_focus_report(
+            &eon_workspace_protocol::current::FocusReport {
                 window_focused,
                 terminal: None,
             },
@@ -6181,24 +6272,36 @@ mod tests {
         );
     }
 
+    fn owner_request(id: String, action: Action) -> super::Request {
+        super::Request {
+            id,
+            action,
+            caller: None,
+            consent: None,
+        }
+    }
+
+    fn consent_of(scope: &super::CloseScope) -> super::CloseConsent {
+        scope.consent().unwrap()
+    }
+
+    fn grant(generation: &str, tab: Option<String>, end: super::CloseEnd) -> super::CloseConsent {
+        super::CloseConsent {
+            workspace: "s1".into(),
+            tab,
+            check_busy: false,
+            override_ids: vec![],
+            generation: generation.into(),
+            runs: vec![],
+            end,
+        }
+    }
+
     /// Scrollback's record names its editor's terminal before that Start
     /// runs, and the started popup owns the snapshot. A record that cannot be
     /// written starts nothing and leaves no snapshot. A failed start keeps
     /// its snapshot only while its launch record says the editor may still
     /// run (EON-C10).
-    fn consent_of(scope: &super::CloseScope) -> super::CloseConsent {
-        super::CloseConsent {
-            generation: scope.generation.clone(),
-            end: scope.end,
-            runs: scope
-                .terminals
-                .iter()
-                .map(|terminal| terminal.run.clone())
-                .chain(scope.untracked.iter().map(|run| run.run.clone()))
-                .collect(),
-        }
-    }
-
     #[test]
     fn stop_reaches_live_terminals_before_refusing_a_locked_start() {
         use orbit_protocol::management::{ClientMessage, ServerMessage, TerminationReason};
@@ -6290,13 +6393,13 @@ mod tests {
         let inspected = crate::control::send_action_from_until(
             &socket,
             None,
-            Action::Workspace(eon_workspace_protocol::v52::WorkspaceAction::InspectRuntime),
+            Action::Workspace(eon_workspace_protocol::current::WorkspaceAction::InspectRuntime),
             Instant::now() + SESSION_CLEANUP_TIMEOUT,
         )
         .unwrap();
         assert!(
             matches!(inspected, crate::control::ControlResponse::Lifecycle(
-            eon_workspace_protocol::v52::LifecycleResponse::Runtime(runtime)
+            eon_workspace_protocol::current::LifecycleResponse::Runtime(runtime)
         ) if !runtime.attach.available && runtime.attach.reason.contains("cleanup is incomplete"))
         );
         assert!(
@@ -6389,7 +6492,7 @@ mod tests {
 
     #[test]
     fn a_request_written_during_the_idle_wait_is_served_without_waiting_it_out() {
-        use eon_workspace_protocol::v52::{
+        use eon_workspace_protocol::current::{
             LifecycleResponse, Request, decode_lifecycle_response, encode_request,
         };
         use std::io::Write;
@@ -6410,6 +6513,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(10)))
             .unwrap();
         let request = encode_request(&Request {
+            consent: None,
             id: super::request_id(),
             caller: None,
             action: inspect(),
@@ -6450,7 +6554,7 @@ mod tests {
     #[test]
     fn soak_a_supervisor_out_of_descriptors_retries_its_accept() {
         use super::{ControlResponse::Lifecycle, LifecycleResponse::Runtime};
-        use eon_workspace_protocol::v52::{decode_lifecycle_response as dec, encode_request};
+        use eon_workspace_protocol::current::{decode_lifecycle_response as dec, encode_request};
         use libc::{ECONNRESET, EMFILE, ENFILE, EPIPE, EPROTOTYPE};
         use rustix::net::{AddressFamily as Af, SocketAddrUnix, SocketType as St, connect, socket};
         use std::io::Write;
@@ -6492,7 +6596,13 @@ mod tests {
         r.send(()).unwrap();
         assert!(is_rt(&crate::control::send_action(&sock, inspect())));
         let (id, caller, action) = (super::request_id(), None, inspect());
-        let req = encode_request(&super::Request { id, caller, action }).unwrap();
+        let req = encode_request(&super::Request {
+            consent: None,
+            id,
+            caller,
+            action,
+        })
+        .unwrap();
         let raw = [0; 3].map(|_| UnixStream::from(socket(Af::UNIX, St::STREAM, None).unwrap()));
         let addr = SocketAddrUnix::new(&sock).unwrap();
         let (mut l, c) = (getrlimit(Resource::Nofile), 256);
@@ -6536,25 +6646,22 @@ mod tests {
         assert_eq!(read_logs(&root.join("logs")).matches(msg).count(), 1);
     }
 
-    #[cfg(target_os = "linux")]
     fn column_request(
         state: &mut SupervisorState,
         root: &Path,
         pane: &str,
         consent: Option<&super::CloseConsent>,
     ) -> Result<super::Response, super::Failure> {
-        let request = super::Request {
-            id: super::request_id(),
-            caller: None,
-            action: Action::CloseColumn {
+        let request = owner_request(
+            super::request_id(),
+            Action::CloseColumn {
                 pane: pane.into(),
                 consent: consent.cloned(),
             },
-        };
+        );
         super::close_workspace_column(&request, pane, consent, state, root, "g1-test")
     }
 
-    #[cfg(target_os = "linux")]
     fn column_scope(state: &mut SupervisorState, root: &Path, pane: &str) -> super::CloseScope {
         let super::Response::Confirm(scope) = column_request(state, root, pane, None).unwrap()
         else {
@@ -6563,7 +6670,6 @@ mod tests {
         scope
     }
 
-    #[cfg(target_os = "linux")]
     fn start_column_run(
         state: &SupervisorState,
         root: &Path,
@@ -6590,7 +6696,6 @@ mod tests {
         .unwrap()
     }
 
-    #[cfg(target_os = "linux")]
     fn column_mutate(state: &mut SupervisorState, root: &Path, action: Action) {
         let mut starts = Vec::new();
         state
@@ -6617,13 +6722,15 @@ mod tests {
     }
 
     #[test]
-    fn a_consent_matches_on_generation_runs_and_end_only() {
-        use eon_workspace_protocol::v52::{
+    fn a_column_consent_matches_generation_place_runs_and_end() {
+        use eon_workspace_protocol::current::{
             CloseEnd, CloseScope, CloseTerminal, TargetId, TerminalTarget, UntrackedRun,
         };
         let mut scope = CloseScope {
+            conditional: false,
+            required_ids: Vec::new(),
             generation: "g1".into(),
-            pane: "p1".into(),
+            pane: Some("p1".into()),
             end: CloseEnd::Window,
             session: "s1".into(),
             terminals: vec![CloseTerminal {
@@ -6652,6 +6759,14 @@ mod tests {
         assert!(super::consent_matches(&consent, &scope, "g1"));
         for bad in [
             super::CloseConsent {
+                workspace: "s2".into(),
+                ..consent.clone()
+            },
+            super::CloseConsent {
+                tab: Some("t2".into()),
+                ..consent.clone()
+            },
+            super::CloseConsent {
                 generation: "g1-00000000000000000000000000000002".into(),
                 ..consent.clone()
             },
@@ -6679,10 +6794,118 @@ mod tests {
         assert!(!super::consent_matches(&consent, &scope, "g1"));
     }
 
+    fn closing_window(root: &Path) -> FinishingWindow {
+        let (mut state, _peer, _) = leased_window(root);
+        fs::remove_file(sessions::tests::record(&state.sessions[0])).unwrap();
+        state.sessions[0] = leased_orbit(root, "exec sleep 300");
+        state.attention = Some(crate::attention::Attention::new(true));
+        FinishingWindow {
+            state,
+            root: root.into(),
+        }
+    }
+
+    #[test]
+    fn a_busy_tab_consent_covers_fewer_runs_but_never_an_addition() {
+        let root = temporary_directory();
+        let mut state = closing_window(&root);
+        let add = |state: &mut SupervisorState| {
+            column_mutate(
+                state,
+                &root,
+                Action::CreatePane {
+                    tab: None,
+                    argv: vec![],
+                    focus: false,
+                },
+            )
+        };
+        add(&mut state);
+        for run in &mut state.sessions {
+            run.default_shell = false;
+        }
+        let close = |state: &mut SupervisorState, consent: Option<super::CloseConsent>| {
+            let mut request = owner_request(
+                super::request_id(),
+                Action::Workspace(WorkspaceAction::CloseTab { tab: "t1".into() }),
+            );
+            request.consent = consent.map(Box::new);
+            super::close_target(&request, state, &root, "g1-test", "tab-close-failed").unwrap()
+        };
+        let super::Response::Confirm(scope) = close(&mut state, None) else {
+            panic!()
+        };
+        assert_eq!(scope.terminals.iter().filter(|t| t.busy).count(), 2);
+        let yes = crate::cli::close_answer(&scope, "tab t1", "rerun with --yes", false).unwrap();
+        add(&mut state);
+        let super::Response::Confirm(changed) = close(&mut state, Some(yes.clone())) else {
+            panic!()
+        };
+        assert_eq!(state.sessions.len(), 3);
+        assert_eq!(
+            crate::cli::close_answer(&changed, "tab t1", "rerun with --yes", true)
+                .unwrap_err()
+                .code,
+            "close-changed"
+        );
+        let gone = state
+            .sessions
+            .iter()
+            .skip(1)
+            .map(|s| s.id.clone())
+            .collect();
+        super::stop_closed_sessions(&mut state, gone, "tab-close-failed", &[], None).unwrap();
+        assert!(matches!(
+            close(&mut state, Some(yes)),
+            super::Response::Ended(_)
+        ));
+        assert!(state.sessions.is_empty());
+    }
+
+    fn check_late_run(state: &mut SupervisorState, root: &Path, code: &str) {
+        let mut late = start_column_run(state, root, "terminal-10", &root.join("terminal-10.sock"));
+        state.window = Some("w-abcd1234".into());
+        let lifetime = ADMISSION_GENERATION;
+        let error = super::scoped_close_response(state, root, lifetime, code, None).unwrap_err();
+        assert_eq!(error.code, code);
+        assert!(
+            error
+                .detail
+                .contains("terminal-10 started while the close ran and was not stopped")
+        );
+        let stop = format!("eon window stop w-abcd1234 --generation {lifetime}");
+        assert!(error.detail.contains(&stop));
+        assert!(state.stopping.is_some());
+        assert!(sessions::session_finished(&mut late).unwrap().is_none());
+        state.sessions.push(late);
+        stop_generation_sessions(state, root, LaunchMode::Workspace).unwrap();
+    }
+
+    #[test]
+    fn idle_pane_cleanup_leaves_a_new_run_for_stop() {
+        let root = temporary_directory();
+        let mut state = closing_window(&root);
+        state.sessions[0].default_shell = true;
+        wait_until(
+            "no idle foreground observation",
+            Duration::from_secs(10),
+            || {
+                state.tend(Instant::now(), None);
+                !column_scope(&mut state, &root, "p1").terminals[0].busy
+            },
+        );
+        let req = owner_request(super::request_id(), Action::ClosePane { pane: "p1".into() });
+        let code = "pane-close-failed";
+        let (scope, runs) = super::close_scope(&req, &mut state, &root, "g1-test", code).unwrap();
+        assert!(!scope.terminals[0].busy);
+        super::stop_consented(&mut state, &scope, runs, code).unwrap();
+        check_late_run(&mut state, &root, code);
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn a_column_close_never_runs_without_a_consent_that_names_its_runs() {
-        use eon_workspace_protocol::v52::{CloseEnd, Side};
+        use eon_workspace_protocol::current::{CloseEnd, Side};
         let root = temporary_directory();
         let (mut state, _) = finishing_window(&root);
         // A one-pane final column always asks, even once the default shell is idle.
@@ -6791,12 +7014,12 @@ mod tests {
             .unwrap()
             .id
             .clone();
-        let request = super::Request {
-            id: super::request_id(),
-            caller: None,
-            action: Action::Workspace(WorkspaceAction::CloseTab { tab: tab.clone() }),
-        };
-        super::close_workspace_tab(&request, &tab, &mut state, &root, "g1-test").unwrap();
+        let mut request = owner_request(
+            super::request_id(),
+            Action::Workspace(WorkspaceAction::CloseTab { tab: tab.clone() }),
+        );
+        request.consent = Some(Box::new(grant("g1-test", Some(tab), CloseEnd::Target)));
+        super::close_target(&request, &mut state, &root, "g1-test", "tab-close-failed").unwrap();
         assert!(
             matches!(column_request(&mut state, &root, &anchor, Some(&consent_of(&nonfinal))).unwrap(),
             super::Response::Confirm(scope) if scope.end == CloseEnd::Window)
@@ -6969,37 +7192,24 @@ mod tests {
                 .is_none()
         );
         fs::remove_file(root.join("bad.record")).unwrap();
-        let request = super::Request {
-            id: super::request_id(),
-            caller: None,
-            action: Action::CloseColumn {
+        let request = owner_request(
+            super::request_id(),
+            Action::CloseColumn {
                 pane: "p1".into(),
                 consent: Some(consent_of(&scope)),
             },
-        };
-        let (scope, candidates) =
-            super::column_close_scope(&request, "p1", &mut state, &root, "g1-test").unwrap();
-        super::stop_consented(&mut state, &scope, candidates).unwrap();
-        assert!(state.sessions.is_empty());
-        let mut late =
-            start_column_run(&state, &root, "terminal-10", &root.join("terminal-10.sock"));
-        state.window = Some("w-abcd1234".into());
-        let lifetime = ADMISSION_GENERATION;
-        let error =
-            super::scoped_close_response(&mut state, &root, lifetime, "column-close-failed", None)
-                .unwrap_err();
-        assert_eq!(error.code, "column-close-failed");
-        assert!(
-            error
-                .detail
-                .contains("terminal-10 started while the close ran and was not stopped")
         );
-        let stop = format!("eon window stop w-abcd1234 --generation {lifetime}");
-        assert!(error.detail.contains(&stop));
-        assert!(state.stopping.is_some());
-        assert!(sessions::session_finished(&mut late).unwrap().is_none());
-        state.sessions.push(late);
-        stop_generation_sessions(&mut state, &root, LaunchMode::Workspace).unwrap();
+        let (scope, candidates) = super::close_scope(
+            &request,
+            &mut state,
+            &root,
+            "g1-test",
+            "column-close-failed",
+        )
+        .unwrap();
+        super::stop_consented(&mut state, &scope, candidates, "column-close-failed").unwrap();
+        assert!(state.sessions.is_empty());
+        check_late_run(&mut state, &root, "column-close-failed");
         drop(state);
         let root = temporary_directory();
         let (mut state, _) = finishing_window(&root);
@@ -7077,7 +7287,7 @@ mod tests {
             let scope = column_scope(&mut state, &root, "p1");
             assert_eq!(scope.untracked.len(), 1);
             assert_eq!(
-                super::stop_consented_runs(&mut state, &scope, vec![extra])
+                super::stop_consented_runs(&mut state, &scope, vec![extra], "column-close-failed")
                     .unwrap_err()
                     .code,
                 "column-close-failed"
@@ -7151,13 +7361,15 @@ mod tests {
                 // An unanswered poll prevents sending Stop to the surviving pane.
                 assert!(sessions::send_program_status(&mut state.sessions[0], deadline).unwrap());
             }
-            let Err(error) = super::stop_consented_runs(&mut state, &scope, acquired) else {
+            let Err(error) =
+                super::stop_consented_runs(&mut state, &scope, acquired, "column-close-failed")
+            else {
                 panic!("{context}: Stop of frozen Orbit unexpectedly succeeded");
             };
             assert_eq!(error.code, "column-close-failed", "{context}: {error:?}");
             assert!(error.detail.contains("terminal-9"), "{context}: {error:?}");
             assert!(
-                eon_workspace_protocol::v52::encode_response(&super::Response::Failure(
+                eon_workspace_protocol::current::encode_response(&super::Response::Failure(
                     error.clone()
                 ))
                 .is_ok(),
@@ -7250,11 +7462,10 @@ mod tests {
                         .is_none()
                 );
                 let (response, ended) = super::dispatch_control_request(
-                    super::Request {
-                        id: super::request_id(),
-                        caller: None,
-                        action: Action::Workspace(WorkspaceAction::Inspect),
-                    },
+                    owner_request(
+                        super::request_id(),
+                        Action::Workspace(WorkspaceAction::Inspect),
+                    ),
                     &mut state,
                     &crate::fixtures::inputs(),
                     &root,
@@ -7329,11 +7540,7 @@ mod tests {
             (Action::SetSidebar { open: false }, None),
         ] {
             let (response, _) = super::dispatch_control_request(
-                super::Request {
-                    id: super::request_id(),
-                    caller: None,
-                    action,
-                },
+                owner_request(super::request_id(), action),
                 &mut state,
                 &crate::fixtures::inputs(),
                 &root,
@@ -7348,7 +7555,10 @@ mod tests {
                 (
                     None,
                     crate::control::ControlResponse::Workspace(super::Response::Snapshot(snapshot)),
-                ) => assert_eq!(snapshot.sidebar, eon_workspace_protocol::v52::Sidebar::Off),
+                ) => assert_eq!(
+                    snapshot.sidebar,
+                    eon_workspace_protocol::current::Sidebar::Off
+                ),
                 _ => panic!("unexpected sidebar result"),
             }
         }
@@ -7360,11 +7570,7 @@ mod tests {
             Action::ToggleSidebar,
         ] {
             let (response, _) = super::dispatch_control_request(
-                super::Request {
-                    id: super::request_id(),
-                    caller: None,
-                    action,
-                },
+                owner_request(super::request_id(), action),
                 &mut state,
                 &crate::fixtures::inputs(),
                 &root,
@@ -7648,7 +7854,7 @@ mod tests {
     #[test]
     fn a_silent_path_folder_does_not_hold_a_new_terminal() {
         use crate::{control, test_support::HANG};
-        use eon_workspace_protocol::{stop::Reply, v52::Response::Snapshot};
+        use eon_workspace_protocol::{current::Response::Snapshot, stop::Reply};
         use std::{env, os::unix::fs::symlink};
         let root = TempDir::private();
         let [other, drive, second_name, bin, tail] = [
@@ -7913,7 +8119,7 @@ mod tests {
 
     #[test]
     fn launch_reprobes_a_busy_supervisor_that_keeps_its_lifecycle_lock() {
-        use eon_workspace_protocol::v52::{
+        use eon_workspace_protocol::current::{
             LifecycleResponse, encode_lifecycle_response, encode_response,
         };
         use std::{io::Write, thread};
@@ -8515,7 +8721,7 @@ mod tests {
     #[test]
     fn c38_registered_recovery_retries_and_publishes_the_confirmed_same_member() {
         use crate::session_registry::{Fault, Operation, Registry, SetAside, Worker};
-        use eon_workspace_protocol::v52::{Change, SubscriptionMessage, WorkspaceChange};
+        use eon_workspace_protocol::current::{Change, SubscriptionMessage, WorkspaceChange};
         for set_aside in [false, true] {
             let (root, inputs, mut state, old_peer) = subscribed_window();
             drop(old_peer);
@@ -8544,14 +8750,13 @@ mod tests {
                 crate::subscriptions::Subscribers::new("g1-00000000000000000000000000000001");
             let before = state.workspace_snapshot_in(None).unwrap();
             let Dispatched::Subscribe(subscriber) = super::dispatch(
-                super::Incoming::Request(super::Request {
-                    id: "recovered-subscribe".into(),
-                    caller: None,
-                    action: Action::Subscribe {
+                super::Incoming::Request(owner_request(
+                    "recovered-subscribe".into(),
+                    Action::Subscribe {
                         filter: Default::default(),
                         after: None,
                     },
-                }),
+                )),
                 &mut state,
                 &inputs,
                 &root,
@@ -8687,7 +8892,7 @@ mod tests {
             root.join("registry/.tmp-test-waiting").exists()
         });
         let control::ControlResponse::Lifecycle(
-            eon_workspace_protocol::v52::LifecycleResponse::Runtime(status),
+            eon_workspace_protocol::current::LifecycleResponse::Runtime(status),
         ) = control::send_action(&socket, Action::Workspace(WorkspaceAction::InspectRuntime))
             .unwrap()
         else {
@@ -8717,7 +8922,7 @@ mod tests {
             assert!(matches!(
                 control::send_action(&socket, Action::Workspace(WorkspaceAction::InspectRuntime)),
                 Ok(control::ControlResponse::Lifecycle(
-                    eon_workspace_protocol::v52::LifecycleResponse::Runtime(status)
+                    eon_workspace_protocol::current::LifecycleResponse::Runtime(status)
                 )) if !status.attach.available && status.sessions.is_empty()
             ));
         }
@@ -8753,7 +8958,7 @@ mod tests {
             control,
             session_registry::{Fault, Registry, Worker},
         };
-        use eon_workspace_protocol::v52::{Request, encode_request};
+        use eon_workspace_protocol::current::{Request, encode_request};
         use std::io::Write;
         let (root, inputs, mut state, peer) = subscribed_window();
         let registry_root = root.join("registry");
@@ -8779,6 +8984,7 @@ mod tests {
         let before = state.workspaces.as_ref().unwrap().snapshot();
         let listener = control::ControlListener::bind(&root.join("eon.sock")).unwrap();
         let request = Request {
+            consent: None,
             id: "paused-create".into(),
             caller: None,
             action: Action::Workspace(WorkspaceAction::NewWorkspace {
@@ -8918,7 +9124,7 @@ mod tests {
             managed_environment::PopupCommand,
             session_registry::{Fault, Operation, Registry, Worker},
         };
-        use eon_workspace_protocol::v52::{
+        use eon_workspace_protocol::current::{
             Direction, HEADER_BYTES, Response, WorkspaceTarget, declared_message_len,
             decode_response,
         };
@@ -9042,6 +9248,7 @@ mod tests {
                 called.then(|| sessions::terminal_identity(&terminal.id, terminal.run_id()));
             let serve = |state: &mut SupervisorState, id: &str, caller, action| {
                 let incoming = super::Incoming::Request(super::Request {
+                    consent: None,
                     id: id.into(),
                     caller,
                     action,
@@ -9127,6 +9334,7 @@ mod tests {
         let subscribe = |state: &mut SupervisorState, caller: Option<&str>, filter| {
             super::dispatch(
                 super::Incoming::Request(super::Request {
+                    consent: None,
                     id: "subscribe-1".into(),
                     caller: caller.map(Into::into),
                     action: Action::Subscribe {
@@ -9159,16 +9367,16 @@ mod tests {
         state
             .subscribers
             .attach(stream, *subscriber, Instant::now());
-        let mut message = vec![0; eon_workspace_protocol::v52::HEADER_BYTES];
+        let mut message = vec![0; eon_workspace_protocol::current::HEADER_BYTES];
         peer.read_exact(&mut message).unwrap();
         message.resize(
-            eon_workspace_protocol::v52::declared_message_len(&message).unwrap(),
+            eon_workspace_protocol::current::declared_message_len(&message).unwrap(),
             0,
         );
-        peer.read_exact(&mut message[eon_workspace_protocol::v52::HEADER_BYTES..])
+        peer.read_exact(&mut message[eon_workspace_protocol::current::HEADER_BYTES..])
             .unwrap();
-        let eon_workspace_protocol::v52::SubscriptionMessage::Subscribed(subscribed) =
-            eon_workspace_protocol::v52::decode_subscription_message(&message).unwrap()
+        let eon_workspace_protocol::current::SubscriptionMessage::Subscribed(subscribed) =
+            eon_workspace_protocol::current::decode_subscription_message(&message).unwrap()
         else {
             panic!("no SUBSCRIBED");
         };
@@ -9184,8 +9392,8 @@ mod tests {
         assert_eq!(state.workspace_snapshot_in(None).unwrap(), before);
         assert!(state.venus.is_none());
 
-        let missing = eon_workspace_protocol::v52::Filter {
-            workspaces: vec![eon_workspace_protocol::v52::WorkspaceTarget::LocalId(
+        let missing = eon_workspace_protocol::current::Filter {
+            workspaces: vec![eon_workspace_protocol::current::WorkspaceTarget::LocalId(
                 "s9".into(),
             )],
             ..Default::default()
@@ -9250,7 +9458,7 @@ mod tests {
         assert!(matches!(
             subscription_messages(&mut replacement).as_slice(),
             [
-                eon_workspace_protocol::v52::SubscriptionMessage::Subscribed(_),
+                eon_workspace_protocol::current::SubscriptionMessage::Subscribed(_),
                 ..
             ]
         ));
@@ -9268,7 +9476,7 @@ mod tests {
         for mut watcher in peers {
             assert!(matches!(
                 subscription_messages(&mut watcher).last(),
-                Some(eon_workspace_protocol::v52::SubscriptionMessage::End(_))
+                Some(eon_workspace_protocol::current::SubscriptionMessage::End(_))
             ));
         }
         drop(state);
@@ -9293,7 +9501,9 @@ mod tests {
 
     #[test]
     fn a_subscriber_that_keeps_sending_cannot_hold_up_an_inspect() {
-        use eon_workspace_protocol::v52::{HEADER_BYTES, declared_message_len, decode_response};
+        use eon_workspace_protocol::current::{
+            HEADER_BYTES, declared_message_len, decode_response,
+        };
         use std::io::Write;
 
         let (root, inputs, mut state, mut peer) = subscribed_window();
@@ -9320,7 +9530,7 @@ mod tests {
     /// workspace mutations so reconnecting with the saved cursor resumes.
     #[test]
     fn last_subscriber_disconnect_resumes_ordered_events_across_gap() {
-        use eon_workspace_protocol::v52::{Resume, SubscriptionMessage};
+        use eon_workspace_protocol::current::{Resume, SubscriptionMessage};
         let (root, inputs, mut state, first) = subscribed_window();
         let (second, messages) = subscribe_window(&mut state, &inputs, &root, "subscribe-2", None);
         let SubscriptionMessage::Subscribed(initial) = &messages[0] else {
@@ -9399,19 +9609,18 @@ mod tests {
         inputs: &crate::cli::Inputs,
         root: &Path,
         id: &str,
-        after: Option<eon_workspace_protocol::v52::Resume>,
+        after: Option<eon_workspace_protocol::current::Resume>,
     ) -> (
         UnixStream,
-        Vec<eon_workspace_protocol::v52::SubscriptionMessage>,
+        Vec<eon_workspace_protocol::current::SubscriptionMessage>,
     ) {
-        let request = super::Request {
-            id: id.into(),
-            caller: None,
-            action: Action::Subscribe {
+        let request = owner_request(
+            id.into(),
+            Action::Subscribe {
                 filter: Default::default(),
                 after,
             },
-        };
+        );
         let Dispatched::Subscribe(subscriber) = super::dispatch(
             super::Incoming::Request(request),
             state,
@@ -9435,7 +9644,7 @@ mod tests {
     /// A pending window with one unfiltered subscriber that has read its
     /// snapshot, and that subscriber's end of the connection.
     fn subscribed_window() -> (TempDir, crate::cli::Inputs, SupervisorState, UnixStream) {
-        use eon_workspace_protocol::v52::SubscriptionMessage;
+        use eon_workspace_protocol::current::SubscriptionMessage;
         let root = TempDir::new();
         let inputs = crate::fixtures::inputs();
         let workspace = WorkspaceSet::pending(
@@ -9466,23 +9675,22 @@ mod tests {
         mut peer: UnixStream,
     ) -> std::thread::JoinHandle<(
         super::Response,
-        Vec<eon_workspace_protocol::v52::SubscriptionMessage>,
+        Vec<eon_workspace_protocol::current::SubscriptionMessage>,
     )> {
-        use eon_workspace_protocol::v52::{
+        use eon_workspace_protocol::current::{
             HEADER_BYTES, declared_message_len, decode_response, encode_request,
         };
         use std::io::Write;
         let mut stream = UnixStream::connect(root.join("eon.sock")).unwrap();
         stream
             .write_all(
-                &encode_request(&super::Request {
-                    id: "rename-1".into(),
-                    caller: None,
-                    action: Action::Workspace(WorkspaceAction::RenameWorkspace {
+                &encode_request(&owner_request(
+                    "rename-1".into(),
+                    Action::Workspace(WorkspaceAction::RenameWorkspace {
                         workspace: None,
                         name: "renamed".into(),
                     }),
-                })
+                ))
                 .unwrap(),
             )
             .unwrap();
@@ -9538,9 +9746,9 @@ mod tests {
 
     /// The names of the `workspace-renamed` events in `messages`.
     fn renames(
-        messages: &[eon_workspace_protocol::v52::SubscriptionMessage],
+        messages: &[eon_workspace_protocol::current::SubscriptionMessage],
     ) -> Vec<Option<String>> {
-        use eon_workspace_protocol::v52::{Change, SubscriptionMessage, WorkspaceChange};
+        use eon_workspace_protocol::current::{Change, SubscriptionMessage, WorkspaceChange};
         messages
             .iter()
             .filter_map(|message| match message {
@@ -9559,8 +9767,8 @@ mod tests {
     /// Every whole subscription message already written to `peer`.
     fn subscription_messages(
         peer: &mut UnixStream,
-    ) -> Vec<eon_workspace_protocol::v52::SubscriptionMessage> {
-        use eon_workspace_protocol::v52::{declared_message_len, decode_subscription_message};
+    ) -> Vec<eon_workspace_protocol::current::SubscriptionMessage> {
+        use eon_workspace_protocol::current::{declared_message_len, decode_subscription_message};
         peer.set_nonblocking(true).unwrap();
         let mut bytes = Vec::new();
         let mut buffer = [0; 65536];
@@ -9588,7 +9796,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn attention_reaches_subscribers_in_the_loop_turn_that_polls_it() {
-        use eon_workspace_protocol::v52::{AttentionState, Change, SubscriptionMessage};
+        use eon_workspace_protocol::current::{AttentionState, Change, SubscriptionMessage};
         let root = TempDir::new();
         let inputs = crate::fixtures::inputs();
         let session = leased_orbit(
@@ -9613,17 +9821,16 @@ mod tests {
         let mut state = admission_state(&root, Some(workspace), vec![session]);
         state.attention = Some(crate::attention::Attention::new(true));
         let Dispatched::Subscribe(subscriber) = super::dispatch(
-            super::Incoming::Request(super::Request {
-                id: "subscribe-1".into(),
-                caller: None,
-                action: Action::Subscribe {
-                    filter: eon_workspace_protocol::v52::Filter {
-                        kinds: vec![eon_workspace_protocol::v52::EventKind::Attention],
+            super::Incoming::Request(owner_request(
+                "subscribe-1".into(),
+                Action::Subscribe {
+                    filter: eon_workspace_protocol::current::Filter {
+                        kinds: vec![eon_workspace_protocol::current::EventKind::Attention],
                         ..Default::default()
                     },
                     after: None,
                 },
-            }),
+            )),
             &mut state,
             &inputs,
             &root,
@@ -9670,13 +9877,11 @@ mod tests {
         drop(state);
     }
 
-    #[cfg(target_os = "linux")]
     struct FinishingWindow {
         state: SupervisorState,
         root: PathBuf,
     }
 
-    #[cfg(target_os = "linux")]
     impl std::ops::Deref for FinishingWindow {
         type Target = SupervisorState;
 
@@ -9685,14 +9890,12 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "linux")]
     impl std::ops::DerefMut for FinishingWindow {
         fn deref_mut(&mut self) -> &mut Self::Target {
             &mut self.state
         }
     }
 
-    #[cfg(target_os = "linux")]
     impl Drop for FinishingWindow {
         fn drop(&mut self) {
             drop(self.state.venus.take());
@@ -9852,7 +10055,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn reload_same_build_rereads_config_and_rolls_back_to_accepted_arguments() {
-        use eon_workspace_protocol::v52::InputLock;
+        use eon_workspace_protocol::current::InputLock;
 
         if std::env::var_os("EON_TEST_RELOAD_FONTS").is_none() {
             let name = "supervisor::tests::reload_same_build_rereads_config_and_rolls_back_to_accepted_arguments";
@@ -10140,11 +10343,10 @@ mod tests {
         );
         drop(fixture.state.venus.take());
         let (response, ended) = super::dispatch_control_request(
-            super::Request {
-                id: "reattach-after-reload".into(),
-                caller: None,
-                action: Action::Workspace(WorkspaceAction::Present { workspace: true }),
-            },
+            owner_request(
+                "reattach-after-reload".into(),
+                Action::Workspace(WorkspaceAction::Present { workspace: true }),
+            ),
             &mut fixture.state,
             &inputs,
             &root,
@@ -10153,7 +10355,7 @@ mod tests {
         );
         assert!(!ended);
         assert!(
-            matches!(response, super::ControlResponse::Lifecycle(eon_workspace_protocol::v52::LifecycleResponse::Runtime(info)) if info.venus.as_deref() == newer.to_str())
+            matches!(response, super::ControlResponse::Lifecycle(eon_workspace_protocol::current::LifecycleResponse::Runtime(info)) if info.venus.as_deref() == newer.to_str())
         );
         assert_eq!(notice(), Some(NoticeCommand::Close));
         let failed = super::reload_presentation(
@@ -10234,7 +10436,7 @@ mod tests {
         assert_eq!(state.workspaces.as_ref().unwrap().snapshot(), before);
         assert_eq!(
             state.attention.as_ref().unwrap().sidebar(),
-            eon_workspace_protocol::v52::Sidebar::Closed
+            eon_workspace_protocol::current::Sidebar::Closed
         );
         assert!(shown().is_none());
         drop(state);
@@ -10243,7 +10445,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn reload_crash_or_failed_reattach_returns_to_the_own_build() {
-        use eon_workspace_protocol::v52::LifecycleResponse;
+        use eon_workspace_protocol::current::LifecycleResponse;
         use std::{io::Write, os::unix::fs::OpenOptionsExt, thread};
         for outcome in [9, 0] {
             let root = temporary_directory();
@@ -10377,11 +10579,10 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
             assert!(super::reap_presentation(&mut fixture.state, &inputs, &root).unwrap());
             let present = |state: &mut SupervisorState| {
                 super::dispatch_control_request(
-                    super::Request {
-                        id: super::request_id(),
-                        caller: None,
-                        action: Action::Workspace(WorkspaceAction::Present { workspace: true }),
-                    },
+                    owner_request(
+                        super::request_id(),
+                        Action::Workspace(WorkspaceAction::Present { workspace: true }),
+                    ),
                     state,
                     &inputs,
                     &root,
@@ -10444,16 +10645,16 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
             return;
         };
         let result = std::env::var_os("EON_RELOAD_ATTACH_RESULT").unwrap();
-        let mut startup = vec![0; eon_workspace_protocol::v52::HEADER_BYTES];
+        let mut startup = vec![0; eon_workspace_protocol::current::HEADER_BYTES];
         std::io::stdin().read_exact(&mut startup).unwrap();
-        let length = eon_workspace_protocol::v52::declared_message_len(&startup).unwrap();
+        let length = eon_workspace_protocol::current::declared_message_len(&startup).unwrap();
         startup.resize(length, 0);
         std::io::stdin()
-            .read_exact(&mut startup[eon_workspace_protocol::v52::HEADER_BYTES..])
+            .read_exact(&mut startup[eon_workspace_protocol::current::HEADER_BYTES..])
             .unwrap();
         assert!(matches!(
-            eon_workspace_protocol::v52::decode_response(&startup).unwrap(),
-            eon_workspace_protocol::v52::Response::Snapshot(_)
+            eon_workspace_protocol::current::decode_response(&startup).unwrap(),
+            eon_workspace_protocol::current::Response::Snapshot(_)
         ));
         let read = |stream: &mut UnixStream| {
             let mut bytes = vec![0; orbs::HEADER_BYTES];
@@ -10729,18 +10930,17 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
     fn inspected(
         state: &mut SupervisorState,
     ) -> (
-        Option<eon_workspace_protocol::v52::Attention>,
-        Vec<eon_workspace_protocol::v52::QueueEntry>,
+        Option<eon_workspace_protocol::current::Attention>,
+        Vec<eon_workspace_protocol::current::QueueEntry>,
     ) {
         // Each request ID is accepted once.
         static INSPECTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let inspection = INSPECTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let (response, ended) = super::dispatch_control_request(
-            super::Request {
-                id: format!("inspect-{inspection}"),
-                caller: None,
-                action: Action::Workspace(WorkspaceAction::Inspect),
-            },
+            owner_request(
+                format!("inspect-{inspection}"),
+                Action::Workspace(WorkspaceAction::Inspect),
+            ),
             state,
             &crate::fixtures::inputs(),
             Path::new("/unused"),
@@ -10749,12 +10949,12 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
         );
         assert!(!ended);
         let snapshot = match response {
-            super::ControlResponse::Workspace(eon_workspace_protocol::v52::Response::Snapshot(
-                snapshot,
-            )) => snapshot,
-            super::ControlResponse::Workspace(eon_workspace_protocol::v52::Response::Failure(
-                failure,
-            )) => panic!("Inspect failed: {} {}", failure.code, failure.detail),
+            super::ControlResponse::Workspace(
+                eon_workspace_protocol::current::Response::Snapshot(snapshot),
+            ) => snapshot,
+            super::ControlResponse::Workspace(
+                eon_workspace_protocol::current::Response::Failure(failure),
+            ) => panic!("Inspect failed: {} {}", failure.code, failure.detail),
             _ => panic!("Inspect answers with a snapshot"),
         };
         let attention = snapshot
@@ -10772,10 +10972,10 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
     fn raise_finish(
         state: &mut SupervisorState,
         gate: &Path,
-    ) -> eon_workspace_protocol::v52::AttentionState {
-        use eon_workspace_protocol::v52::AttentionState;
+    ) -> eon_workspace_protocol::current::AttentionState {
+        use eon_workspace_protocol::current::AttentionState;
         use std::{io::Write, os::unix::fs::OpenOptionsExt};
-        let changed = |attention: &Option<eon_workspace_protocol::v52::Attention>| {
+        let changed = |attention: &Option<eon_workspace_protocol::current::Attention>| {
             attention
                 .as_ref()
                 .and_then(|attention| attention.record.as_ref())
@@ -10835,7 +11035,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
     #[cfg(target_os = "linux")]
     #[test]
     fn selected_raise_waits_for_native_window_focus() {
-        use eon_workspace_protocol::v52::AttentionState::{Finished, Idle};
+        use eon_workspace_protocol::current::AttentionState::{Finished, Idle};
         use std::io::Write;
         let root = temporary_directory();
         let (mut state, gate) = finishing_window(&root);
@@ -10858,11 +11058,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
             )
         };
         let (_, ended) = super::dispatch_control_request(
-            super::Request {
-                id: "focus".into(),
-                caller: None,
-                action: Action::FocusAttention { tab, target: pane },
-            },
+            owner_request("focus".into(), Action::FocusAttention { tab, target: pane }),
             &mut state,
             &crate::fixtures::inputs(),
             &root,
@@ -10918,7 +11114,12 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
         let inputs = crate::fixtures::inputs();
         let answer = |state: &mut SupervisorState, id: &str, caller, action| {
             let id = id.into();
-            let request = super::Request { id, caller, action };
+            let request = super::Request {
+                consent: None,
+                id,
+                caller,
+                action,
+            };
             let generation = ADMISSION_GENERATION;
             match super::dispatch_control_request(request, state, &inputs, &root, &root, generation)
             {
@@ -11143,7 +11344,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
             .as_mut()
             .unwrap()
             .dispatch(
-                "show",
+                &format!("show-{entry}"),
                 None,
                 crate::workspace::tests::invoke("t1", entry),
                 crate::workspace::tests::prepared,
@@ -11152,7 +11353,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
             .unwrap();
         let (popup, peer, _) = sessions::tests::tombstoned_session(
             root,
-            2,
+            state.sessions.len() + 1,
             orbit_protocol::management::TerminationReason::ExplicitStop,
         );
         state.sessions.push(popup);
@@ -11163,7 +11364,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
     /// before Orbit, and its failure proves that nothing was sent.
     #[test]
     fn missing_running_session_confirms_no_terminal_send() {
-        use eon_workspace_protocol::v52::{SendTarget, TerminalInput};
+        use eon_workspace_protocol::current::{SendTarget, TerminalInput};
         let root = TempDir::new();
         let (mut state, _peer, pane) = leased_window(&root);
         state.sessions.clear();
@@ -11173,7 +11374,12 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
             force: true,
         };
         let (id, caller) = ("send".into(), None);
-        let request = super::Request { id, caller, action };
+        let request = super::Request {
+            consent: None,
+            id,
+            caller,
+            action,
+        };
         let failure = super::terminal_access(request, &mut state).unwrap_err();
         assert_eq!(failure.code, "terminal-ended", "{failure:?}");
         assert!(failure.detail.ends_with("has ended; nothing was sent"));
@@ -11182,7 +11388,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
 
     #[test]
     fn dismissing_the_windows_last_transient_popup_replies_ended() {
-        use eon_workspace_protocol::v52::PopupTarget;
+        use eon_workspace_protocol::current::PopupTarget;
 
         let root = TempDir::new();
         let inputs = crate::fixtures::inputs();
@@ -11199,11 +11405,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
         });
         drop(peer);
         let (reply, shutdown) = super::dispatch_control_request(
-            super::Request {
-                id: "dismiss".into(),
-                caller: None,
-                action,
-            },
+            owner_request("dismiss".into(), action),
             &mut state,
             &inputs,
             &root,
@@ -11219,6 +11421,331 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
             "{reply:?}"
         );
         assert!(state.workspace_snapshot().is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hiding_the_last_popup_never_stops_a_run_in_no_tab_unasked() {
+        use eon_workspace_protocol::current::PopupTarget;
+
+        let root = TempDir::new();
+        let (mut state, pane, _) = leased_window(&root);
+        let peer = lease_test_popup(&mut state, &root, "anima");
+        drop(pane);
+        super::reap_finished_sessions(&mut state, &crate::fixtures::inputs(), &root);
+        let snapshot = state.workspace_snapshot().unwrap();
+        let mut extra =
+            start_column_run(&state, &root, "terminal-9", &root.join("terminal-9.sock"));
+        let request = owner_request(
+            "hide".into(),
+            Action::DismissPopup(PopupTarget {
+                tab: snapshot.tabs[0].id.clone(),
+                instance: snapshot.tabs[0].selected_popup.clone().unwrap(),
+            }),
+        );
+        let answer =
+            super::close_target(&request, &mut state, &root, ADMISSION_GENERATION, "test").unwrap();
+        assert!(
+            matches!(&answer, super::Response::Confirm(scope)
+                if scope.end == super::CloseEnd::Window && scope.untracked[0].terminal == "terminal-9"),
+            "{answer:?}"
+        );
+        assert!(lease_untouched(&peer));
+        assert_eq!(state.workspace_snapshot().unwrap(), snapshot);
+        assert!(sessions::session_finished(&mut extra).unwrap().is_none());
+        sessions::stop_managed_sessions(std::slice::from_mut(&mut extra), SESSION_CLEANUP_TIMEOUT)
+            .unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_consented_tab_close_stops_the_named_run_in_no_tab() {
+        let root = temporary_directory();
+        let (mut state, _) = finishing_window(&root);
+        let extra = start_column_run(&state, &root, "terminal-9", &root.join("terminal-9.sock"));
+        sessions::tests::release_lease(extra);
+        let mut request = owner_request(
+            "close".into(),
+            Action::Workspace(WorkspaceAction::CloseTab { tab: "t1".into() }),
+        );
+        let super::Response::Confirm(scope) =
+            super::close_target(&request, &mut state, &root, "g1-test", "tab-close-failed")
+                .unwrap()
+        else {
+            panic!("a run in no tab needs consent")
+        };
+        assert_eq!(scope.untracked[0].terminal, "terminal-9");
+        request.consent = Some(Box::new(consent_of(&scope)));
+        request.id = "close-yes".into();
+        assert!(matches!(
+            super::close_target(&request, &mut state, &root, "g1-test", "tab-close-failed")
+                .unwrap(),
+            super::Response::Ended(_)
+        ));
+        let left = super::untracked_runs(
+            &root,
+            LaunchMode::Workspace,
+            &state.component_generation,
+            &state.sessions,
+            Instant::now() + SESSION_CLEANUP_TIMEOUT,
+        )
+        .unwrap();
+        assert!(left.is_empty() && state.sessions.is_empty());
+    }
+
+    fn assert_final_close_asks(
+        state: &mut SupervisorState,
+        root: &Path,
+        peer: &UnixStream,
+        action: Action,
+    ) {
+        let before = state.workspaces.as_ref().unwrap().snapshot();
+        let runs = state.sessions.len();
+        let session = matches!(
+            action,
+            Action::Workspace(super::WorkspaceAction::CloseWorkspace { .. })
+        );
+        use super::CloseEnd::{Session, Target};
+        let mut request = owner_request("closing".into(), action);
+        request.consent = Some(Box::new(grant(
+            ADMISSION_GENERATION,
+            (!session).then(|| before.tabs[0].id.clone()),
+            if session { Session } else { Target },
+        )));
+        let answer =
+            super::close_target(&request, state, root, ADMISSION_GENERATION, "test").unwrap();
+        assert!(
+            matches!(answer, super::Response::Confirm(scope) if scope.end==super::CloseEnd::Window)
+        );
+        assert!(lease_untouched(peer));
+        assert_eq!(state.sessions.len(), runs);
+        assert_eq!(state.workspaces.as_ref().unwrap().snapshot(), before);
+        assert!(state.stopping.is_none());
+    }
+
+    fn t1_grant(end: super::CloseEnd) -> super::CloseConsent {
+        grant(ADMISSION_GENERATION, Some("t1".into()), end)
+    }
+
+    #[test]
+    fn a_stopped_peer_and_its_queued_eof_are_one_exit_before_close() {
+        close_with_stopped_peer(None);
+    }
+
+    #[test]
+    fn a_reaping_peer_cannot_authorize_a_target_only_close() {
+        let host = Command::new("cat")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        close_with_stopped_peer(Some(host));
+    }
+
+    fn close_with_stopped_peer(host: Option<std::process::Child>) {
+        use orbit_protocol::management::{
+            self, ServerMessage::Stopped, TerminationReason::ExplicitStop,
+        };
+        use std::io::Write;
+        let root = TempDir::new();
+        let (mut state, peer, _) = leased_window(&root);
+        state
+            .workspaces
+            .as_mut()
+            .unwrap()
+            .dispatch(
+                "add",
+                None,
+                Action::LaunchTab {
+                    directory: root.as_os_str().as_encoded_bytes().to_vec(),
+                    argv: vec![],
+                    focus: false,
+                },
+                crate::workspace::tests::prepared,
+                |_| Ok(()),
+            )
+            .unwrap();
+        let (other, mut lease, tombstone) =
+            sessions::tests::tombstoned_host(&root, 2, ExplicitStop, host);
+        state.sessions.push(other);
+        lease
+            .write_all(&management::encode_server_message(&Stopped(tombstone)).unwrap())
+            .unwrap();
+        drop(lease);
+        let mut request = owner_request(
+            "close".into(),
+            Action::Workspace(WorkspaceAction::CloseTab { tab: "t1".into() }),
+        );
+        request.consent = Some(Box::new(t1_grant(super::CloseEnd::Target)));
+        let reply = super::dispatch_as(
+            super::Incoming::Request(request),
+            Principal::Owner,
+            &mut state,
+            &crate::fixtures::inputs(),
+            &root,
+            &root,
+            ADMISSION_GENERATION,
+        );
+        assert!(
+            matches!(reply, Dispatched::Reply(super::ControlResponse::Workspace(super::Response::Confirm(scope)), false)
+            if scope.end == super::CloseEnd::Window)
+        );
+        assert!(lease_untouched(&peer));
+    }
+
+    #[test]
+    fn a_failed_pane_stop_does_not_stop_its_idle_files_popup() {
+        let root = TempDir::new();
+        let (mut state, peer, pane) = leased_window(&root);
+        state.attention = Some(crate::attention::Attention::new(true));
+        let popup = lease_test_popup(&mut state, &root, "files");
+        let terminal = &state.sessions[0];
+        fs::set_permissions(
+            sessions::tests::record(terminal),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let mut request = owner_request("close".into(), Action::ClosePane { pane });
+        request.caller = Some(sessions::terminal_identity(&terminal.id, terminal.run_id()));
+        request.consent = Some(Box::new(t1_grant(super::CloseEnd::Window)));
+        drop(peer);
+        let error = super::close_target(
+            &request,
+            &mut state,
+            &root,
+            ADMISSION_GENERATION,
+            "pane-close-failed",
+        )
+        .unwrap_err();
+        assert_eq!(error.code, "pane-close-failed");
+        assert!(lease_untouched(&popup));
+    }
+
+    #[test]
+    fn a_tab_grant_with_a_spurious_terminal_id_is_malformed() {
+        use std::io::Write;
+        let mut request = owner_request(
+            "guard".into(),
+            Action::Workspace(WorkspaceAction::CloseTab { tab: "t1".into() }),
+        );
+        let mut consent = t1_grant(super::CloseEnd::Target);
+        consent.runs = vec!["run-1".into(), "terminal-1".into()];
+        request.consent = Some(Box::new(consent));
+        let (stream, mut peer) = UnixStream::pair().unwrap();
+        peer.write_all(&eon_workspace_protocol::current::encode_request(&request).unwrap())
+            .unwrap();
+        let client = crate::control::read_client(stream).unwrap();
+        assert_eq!(
+            client.incoming.err().as_ref().and_then(refusal),
+            Some("malformed-action")
+        );
+    }
+
+    #[test]
+    fn losing_the_other_tab_or_pane_before_dispatch_requires_a_question() {
+        use crate::workspace::SessionEnd;
+        for tab in [true, false] {
+            let root = TempDir::new();
+            let (mut state, peer, pane) = leased_window(&root);
+            let workspace = state.workspaces.as_mut().unwrap();
+            let add = if tab {
+                Action::LaunchTab {
+                    directory: root.as_os_str().as_encoded_bytes().to_vec(),
+                    argv: Vec::new(),
+                    focus: false,
+                }
+            } else {
+                Action::CreatePane {
+                    tab: None,
+                    argv: Vec::new(),
+                    focus: false,
+                }
+            };
+            let mut other = None;
+            workspace
+                .dispatch("add", None, add, crate::workspace::tests::prepared, |op| {
+                    if let SessionOperation::Start { session, .. } = op {
+                        other = Some(session.id);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            let before = workspace.snapshot();
+            assert_eq!(before.tabs.iter().flat_map(|tab| tab.panes()).count(), 2);
+            workspace
+                .session_ended(
+                    &other.unwrap(),
+                    if tab {
+                        SessionEnd::Exited
+                    } else {
+                        SessionEnd::Closed
+                    },
+                    |_| Ok(()),
+                )
+                .unwrap();
+            let close = if tab {
+                Action::Workspace(super::WorkspaceAction::CloseTab { tab: "t1".into() })
+            } else {
+                Action::ClosePane { pane }
+            };
+            assert_final_close_asks(&mut state, &root, &peer, close);
+        }
+    }
+
+    #[test]
+    fn a_popup_change_can_uncover_the_last_pane_before_its_close_arrives() {
+        use crate::workspace::tests::prepared;
+        use eon_workspace_protocol::current::PopupTarget;
+
+        for order in ["hide", "toggle twice", "transient"] {
+            let root = TempDir::new();
+            let (mut state, peer, pane) = leased_window(&root);
+            let transient = order == "transient";
+            let entry = if transient { "anima" } else { "files" };
+            let _first = lease_test_popup(&mut state, &root, entry);
+            let second =
+                (order == "toggle twice").then(|| lease_test_popup(&mut state, &root, "git"));
+            let ws = state.workspaces.as_mut().unwrap();
+            let tab = &ws.snapshot().tabs[0];
+            let shown = tab.selected_popup.clone().unwrap();
+            if second.is_some() {
+                assert_ne!(shown, tab.popups[0].id);
+                let toggle = Action::InvokePopup {
+                    tab: tab.id.clone(),
+                    entry: "files".into(),
+                    expected_instance: Some(tab.popups[0].id.clone()),
+                    intent: eon_workspace_protocol::current::InvokeIntent::Toggle,
+                };
+                for id in ["show-b", "hide-b"] {
+                    ws.dispatch(id, None, toggle.clone(), prepared, |_| Ok(()))
+                        .unwrap();
+                }
+            } else {
+                let dismiss = Action::DismissPopup(PopupTarget {
+                    tab: tab.id.clone(),
+                    instance: shown,
+                });
+                ws.dispatch("dismiss", None, dismiss, prepared, |_| Ok(()))
+                    .unwrap();
+            }
+            let after = ws.snapshot();
+            assert!(after.tabs[0].selected_popup.is_none(), "{order}");
+            assert_eq!(after.tabs[0].popups.is_empty(), transient);
+            if transient {
+                fs::remove_file(sessions::tests::record(&state.sessions.pop().unwrap())).unwrap();
+            }
+            assert_final_close_asks(&mut state, &root, &peer, Action::ClosePane { pane });
+        }
+    }
+
+    #[test]
+    fn a_session_only_answer_cannot_end_the_window_at_dispatch() {
+        let root = TempDir::new();
+        let (mut state, peer, _) = leased_window(&root);
+        let target = state.workspaces.as_ref().unwrap().snapshot().workspace;
+        let action = Action::Workspace(super::WorkspaceAction::CloseWorkspace {
+            workspace: super::WorkspaceTarget::LocalId(target),
+        });
+        assert_final_close_asks(&mut state, &root, &peer, action);
     }
 
     #[test]
@@ -11238,19 +11765,26 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
                         .contains("Cannot close idle popups after an exit")
                 );
             } else {
+                // Retire the fake record before replacing the pane with a real Orbit.
+                fs::remove_file(sessions::tests::record(&state.sessions[0])).unwrap();
                 state.sessions[0] = leased_orbit(&root, "exec sleep 30");
                 let terminal = &state.sessions[0];
                 let request = super::Request {
+                    consent: Some(Box::new(grant(
+                        ADMISSION_GENERATION,
+                        Some("t1".into()),
+                        super::CloseEnd::Window,
+                    ))),
                     id: "close".into(),
                     caller: Some(sessions::terminal_identity(&terminal.id, terminal.run_id())),
                     action: Action::ClosePane { pane: pane.clone() },
                 };
-                let error = super::close_workspace_pane(
+                let error = super::close_target(
                     &request,
-                    &pane,
                     &mut state,
                     &root,
                     ADMISSION_GENERATION,
+                    "pane-close-failed",
                 )
                 .unwrap_err();
                 assert_eq!(error.code, "pane-close-failed");
@@ -11270,13 +11804,13 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
         let mut catalog = crate::fixtures::inputs().defaults.popups;
         let mut scrollback = catalog.entries[0].clone();
         scrollback.id = "scrollback".into();
-        scrollback.shortcut = eon_workspace_protocol::v52::PopupKey::Unbound;
+        scrollback.shortcut = eon_workspace_protocol::current::PopupKey::Unbound;
         scrollback.command = crate::managed_environment::PopupCommand::Scrollback;
         scrollback.keep_alive = false;
         catalog.entries.push(scrollback);
         let mut editor = catalog.entries[1].clone();
         editor.id = "editor".into();
-        editor.shortcut = eon_workspace_protocol::v52::PopupKey::Unbound;
+        editor.shortcut = eon_workspace_protocol::current::PopupKey::Unbound;
         catalog.entries.push(editor);
         catalog
     }
@@ -11290,6 +11824,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
     ) -> Dispatched {
         super::dispatch_as(
             super::Incoming::Request(super::Request {
+                consent: None,
                 id: "admission".into(),
                 caller: caller.map(str::to_owned),
                 action,
@@ -11308,12 +11843,13 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
     #[test]
     fn a_capture_answers_reads_as_dispatch_does() {
         use super::{ControlResponse, LifecycleResponse, WorkspaceAction};
-        use eon_workspace_protocol::v52::{BusyTerminals, Response};
+        use eon_workspace_protocol::current::{BusyTerminals, Response};
         let root = TempDir::new();
         let (mut state, peer, _) = leased_window(&root);
         let inputs = crate::fixtures::inputs();
         let caller = sessions::terminal_identity(&state.sessions[0].id, state.sessions[0].run_id());
         let request = |id: &str, caller: Option<&str>, action| super::Request {
+            consent: None,
             id: id.into(),
             caller: caller.map(str::to_owned),
             action: Action::Workspace(action),
@@ -11395,7 +11931,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
     }
 
     fn launch_failure(reply: Dispatched, code: &str) -> String {
-        use eon_workspace_protocol::v52::Response::Failure;
+        use eon_workspace_protocol::current::Response::Failure;
         let Dispatched::Reply(super::ControlResponse::Workspace(Failure(error)), _) = reply else {
             panic!("expected refusal")
         };
@@ -11465,7 +12001,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
 
     fn silent_launch_cases<const N: usize>(cases: [(Action, Option<&'static str>, &str); N]) {
         use crate::workspace::tests::executable_popup;
-        use eon_workspace_protocol::v52::Response;
+        use eon_workspace_protocol::current::Response;
         for (action, program, code) in cases {
             let pending = matches!(action, Action::Workspace(WorkspaceAction::CreateTab));
             let root = TempDir::new();
@@ -11530,7 +12066,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
     /// The failure code of a refused reply, in whichever framing it came.
     fn refusal(reply: &Dispatched) -> Option<&str> {
         use super::{ControlResponse, LifecycleResponse};
-        use eon_workspace_protocol::v52::Response;
+        use eon_workspace_protocol::current::Response;
         match reply {
             Dispatched::Reply(ControlResponse::Workspace(Response::Failure(failure)), false)
             | Dispatched::Reply(
@@ -11581,7 +12117,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
     #[test]
     fn denying_principal_is_refused_before_any_effect() {
         use crate::admission::Effect::{Arrange, Close, Inspect, Lifecycle, Read, Run, Send};
-        use eon_workspace_protocol::v52::{SendTarget, TerminalInput};
+        use eon_workspace_protocol::current::{SendTarget, TerminalInput};
         let inputs = crate::fixtures::inputs();
         let scrollback = "scrollback".to_owned();
         let send = |pane: &str| Action::SendTerminal {
@@ -11609,7 +12145,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
                 tab: tab.into(),
                 entry: "agent".into(),
                 expected_instance: None,
-                intent: eon_workspace_protocol::v52::InvokeIntent::Toggle,
+                intent: eon_workspace_protocol::current::InvokeIntent::Toggle,
             }),
             (Arrange, |pane, _, _| Action::EditTerminalHistory {
                 target: pane.into(),
@@ -11663,7 +12199,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
                 tab: tab.into(),
                 entry: scrollback.into(),
                 expected_instance: None,
-                intent: eon_workspace_protocol::v52::InvokeIntent::Toggle,
+                intent: eon_workspace_protocol::current::InvokeIntent::Toggle,
             }),
             (Read, |pane, _, _| Action::EditTerminalHistory {
                 target: pane.into(),
@@ -11841,6 +12377,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
         let (mut request, inputs) = exited_pair(&request_root);
         let reply = super::dispatch_as(
             super::Incoming::Request(super::Request {
+                consent: None,
                 id: "inspect".into(),
                 caller: Some("terminal-2".into()),
                 action: Action::Workspace(WorkspaceAction::Inspect),
@@ -11872,6 +12409,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
         let (mut state, peer, _) = leased_window(&root);
         drop(peer);
         let request = super::Request {
+            consent: None,
             id: "caller".into(),
             caller: Some(sessions::terminal_identity(
                 &state.sessions[0].id,
@@ -11981,7 +12519,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
 
     #[test]
     fn orbit_owned_request_guards_refuse_before_dispatch() {
-        use eon_workspace_protocol::v52;
+        use eon_workspace_protocol::current;
         use std::io::Write;
 
         let root = TempDir::new();
@@ -12000,10 +12538,13 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
         };
         let close = Action::CloseColumn {
             pane,
-            consent: Some(v52::CloseConsent {
-                generation: ADMISSION_GENERATION.into(),
+            consent: Some(current::CloseConsent {
                 runs: vec!["run-1".into(), "terminal-1".into()],
-                end: v52::CloseEnd::Window,
+                ..grant(
+                    ADMISSION_GENERATION,
+                    Some("t1".into()),
+                    current::CloseEnd::Window,
+                )
             }),
         };
         for (action, code) in [
@@ -12012,12 +12553,8 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
             (send("terminal-2"), "focus-changed"),
         ] {
             let (stream, mut peer) = UnixStream::pair().unwrap();
-            let request = super::Request {
-                id: "guard".into(),
-                caller: None,
-                action,
-            };
-            peer.write_all(&v52::encode_request(&request).unwrap())
+            let request = owner_request("guard".into(), action);
+            peer.write_all(&current::encode_request(&request).unwrap())
                 .unwrap();
             let client = crate::control::read_client(stream).unwrap();
             let dispatched = client.incoming.is_ok();
@@ -12037,7 +12574,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
     #[test]
     fn terminal_keys_pass_admission_and_name_their_lease_keys() {
         use crate::managed_environment::TerminalAccess;
-        use eon_workspace_protocol::v52::{
+        use eon_workspace_protocol::current::{
             ALT, CTRL, SHIFT, SUPER, SendTarget, TerminalInput, TerminalKey,
         };
         use orbit_protocol::{management::LeaseInput, session::Modifiers};
@@ -12176,7 +12713,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
     #[cfg(target_os = "linux")]
     #[test]
     fn replacement_venus_does_not_inherit_focus() {
-        use eon_workspace_protocol::v52::AttentionState::{Finished, Idle};
+        use eon_workspace_protocol::current::AttentionState::{Finished, Idle};
         use std::{io::Write, net::Shutdown};
         let root = temporary_directory();
         let (mut state, gate) = finishing_window(&root);
@@ -12277,11 +12814,10 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
         let closes = (0..2)
             .map(|attempt| {
                 let (response, ended) = super::dispatch_control_request(
-                    super::Request {
-                        id: format!("attach-{attempt}"),
-                        caller: None,
-                        action: Action::Workspace(WorkspaceAction::Present { workspace: true }),
-                    },
+                    owner_request(
+                        format!("attach-{attempt}"),
+                        Action::Workspace(WorkspaceAction::Present { workspace: true }),
+                    ),
                     &mut state,
                     &inputs,
                     &root,
@@ -12452,11 +12988,10 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
         peer.write_all(&management::encode_server_message(&ServerMessage::Allowed).unwrap())
             .unwrap();
         let (reply, ended) = super::dispatch_control_request(
-            super::Request {
-                id: "present-race".into(),
-                caller: None,
-                action: Action::Workspace(WorkspaceAction::Present { workspace: true }),
-            },
+            owner_request(
+                "present-race".into(),
+                Action::Workspace(WorkspaceAction::Present { workspace: true }),
+            ),
             &mut state,
             &inputs,
             &root,
@@ -12915,11 +13450,10 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
             for peer in &peers {
                 (&**peer).write_all(&allowed).unwrap();
             }
-            let req = super::Request {
-                id: super::request_id(),
-                caller: None,
-                action: Action::Workspace(WorkspaceAction::Present { workspace: true }),
-            };
+            let req = owner_request(
+                super::request_id(),
+                Action::Workspace(WorkspaceAction::Present { workspace: true }),
+            );
             let (reply, ended) = super::dispatch_control_request(
                 req,
                 state,
@@ -12985,7 +13519,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
 
     #[test]
     fn hiding_files_keeps_startup_and_sends_the_leave_once_ready() {
-        use eon_workspace_protocol::v52::Response;
+        use eon_workspace_protocol::current::Response;
 
         let (root, pair_root) = (TempDir::private(), TempDir::new());
         let (mut state, inputs) = pending_window(&root, &pair_root);
@@ -13056,14 +13590,13 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
                 state.initial_child =
                     super::InitialPane::pending(["sh", "-c", &script].map(OsString::from).to_vec());
                 let real_orbit = std::mem::replace(&mut inputs.orbit, root.join("missing-orbit"));
-                let pick = super::Request {
-                    id: "pick-fail".into(),
-                    caller: None,
-                    action: Action::Workspace(WorkspaceAction::SetTabDirectory {
+                let pick = owner_request(
+                    "pick-fail".into(),
+                    Action::Workspace(WorkspaceAction::SetTabDirectory {
                         tab: "t1".into(),
                         directory: root.as_os_str().as_encoded_bytes().to_vec(),
                     }),
-                };
+                );
                 let _ = super::dispatch_control_request(
                     pick,
                     &mut state,
@@ -13276,15 +13809,11 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
         inputs: &crate::Inputs,
         root: &Path,
     ) -> super::ControlResponse {
-        let target = eon_workspace_protocol::v52::PopupTarget {
+        let target = eon_workspace_protocol::current::PopupTarget {
             tab: "t1".into(),
             instance: "u1".into(),
         };
-        let request = super::Request {
-            id: "dismiss-files".into(),
-            caller: None,
-            action: Action::DismissPopup(target),
-        };
+        let request = owner_request("dismiss-files".into(), Action::DismissPopup(target));
         super::dispatch_control_request(request, state, inputs, root, root, ADMISSION_GENERATION).0
     }
 
@@ -13834,11 +14363,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
                 assert!(error.contains("injected cleanup failure"), "{error}");
                 state.window = Some("w-abcd1234".into());
                 state.stopping = Some(StopReason::StopRequired);
-                let request = super::Request {
-                    id: super::request_id(),
-                    caller: None,
-                    action: Action::CreateColumn,
-                };
+                let request = owner_request(super::request_id(), Action::CreateColumn);
                 let refusal =
                     super::admit_request(Principal::Owner, &request, &state, A).unwrap_err();
                 let retry = refusal.detail.split('`').nth(1).unwrap();
@@ -13890,7 +14415,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
             stop_incomplete(LaunchMode::Workspace, Some("w-abcd1234"), generation),
             "window cleanup is incomplete; retry `eon window stop w-abcd1234 --generation g1-0123456789abcdef0123456789abcdef`"
         );
-        let limit = eon_workspace_protocol::v52::MAX_DETAIL_BYTES;
+        let limit = eon_workspace_protocol::current::MAX_DETAIL_BYTES;
         let window = Some("w-abcd1234");
         let error =
             super::scoped_close_failure("close-failed", window, generation, &"x".repeat(limit));
@@ -14081,7 +14606,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
 
     #[test]
     fn startup_snapshot_transfer_uses_the_admission_deadline() {
-        use eon_workspace_protocol::v52::{
+        use eon_workspace_protocol::current::{
             Column, Pane, PopupGeometry, Response, Snapshot, Tab, encode_response,
         };
         use std::time::{Duration, Instant};
@@ -14097,7 +14622,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
             active_build: "g1-00000000000000000000000000000001".into(),
             workspace: "s1".into(),
             active_workspace: "s1".into(),
-            workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+            workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                 id: "s1".into(),
                 persistent_id: Some(format!("ps-{:048x}", 1)),
                 registration_error: None,
@@ -14144,7 +14669,7 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
             claude_quota_failure: None,
             running: None,
             busy: None,
-            sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+            sidebar: eon_workspace_protocol::current::Sidebar::Open,
             attention_queue: Vec::new(),
         };
         let expected = encode_response(&Response::Snapshot(snapshot.clone())).unwrap();
@@ -15745,7 +16270,7 @@ rows = 30
         let sock = rt.join("eon.sock");
         let ctrl = ControlListener::bind(&sock).unwrap();
         let hist = control::test_history(1 << 20);
-        let expected = eon_workspace_protocol::v52::encode_response(&hist).unwrap();
+        let expected = eon_workspace_protocol::current::encode_response(&hist).unwrap();
         let mut slow = control::test_send(&sock, None, Action::Workspace(WorkspaceAction::Inspect));
         ctrl.accept(|_, _| (CR::Workspace(hist), false)).unwrap();
         assert!(!ctrl.flush_idle());
@@ -15833,7 +16358,7 @@ rows = 30
     fn hung_editor_reuse_does_not_stall_window_actions_and_serializes_same_editor() {
         use crate::editor::ListenerKind::Neovim;
         use WorkspaceAction::{FocusId, Inspect, NewWorkspace, SwitchWorkspace};
-        use eon_workspace_protocol::v52 as p;
+        use eon_workspace_protocol::current as p;
         use std::{io, io::Write, os::unix::net::UnixListener, sync::mpsc};
 
         let root = TempDir::private();
@@ -15904,11 +16429,7 @@ rows = 30
             let _peers = peers;
             let send = |id: &str, action| {
                 let mut s = UnixStream::connect(&eon_sock).unwrap();
-                let r = super::Request {
-                    id: id.into(),
-                    caller: None,
-                    action,
-                };
+                let r = owner_request(id.into(), action);
                 s.write_all(&p::encode_request(&r).unwrap()).unwrap();
                 s
             };
@@ -15962,12 +16483,20 @@ rows = 30
             assert!(j["session"] == "s1" && j["active_tab"] == "t2");
             assert!(t[0]["selected_popup"] == pop.as_str() && t[1]["selected_popup"].is_null());
             assert!(j.get("created").is_none(), "CLI reported created: {j}");
+            assert_eq!(j["edited_popup"], pop);
             req("sw-t1", Action::Workspace(FocusId("t1".into())));
             req("hide3", toggle());
             let workspace = p::WorkspaceTarget::LocalId("s2".into());
             req("sw-s2", Action::Workspace(SwitchWorkspace { workspace }));
             go_tx.send(()).unwrap();
-            let r3 = snap(reply(edit3));
+            let p::Response::Edited {
+                snapshot: r3,
+                target,
+            } = reply(edit3)
+            else {
+                panic!("expected an Editor reply")
+            };
+            assert_eq!(target, p::TargetId::Popup(pop.clone()));
             assert!(r3.workspace == "s1" && r3.active_workspace == "s2" && shown(&r3));
         });
         super::service(

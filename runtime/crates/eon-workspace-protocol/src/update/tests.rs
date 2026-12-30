@@ -461,26 +461,33 @@ fn encoders_refuse_what_decoders_would() {
     assert_eq!(refused.encode(), Err(Error::Malformed("text length")));
 }
 
+/// Whether `source` names EONW's codec: `current::`, or a versioned module path
+/// (`v48::`, `crate::v48`, any version).
+fn names_workspace_module(source: &str) -> bool {
+    source.contains("crate::v")
+        || source.contains("current::")
+        || source.match_indices('v').any(|(at, _)| {
+            let after = source[at + 1..].trim_start_matches(|c: char| c.is_ascii_digit());
+            after.len() < source.len() - at - 1 && after.starts_with("::")
+        })
+}
+
 #[test]
 fn codec_names_no_workspace_module() {
-    // EONU must never grow a workspace decoder: its source names no
-    // versioned module path (`v48::`, `crate::v48`, any version).
+    // EONU must never grow a workspace decoder.
     let source = include_str!("../update.rs");
-    let bytes = source.as_bytes();
-    for (at, _) in source.match_indices('v') {
-        let digits = bytes[at + 1..]
-            .iter()
-            .take_while(|byte| byte.is_ascii_digit())
-            .count();
-        let after = &source[at + 1 + digits..];
-        assert!(
-            digits == 0 || !after.starts_with("::"),
-            "update.rs names a versioned module at byte {at}"
-        );
-    }
-    assert!(!source.contains("crate::v"));
+    assert!(!names_workspace_module(source));
     assert!(!source.contains("use crate"));
     assert!(!source.contains("super::"), "the codec uses only std");
+    for named in [
+        "use eon_workspace_protocol::current::VERSION;",
+        "crate::current::VERSION",
+        "use eon_workspace_protocol::v52::VERSION;",
+        "crate::v52",
+    ] {
+        assert!(names_workspace_module(named), "{named}");
+    }
+    assert!(!names_workspace_module("std::thread::current().id()"));
 }
 
 #[test]

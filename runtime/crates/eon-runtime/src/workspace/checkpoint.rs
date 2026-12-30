@@ -20,7 +20,7 @@ use crate::checkpoint::{
 use crate::managed_environment::{PopupCatalog, PopupDefinition};
 use crate::session_registry::Registry;
 use crate::sessions::session_number;
-use eon_workspace_protocol::v52::Failure;
+use eon_workspace_protocol::current::Failure;
 use std::{
     collections::VecDeque,
     ffi::OsString,

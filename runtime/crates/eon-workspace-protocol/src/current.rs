@@ -1,4 +1,4 @@
-//! Eon-owned values and bounded EONW v52 codec for local workspace clients.
+//! Eon-owned values and bounded current EONW codec for local workspace clients.
 //!
 //! Every message is a 12-byte header (`EONW`, little-endian version, kind,
 //! zero flags, little-endian payload length) followed by its payload.
@@ -53,7 +53,7 @@ pub use subscription::{
 
 wire_tags!(InvokeIntent: Toggle = 0, Focus = 1, Show = 2);
 wire_tags!(InputLock: Unlock = 0, Lock = 1, Toggle = 2);
-wire_tags!(CloseEnd: Column = 0, Session = 1, Window = 2);
+wire_tags!(CloseEnd: Column = 0, Session = 1, Window = 2, Target = 3);
 wire_tags!(Screen: Primary = 0, Alternate = 1);
 wire_tags!(Sidebar: Open = 0, Closed = 1, Off = 2);
 wire_tags!(CodexQuotaState: Fresh = 0, Stale = 1, Blocked = 2, Unknown = 3);
@@ -64,7 +64,7 @@ wire_tags!(AttentionKind: Permission = 1, Question = 2, Auth = 3);
 wire_tags!(AttentionState: NeedsInput = 1, Error = 2, Finished = 3, Working = 4,
     Idle = 5, Unavailable = 6, Background = 7);
 
-pub const VERSION: u16 = 52;
+pub const VERSION: u16 = 53;
 pub const HEADER_BYTES: usize = 12;
 const MAGIC: &[u8; 4] = b"EONW";
 const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -159,6 +159,7 @@ const HISTORY: u8 = 141;
 const EDITING: u8 = 142;
 const CONFIRM: u8 = 143;
 const FOCUS_REPORT: u8 = 144;
+const EDITED: u8 = 145;
 /// Maximum native focus frame, checked before allocating its payload.
 pub const MAX_FOCUS_REPORT_BYTES: usize = HEADER_BYTES + 1 + 1 + 2 + MAX_ID_BYTES;
 
@@ -197,6 +198,8 @@ const CLOSE_COLUMN: u8 = 44;
 const SET_SIDEBAR: u8 = 45;
 const INPUT_LOCK: u8 = 47;
 const REVEAL_FILES: u8 = 48;
+const PROTECT: u8 = 49;
+const UNPROTECT: u8 = 50;
 const RENAME_PANE: u8 = 36;
 const LAUNCH_TAB: u8 = 37;
 const MOVE_PANE_LEFT: u8 = 24;
@@ -306,6 +309,8 @@ pub enum InputLock {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
+    Protect(TargetId),
+    Unprotect(TargetId),
     Workspace(WorkspaceAction),
     InputLock(InputLock),
     InvokePopup {
@@ -482,6 +487,8 @@ fn canonical_key(key: &str, max_function: u8) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
+    /// Close permission on pane, tab, session and popup actions. Columns carry their own.
+    pub consent: Option<Box<CloseConsent>>,
     pub id: String,
     /// The opaque `EON_TERMINAL` of the terminal that issued the request.
     /// It selects the caller's workspace; pane creation and moves and tab moves
@@ -861,10 +868,6 @@ pub struct Snapshot {
     pub busy: Option<BusyTerminals>,
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "snapshot payloads are already heap-owned"
-)]
 #[derive(Clone, Debug, PartialEq)]
 pub enum Response {
     Snapshot(Snapshot),
@@ -873,6 +876,10 @@ pub enum Response {
     /// generation, so no workspace remains to snapshot.
     Ended(Ended),
     Confirm(CloseScope),
+    Edited {
+        snapshot: Snapshot,
+        target: TargetId,
+    },
     Text(TerminalText),
     Sent(Sent),
     History(TerminalHistory),
@@ -884,9 +891,10 @@ pub struct Ended {
     pub generation: String,
 }
 
-/// How far a column close reaches (EON-C8).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// How far a close reaches (EON-C8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CloseEnd {
+    Target,
     Column,
     Session,
     Window,
@@ -895,6 +903,10 @@ pub enum CloseEnd {
 /// The exact runs a client consents to stop, in one generation (EON-C8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloseConsent {
+    pub workspace: String,
+    pub tab: Option<String>,
+    pub check_busy: bool,
+    pub override_ids: Vec<String>,
     pub generation: String,
     pub runs: Vec<String>,
     pub end: CloseEnd,
@@ -918,11 +930,34 @@ pub struct UntrackedRun {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloseScope {
     pub generation: String,
-    pub pane: String,
+    pub pane: Option<String>,
+    pub conditional: bool,
+    pub required_ids: Vec<String>,
     pub end: CloseEnd,
     pub session: String,
     pub terminals: Vec<CloseTerminal>,
     pub untracked: Vec<UntrackedRun>,
+}
+
+impl CloseScope {
+    pub fn consent(&self) -> Option<CloseConsent> {
+        let place = &self.terminals.first()?.target;
+        Some(CloseConsent {
+            workspace: place.workspace.clone(),
+            tab: Some(place.tab.clone()),
+            check_busy: false,
+            override_ids: self.required_ids.clone(),
+            generation: self.generation.clone(),
+            runs: self
+                .terminals
+                .iter()
+                .map(|item| &item.run)
+                .chain(self.untracked.iter().map(|run| &run.run))
+                .cloned()
+                .collect(),
+            end: self.end,
+        })
+    }
 }
 
 /// Which of a tab's terminals a target is.
@@ -1184,6 +1219,14 @@ pub fn encode_request(request: &Request) -> Result<Vec<u8>> {
     payload.string(&request.id);
     payload.optional_string(request.caller.as_deref());
     match &request.action {
+        Action::Protect(id) | Action::Unprotect(id) => {
+            payload.byte(if matches!(request.action, Action::Protect(_)) {
+                PROTECT
+            } else {
+                UNPROTECT
+            });
+            encode_target_id(&mut payload, id);
+        }
         Action::Workspace(action) => encode_workspace_action(&mut payload, action)?,
         Action::InvokePopup {
             tab,
@@ -1210,11 +1253,7 @@ pub fn encode_request(request: &Request) -> Result<Vec<u8>> {
         Action::CloseColumn { pane, consent } => {
             payload.byte(CLOSE_COLUMN);
             payload.string(pane);
-            payload.optional(consent.as_ref(), |encoder, consent| {
-                encoder.string(&consent.generation);
-                encoder.strings(&consent.runs);
-                encoder.byte(consent.end.wire_tag());
-            });
+            payload.optional(consent.as_ref(), encode_consent);
         }
         Action::RenamePane { pane, name, tag } => {
             payload.byte(RENAME_PANE);
@@ -1313,7 +1352,57 @@ pub fn encode_request(request: &Request) -> Result<Vec<u8>> {
             subscription::encode_subscribe(&mut payload, filter, after.as_ref());
         }
     }
+    if let Some(grant) = &request.consent {
+        if !accepts_consent(&request.action) {
+            return Err(Error::InvalidValue {
+                field: "unexpected consent",
+            });
+        }
+        validate_close_consent(grant, &request.action)?;
+        encode_consent(&mut payload, grant);
+    }
     frame(REQUEST, payload.bytes)
+}
+
+fn accepts_consent(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::ClosePane { .. }
+            | Action::Workspace(
+                WorkspaceAction::CloseTab { .. } | WorkspaceAction::CloseWorkspace { .. }
+            )
+            | Action::DismissPopup(_)
+            | Action::InvokePopup {
+                intent: InvokeIntent::Toggle,
+                ..
+            }
+    )
+}
+
+fn encode_consent(out: &mut Encoder, consent: &CloseConsent) {
+    out.string(&consent.generation);
+    out.strings(&consent.runs);
+    out.byte(consent.end.wire_tag());
+    out.string(&consent.workspace);
+    out.optional_string(consent.tab.as_deref());
+    out.boolean(consent.check_busy);
+    out.strings(&consent.override_ids);
+}
+
+fn decode_consent(input: &mut Decoder<'_>) -> Result<CloseConsent> {
+    Ok(CloseConsent {
+        generation: input.string("generation", MAX_ID_BYTES)?,
+        runs: input.items("close runs", MAX_SESSIONS + 1, |d| {
+            d.string("run id", MAX_ID_BYTES)
+        })?,
+        end: CloseEnd::from_wire_tag(input.byte()?, "close end")?,
+        workspace: input.string("workspace", MAX_ID_BYTES)?,
+        tab: input.optional_id("tab")?,
+        check_busy: input.boolean("check busy")?,
+        override_ids: input.items("overrides", MAX_SESSIONS, |d| {
+            d.string("override", MAX_ID_BYTES)
+        })?,
+    })
 }
 
 fn encode_workspace_action(payload: &mut Encoder, action: &WorkspaceAction) -> Result<()> {
@@ -1434,6 +1523,8 @@ pub fn decode_request(bytes: &[u8]) -> Result<Request> {
     }
     let tag = decoder.byte()?;
     let action = match tag {
+        PROTECT => Some(Action::Protect(decode_target_id(&mut decoder)?)),
+        UNPROTECT => Some(Action::Unprotect(decode_target_id(&mut decoder)?)),
         CREATE_COLUMN => Some(Action::CreateColumn),
         CLOSE_PANE => {
             let pane = decoder.string("pane id", MAX_ID_BYTES)?;
@@ -1441,15 +1532,7 @@ pub fn decode_request(bytes: &[u8]) -> Result<Request> {
         }
         CLOSE_COLUMN => Some(Action::CloseColumn {
             pane: decoder.string("pane id", MAX_ID_BYTES)?,
-            consent: decoder.optional("close consent", |decoder| {
-                Ok(CloseConsent {
-                    generation: decoder.string("generation", MAX_ID_BYTES)?,
-                    runs: decoder.items("close runs", MAX_SESSIONS + 1, |decoder| {
-                        decoder.string("run id", MAX_ID_BYTES)
-                    })?,
-                    end: CloseEnd::from_wire_tag(decoder.byte()?, "close end")?,
-                })
-            })?,
+            consent: decoder.optional("close consent", decode_consent)?,
         }),
         RENAME_PANE => Some(Action::RenamePane {
             pane: decoder.string("pane id", MAX_ID_BYTES)?,
@@ -1539,29 +1622,42 @@ pub fn decode_request(bytes: &[u8]) -> Result<Request> {
         }
         _ => None,
     };
-    if let Some(action) = action {
-        decoder.finish()?;
+    let action = if let Some(action) = action {
+        action
+    } else {
         identity("request id", &id)?;
-        validate_direct_action(&action)?;
-        return Ok(Request { id, caller, action });
-    }
-    identity("request id", &id)?;
-    let action = match tag {
-        INVOKE_POPUP => Action::InvokePopup {
-            tab: decoder.string("tab id", MAX_ID_BYTES)?,
-            entry: decoder.string("entry id", MAX_ENTRY_ID_BYTES)?,
-            expected_instance: decoder.optional_id("expected instance")?,
-            intent: InvokeIntent::from_wire_tag(decoder.byte()?, "popup intent")?,
-        },
-        DISMISS_POPUP => Action::DismissPopup(PopupTarget {
-            tab: decoder.string("tab id", MAX_ID_BYTES)?,
-            instance: decoder.string("popup id", MAX_ID_BYTES)?,
-        }),
-        tag => Action::Workspace(decode_workspace_action(&mut decoder, tag)?),
+        match tag {
+            INVOKE_POPUP => Action::InvokePopup {
+                tab: decoder.string("tab id", MAX_ID_BYTES)?,
+                entry: decoder.string("entry id", MAX_ENTRY_ID_BYTES)?,
+                expected_instance: decoder.optional_id("expected instance")?,
+                intent: InvokeIntent::from_wire_tag(decoder.byte()?, "popup intent")?,
+            },
+            DISMISS_POPUP => Action::DismissPopup(PopupTarget {
+                tab: decoder.string("tab id", MAX_ID_BYTES)?,
+                instance: decoder.string("popup id", MAX_ID_BYTES)?,
+            }),
+            tag => Action::Workspace(decode_workspace_action(&mut decoder, tag)?),
+        }
     };
+    let consent = if accepts_consent(&action) && decoder.offset < payload.len() {
+        Some(decode_consent(&mut decoder)?)
+    } else {
+        None
+    };
+    if let Some(grant) = &consent {
+        validate_close_consent(grant, &action)?;
+    }
     decoder.finish()?;
+    identity("request id", &id)?;
+    validate_direct_action(&action)?;
     validate_popup_action(&action)?;
-    Ok(Request { id, caller, action })
+    Ok(Request {
+        id,
+        caller,
+        action,
+        consent: consent.map(Box::new),
+    })
 }
 
 fn validate_direct_action(action: &Action) -> Result<()> {
@@ -1570,7 +1666,7 @@ fn validate_direct_action(action: &Action) -> Result<()> {
         Action::CloseColumn { pane, consent } => {
             typed_id("pane id", pane, "p")?;
             if let Some(consent) = consent {
-                validate_close_consent(consent)?;
+                validate_close_consent(consent, action)?;
             }
         }
         Action::RenamePane { pane, name, tag } => {
@@ -1834,6 +1930,7 @@ fn validate_workspace_target(target: &WorkspaceTarget) -> Result<()> {
 
 fn validate_popup_action(action: &Action) -> Result<()> {
     match action {
+        Action::Protect(id) | Action::Unprotect(id) => validate_target_id(id)?,
         Action::InvokePopup {
             tab,
             entry,
@@ -1956,7 +2053,7 @@ pub fn encode_response(response: &Response) -> Result<Vec<u8>> {
     }
     let mut payload = Encoder::default();
     let kind = match response {
-        Response::Snapshot(snapshot) => {
+        Response::Snapshot(snapshot) | Response::Edited { snapshot, .. } => {
             let claude = snapshot.claude_quota.as_ref().map(QuotaRef::from);
             validate_snapshot_identity(snapshot)?;
             validate_focus(snapshot.focus.as_ref())?;
@@ -2001,7 +2098,13 @@ pub fn encode_response(response: &Response) -> Result<Vec<u8>> {
                 encode_caller(encoder, focus.target.as_ref());
             });
             encode_window_keys(&mut payload, snapshot);
-            SNAPSHOT
+            if let Response::Edited { target, .. } = response {
+                validate_edit(snapshot, target)?;
+                encode_target_id(&mut payload, target);
+                EDITED
+            } else {
+                SNAPSHOT
+            }
         }
         Response::Failure(failure) => {
             encode_failure(&mut payload, failure)?;
@@ -2010,7 +2113,7 @@ pub fn encode_response(response: &Response) -> Result<Vec<u8>> {
         Response::Confirm(scope) => {
             validate_close_scope(scope)?;
             payload.string(&scope.generation);
-            payload.string(&scope.pane);
+            payload.optional_string(scope.pane.as_deref());
             payload.byte(scope.end.wire_tag());
             payload.string(&scope.session);
             payload.count(scope.terminals.len());
@@ -2025,6 +2128,8 @@ pub fn encode_response(response: &Response) -> Result<Vec<u8>> {
                 payload.string(&run.terminal);
                 payload.string(&run.run);
             }
+            payload.boolean(scope.conditional);
+            payload.strings(&scope.required_ids);
             CONFIRM
         }
         Response::Ended(ended) => {
@@ -2073,11 +2178,16 @@ pub fn encode_response(response: &Response) -> Result<Vec<u8>> {
 fn validate_target(target: &TerminalTarget) -> Result<()> {
     typed_id("target workspace", &target.workspace, "s")?;
     typed_id("target tab", &target.tab, "t")?;
-    match &target.id {
+    validate_target_id(&target.id)?;
+    identity("target terminal", &target.terminal)
+}
+
+fn validate_target_id(id: &TargetId) -> Result<()> {
+    match id {
         TargetId::Pane(id) => typed_id("target pane", id, "p")?,
         TargetId::Popup(id) => typed_id("target popup", id, "u")?,
     }
-    identity("target terminal", &target.terminal)
+    Ok(())
 }
 
 fn validate_close_runs<'a>(runs: impl Iterator<Item = &'a str>) -> Result<()> {
@@ -2093,16 +2203,55 @@ fn validate_close_runs<'a>(runs: impl Iterator<Item = &'a str>) -> Result<()> {
     Ok(())
 }
 
-fn validate_close_consent(consent: &CloseConsent) -> Result<()> {
+fn validate_protection(ids: &[String]) -> Result<()> {
+    let mut seen = HashSet::new();
+    for id in ids {
+        typed_id(
+            "protected target",
+            id,
+            if id.starts_with('p') { "p" } else { "u" },
+        )?;
+        if !seen.insert(id) || seen.len() > MAX_SESSIONS {
+            return Err(Error::InvalidValue {
+                field: "protected targets",
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_close_consent(consent: &CloseConsent, action: &Action) -> Result<()> {
     generation_identity("generation", &consent.generation)?;
+    typed_id("workspace", &consent.workspace, "s")?;
+    if let Some(id) = &consent.tab {
+        typed_id("tab", id, "t")?;
+    }
+    let column = matches!(action, Action::CloseColumn { .. });
+    if consent.tab.is_none()
+        != matches!(
+            action,
+            Action::Workspace(WorkspaceAction::CloseWorkspace { .. })
+        )
+        || (column && (consent.runs.is_empty() || consent.end == CloseEnd::Target))
+        || (!column && consent.end == CloseEnd::Column)
+    {
+        return Err(Error::InvalidValue {
+            field: "close consent",
+        });
+    }
+    validate_protection(&consent.override_ids)?;
     validate_close_runs(consent.runs.iter().map(String::as_str))
 }
 
 fn validate_close_scope(scope: &CloseScope) -> Result<()> {
     generation_identity("generation", &scope.generation)?;
-    typed_id("pane id", &scope.pane, "p")?;
+    if let Some(id) = &scope.pane {
+        typed_id("pane id", id, "p")?;
+    }
+    validate_protection(&scope.required_ids)?;
     validate_workspace_name(&scope.session)?;
-    if scope.terminals.is_empty()
+    if (scope.end == CloseEnd::Column && (scope.pane.is_none() || scope.terminals.is_empty()))
+        || (scope.terminals.is_empty() && !scope.untracked.is_empty())
         || scope.terminals.len() > MAX_SESSIONS
         || (scope.end != CloseEnd::Window && !scope.untracked.is_empty())
     {
@@ -2128,13 +2277,17 @@ fn validate_close_scope(scope: &CloseScope) -> Result<()> {
 fn encode_target(encoder: &mut Encoder, target: &TerminalTarget) {
     encoder.string(&target.workspace);
     encoder.string(&target.tab);
-    let (tag, id) = match &target.id {
+    encode_target_id(encoder, &target.id);
+    encoder.string(&target.terminal);
+}
+
+fn encode_target_id(encoder: &mut Encoder, id: &TargetId) {
+    let (tag, id) = match id {
         TargetId::Pane(id) => (0, id),
         TargetId::Popup(id) => (1, id),
     };
     encoder.byte(tag);
     encoder.string(id);
-    encoder.string(&target.terminal);
 }
 
 /// Accepts an [`Editing`] reply whose popup is a popup.
@@ -2155,6 +2308,17 @@ fn validate_editing(editing: &Editing) -> Result<()> {
 fn decode_target(decoder: &mut Decoder<'_>) -> Result<TerminalTarget> {
     let workspace = decoder.string("target workspace", MAX_ID_BYTES)?;
     let tab = decoder.string("target tab", MAX_ID_BYTES)?;
+    let id = decode_target_id(decoder)?;
+    let target = TerminalTarget {
+        workspace,
+        tab,
+        id,
+        terminal: decoder.string("target terminal", MAX_ID_BYTES)?,
+    };
+    validate_target(&target)?;
+    Ok(target)
+}
+fn decode_target_id(decoder: &mut Decoder<'_>) -> Result<TargetId> {
     let id = match decoder.byte()? {
         0 => TargetId::Pane(decoder.string("target pane", MAX_ID_BYTES)?),
         1 => TargetId::Popup(decoder.string("target popup", MAX_ID_BYTES)?),
@@ -2165,14 +2329,8 @@ fn decode_target(decoder: &mut Decoder<'_>) -> Result<TerminalTarget> {
             });
         }
     };
-    let target = TerminalTarget {
-        workspace,
-        tab,
-        id,
-        terminal: decoder.string("target terminal", MAX_ID_BYTES)?,
-    };
-    validate_target(&target)?;
-    Ok(target)
+    validate_target_id(&id)?;
+    Ok(id)
 }
 
 fn encode_caller(encoder: &mut Encoder, caller: Option<&TerminalTarget>) {
@@ -2251,7 +2409,7 @@ pub fn decode_response(bytes: &[u8]) -> Result<Response> {
     }
     if kind == CONFIRM {
         let generation = decoder.string("generation", MAX_ID_BYTES)?;
-        let pane = decoder.string("pane id", MAX_ID_BYTES)?;
+        let pane = decoder.optional_id("pane id")?;
         let end = CloseEnd::from_wire_tag(decoder.byte()?, "close end")?;
         let session = decoder.string("session name", MAX_WORKSPACE_NAME_BYTES)?;
         let terminals = decoder.items("close terminals", MAX_SESSIONS, |decoder| {
@@ -2269,6 +2427,10 @@ pub fn decode_response(bytes: &[u8]) -> Result<Response> {
             })
         })?;
         let scope = CloseScope {
+            conditional: decoder.boolean("conditional end")?,
+            required_ids: decoder.items("required ids", MAX_SESSIONS, |d| {
+                d.string("protected target", MAX_ID_BYTES)
+            })?,
             generation,
             pane,
             end,
@@ -2348,7 +2510,7 @@ pub fn decode_response(bytes: &[u8]) -> Result<Response> {
         validate_editing(&editing)?;
         return Ok(Response::Editing(editing));
     }
-    if kind != SNAPSHOT {
+    if kind != SNAPSHOT && kind != EDITED {
         return Err(Error::InvalidKind { value: kind });
     }
     let layouts = decoder.items("tabs", MAX_TABS, decode_layout)?;
@@ -2458,6 +2620,9 @@ pub fn decode_response(bytes: &[u8]) -> Result<Response> {
         observed_at: quota.observed_at,
         windows: quota.windows,
     });
+    let edited = (kind == EDITED)
+        .then(|| decode_target_id(&mut decoder))
+        .transpose()?;
     decoder.finish()?;
 
     if wire_tabs.len() != layouts.len() {
@@ -2466,7 +2631,27 @@ pub fn decode_response(bytes: &[u8]) -> Result<Response> {
     for (tab, layout) in wire_tabs.into_iter().zip(layouts) {
         snapshot.tabs.push(assemble_tab(tab, layout)?);
     }
-    Ok(Response::Snapshot(snapshot))
+    if let Some(target) = edited {
+        validate_edit(&snapshot, &target)?;
+        Ok(Response::Edited { snapshot, target })
+    } else {
+        Ok(Response::Snapshot(snapshot))
+    }
+}
+
+fn validate_edit(snapshot: &Snapshot, target: &TargetId) -> Result<()> {
+    if !snapshot.tabs.iter().any(|tab| match target {
+        TargetId::Pane(id) => tab.panes().any(|pane| pane.id == *id),
+        TargetId::Popup(id) => tab
+            .popups
+            .iter()
+            .any(|popup| popup.id == *id && popup.entry == "editor"),
+    }) {
+        return Err(Error::InvalidValue {
+            field: "edited target",
+        });
+    }
+    Ok(())
 }
 
 fn encode_attention_queue(encoder: &mut Encoder, queue: &[QueueEntry]) {
@@ -2549,6 +2734,7 @@ fn encode_pane(encoder: &mut Encoder, pane: &Pane) {
     encoder.string(&pane.label);
     encoder.optional_string(pane.pinned_name.as_deref());
     encoder.optional_string(pane.tag.as_deref());
+    encoder.boolean(false); // Reserved for close protection.
     encode_attention(encoder, pane.attention.as_ref());
 }
 
@@ -2557,6 +2743,7 @@ fn encode_popup(encoder: &mut Encoder, popup: &Popup) {
     encoder.string(&popup.entry);
     encoder.string(&popup.session);
     encoder.raw(&popup.endpoint);
+    encoder.boolean(false); // Reserved for close protection.
     encode_attention(encoder, popup.attention.as_ref());
 }
 
@@ -2684,6 +2871,13 @@ fn decode_wire_tab(decoder: &mut Decoder<'_>, sessions: &mut usize) -> Result<Wi
     })
 }
 
+fn decode_unprotected(decoder: &mut Decoder<'_>) -> Result<Option<Attention>> {
+    if decoder.boolean("protected")? {
+        return Err(Error::InvalidValue { field: "protected" });
+    }
+    decode_attention(decoder)
+}
+
 fn decode_pane(decoder: &mut Decoder<'_>) -> Result<Pane> {
     Ok(Pane {
         id: decoder.string("pane id", MAX_ID_BYTES)?,
@@ -2693,7 +2887,7 @@ fn decode_pane(decoder: &mut Decoder<'_>) -> Result<Pane> {
         label: decoder.string("pane label", MAX_PANE_LABEL_BYTES)?,
         pinned_name: decoder.optional_string("pane name", MAX_PANE_NAME_BYTES)?,
         tag: decoder.optional_string("pane tag", MAX_PANE_NAME_BYTES)?,
-        attention: decode_attention(decoder)?,
+        attention: decode_unprotected(decoder)?,
     })
 }
 
@@ -2703,7 +2897,7 @@ fn decode_popup(decoder: &mut Decoder<'_>) -> Result<Popup> {
         entry: decoder.string("entry id", MAX_ENTRY_ID_BYTES)?,
         session: decoder.string("session id", MAX_ID_BYTES)?,
         endpoint: decoder.raw("endpoint", MAX_ENDPOINT_BYTES)?.to_vec(),
-        attention: decode_attention(decoder)?,
+        attention: decode_unprotected(decoder)?,
     })
 }
 
@@ -4341,7 +4535,7 @@ mod tests {
     fn unit_enums_keep_their_wire_tags() {
         assert_wire_tags!(InvokeIntent: 0; Toggle, Focus, Show);
         assert_wire_tags!(InputLock: 0; Unlock, Lock, Toggle);
-        assert_wire_tags!(CloseEnd: 0; Column, Session, Window);
+        assert_wire_tags!(CloseEnd: 0; Column, Session, Window, Target);
         assert_wire_tags!(Screen: 0; Primary, Alternate);
         assert_wire_tags!(Sidebar: 0; Open, Closed, Off);
         assert_wire_tags!(CodexQuotaState: 0; Fresh, Stale, Blocked, Unknown);
@@ -4375,6 +4569,7 @@ mod tests {
 
     fn request_fixture(id: &str, action: Action) -> Request {
         Request {
+            consent: None,
             id: id.into(),
             caller: None,
             action,
@@ -4451,8 +4646,10 @@ mod tests {
 
     fn close_scope() -> CloseScope {
         CloseScope {
+            conditional: false,
+            required_ids: Vec::new(),
             generation: "g1-00000000000000000000000000000001".into(),
-            pane: "p2".into(),
+            pane: Some("p2".into()),
             end: CloseEnd::Window,
             session: "s1".into(),
             terminals: vec![CloseTerminal {
@@ -4503,25 +4700,53 @@ mod tests {
     }
 
     #[test]
+    fn guarded_closes_and_marks_share_the_current_codec() {
+        let target = TargetId::Pane("p1".into());
+        for action in [Action::Protect(target.clone()), Action::Unprotect(target)] {
+            round_trip(
+                &request_fixture("r1", action),
+                encode_request,
+                decode_request,
+            );
+        }
+        let mut request = request_fixture("r1", Action::ClosePane { pane: "p1".into() });
+        let mut consent = close_scope().consent().unwrap();
+        consent.runs.clear();
+        consent.end = CloseEnd::Target;
+        consent.check_busy = true;
+        consent.override_ids.push("u1".into());
+        request.consent = Some(Box::new(consent));
+        round_trip(&request, encode_request, decode_request);
+        request
+            .consent
+            .as_mut()
+            .unwrap()
+            .override_ids
+            .push("u1".into());
+        assert!(encode_request(&request).is_err());
+    }
+
+    #[test]
     fn column_close_wire_binds_unique_bounded_runs() {
         for (action, golden) in [
             (
                 Action::SetSidebar { open: false },
-                "454f4e57340001000700000002007231002d00",
+                "454f4e57350001000700000002007231002d00",
             ),
             (
                 Action::SetSidebar { open: true },
-                "454f4e57340001000700000002007231002d01",
+                "454f4e57350001000700000002007231002d01",
             ),
             (
                 Action::CloseColumn {
                     pane: "p2".into(),
                     consent: None,
                 },
-                "454f4e57340001000b00000002007231002c0200703200",
+                "454f4e57350001000b00000002007231002c0200703200",
             ),
         ] {
             let request = Request {
+                consent: None,
                 id: "r1".into(),
                 caller: None,
                 action,
@@ -4563,6 +4788,10 @@ mod tests {
             round_trip(&boundary, encode_response, decode_response);
         }
         let consent = CloseConsent {
+            workspace: "s1".into(),
+            tab: Some("t1".into()),
+            check_busy: false,
+            override_ids: Vec::new(),
             generation: scope.generation.clone(),
             runs: vec!["run-a".into(), "run-b".into()],
             end: scope.end,
@@ -4580,26 +4809,21 @@ mod tests {
         let bytes = encode_request(&valid).unwrap();
         assert_eq!(
             hex(&bytes),
-            "454f4e57340001004100000002007231002c0200703201230067312d30303030303030303030303030303030303030303030303030303030303030310200050072756e2d61050072756e2d6202"
+            "454f4e57350001004d00000002007231002c0200703201230067312d30303030303030303030303030303030303030303030303030303030303030310200050072756e2d61050072756e2d6202020073310102007431000000"
         );
         assert_eq!(decode_request(&bytes).unwrap(), valid);
         let response = Response::Confirm(scope.clone());
         let bytes = encode_response(&response).unwrap();
         assert_eq!(
             hex(&bytes),
-            "454f4e5734008f006c000000230067312d30303030303030303030303030303030303030303030303030303030303030310200703202020073310100020073310200743100020070320a007465726d696e616c2d32050072756e2d610400666973680001000a007465726d696e616c2d39050072756e2d62"
+            "454f4e5735008f0070000000230067312d3030303030303030303030303030303030303030303030303030303030303031010200703202020073310100020073310200743100020070320a007465726d696e616c2d32050072756e2d610400666973680001000a007465726d696e616c2d39050072756e2d62000000"
         );
         assert_eq!(decode_response(&bytes).unwrap(), response);
-        // Keep the golden Confirm prefix through the session, then write two empty lists.
-        let mut empty_scope = bytes[..58].to_vec();
-        empty_scope.extend([0; 4]);
-        fix_payload_length(&mut empty_scope);
-        assert_eq!(
-            decode_response(&empty_scope),
-            Err(Error::InvalidValue {
-                field: "close scope"
-            })
-        );
+        let mut empty = scope.clone();
+        empty.pane = None;
+        empty.terminals.clear();
+        empty.untracked.clear();
+        round_trip(&Response::Confirm(empty), encode_response, decode_response);
         // A second run replaced with the first is rejected at the wire boundary too.
         let duplicate = |mut bytes: Vec<u8>| {
             let offset = bytes.windows(5).position(|part| part == b"run-b").unwrap();
@@ -4608,7 +4832,7 @@ mod tests {
         };
         assert!(decode_response(&duplicate(bytes.clone())).is_err());
         let mut wrong_end = bytes.clone();
-        wrong_end[20] = 0;
+        wrong_end[54] = 0;
         assert!(
             decode_response(&wrong_end).is_err(),
             "untracked runs require window end"
@@ -4622,7 +4846,7 @@ mod tests {
         fix_payload_length(&mut empty_run);
         assert!(decode_response(&empty_run).is_err());
         let mut oversized = encode_request(&valid).unwrap();
-        oversized[27..29].copy_from_slice(&((MAX_SESSIONS + 2) as u16).to_le_bytes());
+        oversized[60..62].copy_from_slice(&((MAX_SESSIONS + 2) as u16).to_le_bytes());
         assert!(decode_request(&oversized).is_err());
         assert!(decode_request(&duplicate(encode_request(&valid).unwrap())).is_err());
         for runs in [
@@ -4650,7 +4874,7 @@ mod tests {
                 ..scope.clone()
             },
             CloseScope {
-                pane: String::new(),
+                pane: Some(String::new()),
                 ..scope.clone()
             },
             CloseScope {
@@ -4982,6 +5206,7 @@ mod tests {
             },
         ] {
             let request = Request {
+                consent: None,
                 id: "workspaces".into(),
                 caller: Some("terminal-1".into()),
                 action: Action::Workspace(action),
@@ -6134,6 +6359,7 @@ mod tests {
                 },
             ] {
                 let request = Request {
+                    consent: None,
                     id: "r1".into(),
                     caller: None,
                     action,
@@ -6270,6 +6496,7 @@ mod tests {
             for id in ["", "r 1", overlong.as_str()] {
                 assert!(
                     encode_request(&Request {
+                        consent: None,
                         id: id.into(),
                         caller: None,
                         action: Action::MovePaneSideways(side),
@@ -6341,14 +6568,14 @@ mod tests {
         for (action, expected) in [
             (
                 Action::Workspace(WorkspaceAction::CloseTab { tab: "t1".into() }),
-                "454f4e57340001000a00000002007231001202007431",
+                "454f4e57350001000a00000002007231001202007431",
             ),
             (
                 Action::Workspace(WorkspaceAction::SetTabDirectory {
                     tab: "t1".into(),
                     directory: b"/tmp".to_vec(),
                 }),
-                "454f4e57340001001000000002007231000c0200743104002f746d70",
+                "454f4e57350001001000000002007231000c0200743104002f746d70",
             ),
             (
                 Action::InvokePopup {
@@ -6357,7 +6584,7 @@ mod tests {
                     expected_instance: Some("u1".into()),
                     intent: InvokeIntent::Focus,
                 },
-                "454f4e573400010015000000020072310013020074310300676974010200753101",
+                "454f4e573500010015000000020072310013020074310300676974010200753101",
             ),
             (
                 Action::InvokePopup {
@@ -6366,22 +6593,22 @@ mod tests {
                     expected_instance: None,
                     intent: InvokeIntent::Show,
                 },
-                "454f4e5734000100110000000200723100130200743103006769740002",
+                "454f4e5735000100110000000200723100130200743103006769740002",
             ),
-            (Action::CreateColumn, "454f4e573400010006000000020072310016"),
+            (Action::CreateColumn, "454f4e573500010006000000020072310016"),
             (
                 Action::ClosePane { pane: "p2".into() },
-                "454f4e57340001000a00000002007231001702007032",
+                "454f4e57350001000a00000002007231001702007032",
             ),
             (
                 Action::MovePaneSideways(Side::Right),
-                "454f4e573400010006000000020072310019",
+                "454f4e573500010006000000020072310019",
             ),
             (
                 Action::Edit {
                     file: b"/tmp/a".to_vec(),
                 },
-                "454f4e57340001000e00000002007231001a06002f746d702f61",
+                "454f4e57350001000e00000002007231001a06002f746d702f61",
             ),
             (
                 Action::CreatePane {
@@ -6389,7 +6616,7 @@ mod tests {
                     argv: vec![b"hx".to_vec(), b"a".to_vec()],
                     focus: false,
                 },
-                "454f4e57340001001100000002007231001b0000020002006878010061",
+                "454f4e57350001001100000002007231001b0000020002006878010061",
             ),
             (
                 Action::CreatePane {
@@ -6397,7 +6624,7 @@ mod tests {
                     argv: vec![b"hx".to_vec()],
                     focus: true,
                 },
-                "454f4e57340001001200000002007231001b010102007433010002006878",
+                "454f4e57350001001200000002007231001b010102007433010002006878",
             ),
             (
                 Action::CreatePane {
@@ -6405,7 +6632,7 @@ mod tests {
                     argv: vec![],
                     focus: false,
                 },
-                "454f4e57340001000e00000002007231001b0001020074330000",
+                "454f4e57350001000e00000002007231001b0001020074330000",
             ),
             (
                 Action::LaunchTab {
@@ -6413,7 +6640,7 @@ mod tests {
                     argv: vec![],
                     focus: true,
                 },
-                "454f4e57340001000f00000002007231002504002f746d70000001",
+                "454f4e57350001000f00000002007231002504002f746d70000001",
             ),
             (
                 Action::LaunchTab {
@@ -6421,44 +6648,44 @@ mod tests {
                     argv: vec![b"hx".to_vec(), b"a".to_vec()],
                     focus: false,
                 },
-                "454f4e57340001001600000002007231002504002f746d7002000200687801006100",
+                "454f4e57350001001600000002007231002504002f746d7002000200687801006100",
             ),
             (
                 Action::ToggleSidebar,
-                "454f4e57340001000600000002007231001c",
+                "454f4e57350001000600000002007231001c",
             ),
             (
                 Action::FocusAttention {
                     tab: "t1".into(),
                     target: "p2".into(),
                 },
-                "454f4e57340001000e00000002007231001d0200743102007032",
+                "454f4e57350001000e00000002007231001d0200743102007032",
             ),
             (
                 Action::NextAttention,
-                "454f4e57340001000600000002007231001e",
+                "454f4e57350001000600000002007231001e",
             ),
             (
                 Action::PreviousAttention,
-                "454f4e57340001000600000002007231001f",
+                "454f4e57350001000600000002007231001f",
             ),
             (
                 Action::ReadTerminal {
                     target: "p2".into(),
                 },
-                "454f4e57340001000a00000002007231002602007032",
+                "454f4e57350001000a00000002007231002602007032",
             ),
             (
                 Action::ReadTerminalHistory {
                     target: "p2".into(),
                 },
-                "454f4e57340001000a00000002007231002902007032",
+                "454f4e57350001000a00000002007231002902007032",
             ),
             (
                 Action::EditTerminalHistory {
                     target: "p2".into(),
                 },
-                "454f4e57340001000a00000002007231002a02007032",
+                "454f4e57350001000a00000002007231002a02007032",
             ),
             (
                 Action::SendTerminal {
@@ -6467,7 +6694,7 @@ mod tests {
                     input: TerminalInput::Paste("hi".into()),
                 },
                 // v27's u32-length paste.
-                "454f4e57340001001300000002007231002700020070320000020000006869",
+                "454f4e57350001001300000002007231002700020070320000020000006869",
             ),
             (
                 Action::SendTerminal {
@@ -6475,10 +6702,11 @@ mod tests {
                     force: true,
                     input: TerminalInput::Enter,
                 },
-                "454f4e57340001000d00000002007231002700020075310101",
+                "454f4e57350001000d00000002007231002700020075310101",
             ),
         ] {
             let request = Request {
+                consent: None,
                 id: "r1".into(),
                 caller: None,
                 action,
@@ -6488,6 +6716,7 @@ mod tests {
             assert_eq!(decode_request(&bytes).unwrap(), request);
         }
         let request = Request {
+            consent: None,
             id: "r1".into(),
             caller: Some("terminal-2.9-1".into()),
             action: Action::CreatePane {
@@ -6499,7 +6728,7 @@ mod tests {
         let bytes = encode_request(&request).unwrap();
         assert_eq!(
             hex(&bytes),
-            "454f4e57340001001a00000002007231010e007465726d696e616c2d322e392d311b01000000",
+            "454f4e57350001001a00000002007231010e007465726d696e616c2d322e392d311b01000000",
         );
         assert_eq!(decode_request(&bytes).unwrap(), request);
         for caller in ["", "session 2"] {
@@ -6625,22 +6854,22 @@ mod tests {
             (
                 snapshot,
                 concat!(
-                    "454f4e5734008100d1010000010002000200010001000000020074310000004100008040010003",
+                    "454f4e5735008100d5010000010002000200010001000000020074310000004100008040010003",
                     "006769740300476974000404004b65794701000200743104002f746d7000010200703301020075",
-                    "31030002007031030073703103002f7031010200703100000002007032030073703203002f7032",
-                    "010200703200000002007033030073703303002f7033010200703300000102ff0500636f646578",
-                    "0600656f6e2d396101007401006d01000000000000000002000100020075310300676974030073",
-                    "753103002f753100010100640000000000000001002c0100002a01f4010000000000000001015a",
-                    "00000000000000020060270000070000602700003c000105004661626c6500015f000000000000",
-                    "0001000001020073310200733101000200733101330070732d3031323334353637383961626364",
-                    "656630313233343536373839616263646566303030303030303030303030303030310000010001",
-                    "0000000000230067312d3030303030303030303030303030303030303030303030303030303030",
-                    "303031230067312d30303030303030303030303030303030303030303030303030303030303030",
-                    "31230067312d303030303030303030303030303030303030303030303030303030303030303100",
-                    "00000504004b657949",
+                    "31030002007031030073703103002f703101020070310000000002007032030073703203002f70",
+                    "3201020070320000000002007033030073703303002f703301020070330000000102ff0500636f",
+                    "6465780600656f6e2d396101007401006d01000000000000000002000100020075310300676974",
+                    "030073753103002f75310000010100640000000000000001002c0100002a01f401000000000000",
+                    "0001015a00000000000000020060270000070000602700003c000105004661626c6500015f0000",
+                    "000000000001000001020073310200733101000200733101330070732d30313233343536373839",
+                    "616263646566303132333435363738396162636465663030303030303030303030303030303100",
+                    "000100010000000000230067312d30303030303030303030303030303030303030303030303030",
+                    "30303030303031230067312d303030303030303030303030303030303030303030303030303030",
+                    "3030303031230067312d3030303030303030303030303030303030303030303030303030303030",
+                    "3030310000000504004b657949",
                 ),
             ),
-            (failure, "454f4e57340082000a00000004006275737902006e6f"),
+            (failure, "454f4e57350082000a00000004006275737902006e6f"),
             (
                 Response::Text(TerminalText {
                     target: terminal_target(TargetId::Pane("p2".into()), "terminal-2"),
@@ -6655,7 +6884,7 @@ mod tests {
                     text: "a\nb".into(),
                 }),
                 concat!(
-                    "454f4e573400860038000000",
+                    "454f4e573500860038000000",
                     // Workspace, tab, pane p2 and its terminal; no caller.
                     "020073310200743100020070320a007465726d696e616c2d3200",
                     // Revision, alternate screen, 24x80, title, directory,
@@ -6678,7 +6907,7 @@ mod tests {
                     text: "a\nb".into(),
                 }),
                 concat!(
-                    "454f4e5734008d003c000000",
+                    "454f4e5735008d003c000000",
                     "020073310200743100020070320a007465726d696e616c2d3200",
                     // Revision, primary screen, 24x80, title, directory,
                     // omitted lines, cut bytes, then the u32-length text.
@@ -6694,7 +6923,7 @@ mod tests {
                     enter_delay_ms: 300,
                 }),
                 concat!(
-                    "454f4e573400870036000000020073310200743100020070320a007465726d696e616c2d32010200",
+                    "454f4e573500870036000000020073310200743100020070320a007465726d696e616c2d32010200",
                     "73310200743101020075310a007465726d696e616c2d33012c01",
                 ),
             ),
@@ -6705,7 +6934,7 @@ mod tests {
                     popup: terminal_target(TargetId::Popup("u1".into()), "terminal-3"),
                 }),
                 concat!(
-                    "454f4e5734008e0033000000",
+                    "454f4e5735008e0033000000",
                     // Pane p2 and its terminal, no caller, then popup u1 and
                     // its terminal.
                     "020073310200743100020070320a007465726d696e616c2d3200",
@@ -6716,7 +6945,7 @@ mod tests {
                 Response::Ended(Ended {
                     generation: "g1-00000000000000000000000000000001".into(),
                 }),
-                "454f4e573400850025000000230067312d3030303030303030303030303030303030303030303030303030303030303031",
+                "454f4e573500850025000000230067312d3030303030303030303030303030303030303030303030303030303030303031",
             ),
         ] {
             let bytes = encode_response(&response).unwrap();
@@ -6740,8 +6969,8 @@ mod tests {
                 ..runtime_fixture()
             }),
             concat!(
-                "454f4e5734008300b6000000230067312d3030303030303030303030303030303030303030303030",
-                "3030303030303030310500302e392e30340002006f6b010002007331010500726561647900040062",
+                "454f4e5735008300b6000000230067312d3030303030303030303030303030303030303030303030",
+                "3030303030303030310500302e392e30350002006f6b010002007331010500726561647900040062",
                 "7573790000000000000000000000230067312d303030303030303030303030303030303030303030",
                 "3030303030303030303031230067312d303030303030303030303030303030303030303030303030",
                 "30303030303030310100020073310b00666978747572652d72756e00080001000000",
@@ -6853,15 +7082,15 @@ mod tests {
         assert_eq!(
             hex(&bytes),
             concat!(
-                "454f4e573400810046010000010001000100000002007431000000000000000000000100020074",
-                "3101002f00010200703100010002007031030073703103002f7031010200703100000101280000",
-                "000000000000010000000000000000000000000100000000000002020073310200733101000200",
-                "733101330070732d30313233343536373839616263646566303132333435363738396162636465",
-                "663030303030303030303030303030303100000100010001000200733102007431020070310101",
-                "28000000000000000001000000000000000000000000230067312d303030303030303030303030",
-                "3030303030303030303030303030303030303031230067312d3030303030303030303030303030",
-                "303030303030303030303030303030303031230067312d30303030303030303030303030303030",
-                "303030303030303030303030303030310000000504004b657949",
+                "454f4e573500810047010000010001000100000002007431000000000000000000000100020074",
+                "3101002f00010200703100010002007031030073703103002f7031010200703100000001012800",
+                "000000000000000100000000000000000000000001000000000000020200733102007331010002",
+                "00733101330070732d303132333435363738396162636465663031323334353637383961626364",
+                "656630303030303030303030303030303031000001000100010002007331020074310200703101",
+                "0128000000000000000001000000000000000000000000230067312d3030303030303030303030",
+                "303030303030303030303030303030303030303031230067312d30303030303030303030303030",
+                "30303030303030303030303030303030303031230067312d303030303030303030303030303030",
+                "30303030303030303030303030303030310000000504004b657949",
             ),
         );
         assert_eq!(decode_response(&bytes).unwrap(), snapshot);
@@ -6898,20 +7127,20 @@ mod tests {
         assert_eq!(
             hex(&bytes),
             concat!(
-                "454f4e573400810007020000010001000100000002007431000000000000000000000100020074",
-                "3101002f00010200703100010002007031030073703103002f7031010200703100000101280000",
-                "000000000000010000000000000000000000000100000000000002020073310200733101000200",
-                "733101330070732d30313233343536373839616263646566303132333435363738396162636465",
-                "663030303030303030303030303030303100000100010001000200733102007431020070310101",
-                "280000000000000000010000000000000000000001010a00772d3132333461626364230067312d",
-                "303030303030303030303030303030303030303030303030303030303030303101040068657265",
-                "012a000000000000000103000001230067312d3030303030303030303030303030303030303030",
-                "303030303030303030303031230067312d30303030303030303030303030303030303030303030",
-                "3030303030303030303101010000230067312d3030303030303030303030303030303030303030",
-                "3030303030303030303030320000000100070000230067312d3030303030303030303030303030",
-                "303030303030303030303030303030303031230067312d30303030303030303030303030303030",
-                "30303030303030303030303030303031230067312d303030303030303030303030303030303030",
-                "30303030303030303030303030310000000504004b657949",
+                "454f4e573500810008020000010001000100000002007431000000000000000000000100020074",
+                "3101002f00010200703100010002007031030073703103002f7031010200703100000001012800",
+                "000000000000000100000000000000000000000001000000000000020200733102007331010002",
+                "00733101330070732d303132333435363738396162636465663031323334353637383961626364",
+                "656630303030303030303030303030303031000001000100010002007331020074310200703101",
+                "01280000000000000000010000000000000000000001010a00772d313233346162636423006731",
+                "2d3030303030303030303030303030303030303030303030303030303030303031010400686572",
+                "65012a000000000000000103000001230067312d30303030303030303030303030303030303030",
+                "30303030303030303030303031230067312d303030303030303030303030303030303030303030",
+                "303030303030303030303101010000230067312d30303030303030303030303030303030303030",
+                "303030303030303030303030320000000100070000230067312d30303030303030303030303030",
+                "30303030303030303030303030303030303031230067312d303030303030303030303030303030",
+                "3030303030303030303030303030303031230067312d3030303030303030303030303030303030",
+                "3030303030303030303030303030310000000504004b657949",
             )
         );
         assert_eq!(decode_response(&bytes).unwrap(), response);
@@ -6966,8 +7195,8 @@ mod tests {
         assert_eq!(
             hex(&bytes),
             concat!(
-                "454f4e5734008300d1000000230067312d3030303030303030303030303030303030303030303030",
-                "3030303030303030310500302e392e30340002006f6b000001050072656164790105007265616479",
+                "454f4e5735008300d1000000230067312d3030303030303030303030303030303030303030303030",
+                "3030303030303030310500302e392e30350002006f6b000001050072656164790105007265616479",
                 "000000000000000000",
             )
             .to_owned()
@@ -7159,6 +7388,10 @@ mod tests {
                 |id| Action::CloseColumn {
                     pane: "p7".into(),
                     consent: Some(CloseConsent {
+                        workspace: "s1".into(),
+                        tab: Some("t1".into()),
+                        check_busy: false,
+                        override_ids: Vec::new(),
                         generation: id.into(),
                         runs: vec!["run-1".into()],
                         end: CloseEnd::Column,
@@ -7271,6 +7504,7 @@ mod tests {
         ];
         for (action, bytes) in valid {
             let request = Request {
+                consent: None,
                 id: "r1".into(),
                 caller: None,
                 action,
@@ -7414,6 +7648,7 @@ mod tests {
         ];
         for (id, action, bytes, expected) in invalid {
             let request = Request {
+                consent: None,
                 id: id.into(),
                 caller: None,
                 action,

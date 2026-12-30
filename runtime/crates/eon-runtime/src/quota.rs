@@ -1,4 +1,4 @@
-use eon_workspace_protocol::v52::{
+use eon_workspace_protocol::current::{
     ClaudeQuota, ClaudeQuotaState, CodexQuota, CodexQuotaState, GoogleQuota, GoogleQuotaState,
     MAX_GOOGLE_QUOTA_WINDOWS, MAX_QUOTA_SCOPE_BYTES, MAX_SCOPED_QUOTA_WINDOWS, QuotaFailure,
     QuotaFailureReason as Failure, QuotaWindow, Snapshot,
@@ -1350,7 +1350,7 @@ fn run_command(
 mod tests {
     use super::*;
     use crate::test_support::{HANG, TempDir, wait_for, wait_until};
-    use eon_workspace_protocol::v52::{PopupGeometry, Sidebar};
+    use eon_workspace_protocol::current::{PopupGeometry, Sidebar};
     use serde_json::json;
     use std::{
         collections::HashMap,

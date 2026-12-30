@@ -3,14 +3,14 @@ use crate::application::shortcuts::{
     ALT_SHIFT, CTRL_ALT, CTRL_SHIFT, FIXED_SHORTCUTS, NativeShortcutTrigger, ShortcutSide,
     command_q_for, native_modifiers, native_pointer_shortcut_for, shortcut_groups_for,
 };
+use eon_workspace_protocol::current::{InvokeIntent, Side, Tab};
 use eon_workspace_protocol::shortcuts::PAIRED_ROWS;
-use eon_workspace_protocol::v52::{InvokeIntent, Side, Tab};
 
 use crate::transport::tests::{
     FakeEon, TestSocket, popup_event, subscribed, workspace_snapshot, write_response,
     write_subscription,
 };
-use eon_workspace_protocol::v52 as workspace;
+use eon_workspace_protocol::current as workspace;
 use std::{os::unix::net::UnixListener, sync::mpsc};
 use winit::keyboard::ModifiersState;
 
@@ -535,7 +535,7 @@ fn new_window_shortcut_invokes_the_supplied_eon_command() {
         shortcut_groups_for(
             NativePlatform::Linux,
             &[],
-            eon_workspace_protocol::v52::Sidebar::Open,
+            eon_workspace_protocol::current::Sidebar::Open,
             true
         )
         .iter()
@@ -730,14 +730,14 @@ fn shortcut_viewer_uses_live_rows_and_captures_its_local_sequence() {
         id: "project".into(),
         label: "Money ops".into(),
         shortcut: PopupKey::Bound(Shortcut {
-            modifiers: eon_workspace_protocol::v52::ALT,
+            modifiers: eon_workspace_protocol::current::ALT,
             key: "KeyZ".into(),
         }),
     }];
     let groups = shortcut_groups_for(
         NativePlatform::Linux,
         &entries,
-        eon_workspace_protocol::v52::Sidebar::Open,
+        eon_workspace_protocol::current::Sidebar::Open,
         true,
     );
     let key_shortcut = |key, modifiers| {
@@ -886,7 +886,7 @@ fn shortcut_viewer_uses_live_rows_and_captures_its_local_sequence() {
                 key: "ArrowLeft".into(),
             }),
         }],
-        eon_workspace_protocol::v52::Sidebar::Open,
+        eon_workspace_protocol::current::Sidebar::Open,
         true,
     );
     let split = split
@@ -901,7 +901,7 @@ fn shortcut_viewer_uses_live_rows_and_captures_its_local_sequence() {
         shortcut_groups_for(
             NativePlatform::Linux,
             &[],
-            eon_workspace_protocol::v52::Sidebar::Open,
+            eon_workspace_protocol::current::Sidebar::Open,
             true
         )
         .iter()
@@ -1038,7 +1038,7 @@ fn macos_uses_command_for_standard_host_actions_only() {
     let rows = shortcut_groups_for(
         NativePlatform::Macos,
         &[],
-        eon_workspace_protocol::v52::Sidebar::Open,
+        eon_workspace_protocol::current::Sidebar::Open,
         true,
     )
     .into_iter()
@@ -1133,7 +1133,7 @@ fn structural_shortcuts_do_not_repeat_and_popup_focus_is_explicit() {
         active_build: "g1-00000000000000000000000000000001".into(),
         workspace: "s1".into(),
         active_workspace: "s1".into(),
-        workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+        workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
             id: "s1".into(),
             persistent_id: Some(format!("ps-{:048x}", 1)),
             registration_error: None,
@@ -1143,7 +1143,7 @@ fn structural_shortcuts_do_not_repeat_and_popup_focus_is_explicit() {
             recency: 0,
         }],
         active_tab: "t1".into(),
-        geometry: eon_workspace_protocol::v52::PopupGeometry {
+        geometry: eon_workspace_protocol::current::PopupGeometry {
             side_margin: 8.0,
             vertical_margin: 4.0,
         },
@@ -1166,7 +1166,7 @@ fn structural_shortcuts_do_not_repeat_and_popup_focus_is_explicit() {
         claude_quota_failure: None,
         running: None,
         busy: None,
-        sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+        sidebar: eon_workspace_protocol::current::Sidebar::Open,
         attention_queue: Vec::new(),
     };
     show_test_popup(&mut snapshot);
@@ -1191,7 +1191,7 @@ fn structural_shortcuts_do_not_repeat_and_popup_focus_is_explicit() {
                     intent
                 }
             );
-            eon_workspace_protocol::v52::check_popup_action(&snapshot, &action).unwrap();
+            eon_workspace_protocol::current::check_popup_action(&snapshot, &action).unwrap();
         }
         let action = popup_shortcut(
             KeyCode::KeyZ,
@@ -1200,7 +1200,7 @@ fn structural_shortcuts_do_not_repeat_and_popup_focus_is_explicit() {
             focused,
         )
         .unwrap();
-        eon_workspace_protocol::v52::check_popup_action(&snapshot, &action).unwrap();
+        eon_workspace_protocol::current::check_popup_action(&snapshot, &action).unwrap();
         assert!(!sends_workspace_shortcut(
             &action,
             ElementState::Pressed,
@@ -1250,7 +1250,7 @@ fn attention_inbox_binding_opens_under_every_sidebar() {
 
 #[test]
 fn attention_inbox_keeps_the_queue_filter_and_entry_across_refreshes() {
-    use eon_workspace_protocol::v52::{
+    use eon_workspace_protocol::current::{
         Attention, AttentionState, PopupGeometry, QueueEntry, WorkspaceInfo,
     };
     use orbit_protocol::session::Modifiers;
@@ -1304,9 +1304,9 @@ fn attention_inbox_keeps_the_queue_filter_and_entry_across_refreshes() {
                 pending: false,
                 selected_pane: Some(id.replace('t', "p")),
                 selected_popup: None,
-                columns: vec![eon_workspace_protocol::v52::Column {
+                columns: vec![eon_workspace_protocol::current::Column {
                     expanded: id.replace('t', "p"),
-                    panes: vec![eon_workspace_protocol::v52::Pane {
+                    panes: vec![eon_workspace_protocol::current::Pane {
                         id: id.replace('t', "p"),
                         label: id.replace('t', "p"),
                         pinned_name: None,
@@ -1347,7 +1347,7 @@ fn attention_inbox_keeps_the_queue_filter_and_entry_across_refreshes() {
             target: target.into(),
             attention: Attention {
                 state,
-                record: Some(eon_workspace_protocol::v52::AttentionRecord {
+                record: Some(eon_workspace_protocol::current::AttentionRecord {
                     kind: None,
                     progress: None,
                     app: "codex".into(),
@@ -1401,7 +1401,7 @@ fn attention_inbox_keeps_the_queue_filter_and_entry_across_refreshes() {
     assert_eq!(inbox.filter, AttentionFilter::Error);
     assert_eq!(scene(&inbox, &snapshot).attention_rows[0].target, "p2");
     let mut model = WorkspaceModel::default();
-    model.apply(eon_workspace_protocol::v52::Response::Snapshot(
+    model.apply(eon_workspace_protocol::current::Response::Snapshot(
         snapshot.clone(),
     ));
     let index = inbox.index(&snapshot).unwrap();
@@ -1409,7 +1409,7 @@ fn attention_inbox_keeps_the_queue_filter_and_entry_across_refreshes() {
     tagged.tabs[1].columns[0].panes[0].tag = Some("work".into());
     assert!(labels_only_change(&snapshot, &tagged));
     assert_eq!(
-        model.apply(eon_workspace_protocol::v52::Response::Snapshot(tagged)),
+        model.apply(eon_workspace_protocol::current::Response::Snapshot(tagged)),
         (true, false)
     );
     let mut tag_presentation = PresentationState::default();
@@ -1421,7 +1421,7 @@ fn attention_inbox_keeps_the_queue_filter_and_entry_across_refreshes() {
     assert_eq!(inbox.scroll, 17.0);
     snapshot = model.snapshot().unwrap().clone();
     snapshot.attention_queue[1].attention.record =
-        Some(eon_workspace_protocol::v52::AttentionRecord {
+        Some(eon_workspace_protocol::current::AttentionRecord {
             kind: None,
             progress: None,
             app: "codex".into(),
@@ -1433,7 +1433,7 @@ fn attention_inbox_keeps_the_queue_filter_and_entry_across_refreshes() {
             others: 0,
         });
     assert_eq!(
-        model.apply(eon_workspace_protocol::v52::Response::Snapshot(
+        model.apply(eon_workspace_protocol::current::Response::Snapshot(
             snapshot.clone()
         )),
         (false, false),
@@ -1579,8 +1579,8 @@ fn quit_key_lists_hints_and_yields_to_a_popup() {
     let files = [PopupEntry {
         id: "files".into(),
         label: "Files".into(),
-        shortcut: PopupKey::Bound(eon_workspace_protocol::v52::Shortcut {
-            modifiers: eon_workspace_protocol::v52::SUPER,
+        shortcut: PopupKey::Bound(eon_workspace_protocol::current::Shortcut {
+            modifiers: eon_workspace_protocol::current::SUPER,
             key: "KeyQ".into(),
         }),
     }];
@@ -1602,8 +1602,9 @@ fn quit_key_lists_hints_and_yields_to_a_popup() {
     let monitor = [PopupEntry {
         id: "monitor".into(),
         label: "Monitor".into(),
-        shortcut: PopupKey::Bound(eon_workspace_protocol::v52::Shortcut {
-            modifiers: eon_workspace_protocol::v52::ALT | eon_workspace_protocol::v52::SHIFT,
+        shortcut: PopupKey::Bound(eon_workspace_protocol::current::Shortcut {
+            modifiers: eon_workspace_protocol::current::ALT
+                | eon_workspace_protocol::current::SHIFT,
             key: "KeyQ".into(),
         }),
     }];
@@ -1663,7 +1664,7 @@ fn literal_shortcut_defaults_preserve_both_platforms() {
         for group in shortcut_groups_for(
             platform,
             &[],
-            eon_workspace_protocol::v52::Sidebar::Open,
+            eon_workspace_protocol::current::Sidebar::Open,
             true,
         ) {
             writeln!(actual, "[{}]", group.title).unwrap();
@@ -1675,7 +1676,7 @@ fn literal_shortcut_defaults_preserve_both_platforms() {
         let direct = eon_workspace_protocol::shortcuts::effective_keymap(
             platform,
             &[],
-            eon_workspace_protocol::v52::Sidebar::Open,
+            eon_workspace_protocol::current::Sidebar::Open,
             true,
             true,
             Default::default(),
@@ -1697,7 +1698,7 @@ fn literal_shortcut_defaults_preserve_both_platforms() {
         let venus_viewer = shortcut_groups_for(
             platform,
             &[],
-            eon_workspace_protocol::v52::Sidebar::Open,
+            eon_workspace_protocol::current::Sidebar::Open,
             true,
         );
         let venus_viewer: Vec<(&str, Vec<(&str, &str)>)> = venus_viewer
@@ -1821,7 +1822,7 @@ fn chrome_paste_reports_no_target() {
             app.input.set_modifiers(M::ALT);
             assert!(shortcut_key(&mut app, KeyCode::KeyG, Pressed, false));
             assert!(shortcut_key(&mut app, KeyCode::KeyG, Released, false));
-            let (action, ticket) = queued.try_recv().unwrap();
+            let (action, ticket, _) = queued.try_recv().unwrap();
             assert_eq!(action, Outgoing::Action(WorkspaceAction::NextAttention));
             app.apply_workspace_events(vec![
                 WorkspaceEvent::Response(WorkspaceResponse::Failure(workspace::Failure {
@@ -1865,7 +1866,7 @@ fn chrome_paste_reports_no_target() {
         assert_eq!((attempts, reads), (usize::from(!blocked), 0));
         let gained = ClientMessage::Focus(session::FocusEvent::Gained);
         assert!(sent.try_iter().eq(popup.then_some(gained)));
-        assert!(queued.try_iter().map(|(a, _)| a).eq(expected));
+        assert!(queued.try_iter().map(|(a, _, _)| a).eq(expected));
     }
 }
 
@@ -2040,7 +2041,7 @@ fn paste_while_scrolled_sends_one_unchanged_paste_per_gesture() {
 #[test]
 fn a_held_repeat_never_reaches_the_workspace_behind_a_dialog() {
     use ElementState::{Pressed, Released};
-    use eon_workspace_protocol::v52::Response;
+    use eon_workspace_protocol::current::Response;
 
     let mut app = shortcut_application();
     super::install_noop_window(&mut app);
@@ -2153,7 +2154,7 @@ fn unlocked_inbox_dispatches_detach_and_new_window() {
 
 #[test]
 fn input_lock_respects_key_ownership_and_the_focused_surface() {
-    use eon_workspace_protocol::v52::{ALT, Response, SHIFT};
+    use eon_workspace_protocol::current::{ALT, Response, SHIFT};
 
     let mut app = shortcut_application();
     let mut snapshot = super::chrome::stack_snapshot(&[&["p1"]]);
@@ -2247,7 +2248,7 @@ fn input_lock_respects_key_ownership_and_the_focused_surface() {
 
 #[test]
 fn input_lock_repeat_stays_with_toggle_when_its_modifier_releases_first() {
-    use eon_workspace_protocol::v52::{ALT, Attention, AttentionState, QueueEntry, Response};
+    use eon_workspace_protocol::current::{ALT, Attention, AttentionState, QueueEntry, Response};
 
     let mut app = shortcut_application();
     let mut snapshot = super::chrome::stack_snapshot(&[&["p1", "p2"]]);

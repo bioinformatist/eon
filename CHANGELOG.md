@@ -72,6 +72,15 @@ names the old key and its replacement.
 - Quiet grants return `unknown` on final slot read errors, status shows mismatched
   queue locks, and job log warnings name the program (eon-w3chq).
 - While Eon checks the folder for a session or tab or starts a terminal after program lookup, `eon session` and `eon session ls` keep answering from other tabs, provided the action leaves existing terminals running. Program lookup, popup replacement, `eon edit` file checks, `eon session ps-ID` and other requests can still wait. Starting a window with an absolute `--dir` limits the wait for that folder; without it, Eon can still wait for the current folder. Stop closes live terminals before reporting an unconfirmed start (eon-ww5k4).
+
+- `eon edit --json` reports only the pane it created, even when tabs switch or another pane opens while Editor replies (eon-nvsop).
+
+- Pane and tab closes recheck busy programs before stopping them, and `--yes` returns `close-changed` if the answer would now stop more work (eon-qi5nh.1).
+
+- If the other sessions end during `eon session close`, Eon asks again before quitting the window, even with the last-tab warning off (eon-8q4ym).
+- With the last-tab warning on, closing a tab or pane asks before ending the session or window even if another terminal just exited (eon-zddwo).
+- Closing or toggling a popup just before Alt+W no longer skips the last-pane question (eon-33gkr).
+- A scripted `eon popup hide` that would end the window and stop a program running in no tab now needs a yes on standard input. With `--json` it refuses and names the command to use (eon-zddwo).
 - After the last round, `eon-bench gate` removes generated corpora and Mesa shader caches from successful suites only, so failed or interrupted suites keep their inputs (eon-9hlej).
 - Paste now explains why it cannot paste when keyboard focus is on the tabs or pane bar (`eon-9ddg9`).
 - Venus now explains a refused paste while a popup is closing (`eon-11wr7`).

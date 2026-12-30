@@ -1,7 +1,7 @@
 use crate::scene::{
     Color, DrawRow, QuotaPaceHistory, Scene, ScenePreview, bar_workspace, hidden_needs_input,
 };
-use eon_workspace_protocol::v52::{
+use eon_workspace_protocol::current::{
     AttentionState, Column, Pane, Popup, Response as WorkspaceResponse, Snapshot, Tab,
 };
 use orbit_protocol::FrameReducer;
@@ -634,6 +634,7 @@ impl WorkspaceModel {
             WorkspaceResponse::Text(_)
             | WorkspaceResponse::Sent(_)
             | WorkspaceResponse::History(_)
+            | WorkspaceResponse::Edited { .. }
             | WorkspaceResponse::Editing(_) => (false, false),
         }
     }
@@ -1354,7 +1355,7 @@ pub(crate) fn bounded(mut detail: String) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use eon_workspace_protocol::v52::{
+    use eon_workspace_protocol::current::{
         self as workspace, CodexQuota, CodexQuotaState, Failure, Pane, PopupEntry, PopupKey,
         Shortcut, Tab,
     };
@@ -1543,7 +1544,7 @@ pub(crate) mod tests {
         let attachment = model
             .active_attachment()
             .map(|(endpoint, live)| (endpoint.to_vec(), live));
-        snapshot.focus = Some(eon_workspace_protocol::v52::Focus {
+        snapshot.focus = Some(eon_workspace_protocol::current::Focus {
             window_focused: Some(true),
             target: None,
         });
@@ -1599,7 +1600,7 @@ pub(crate) mod tests {
             active_build: "g1-00000000000000000000000000000001".into(),
             workspace: "s1".into(),
             active_workspace: "s1".into(),
-            workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+            workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                 id: "s1".into(),
                 persistent_id: Some(format!("ps-{:048x}", 1)),
                 registration_error: None,
@@ -1617,7 +1618,7 @@ pub(crate) mod tests {
                     id: "t1".into(),
                     directory: b"/tmp/eon".to_vec(),
                     selected_pane: Some("pane-1".into()),
-                    columns: vec![eon_workspace_protocol::v52::Column {
+                    columns: vec![eon_workspace_protocol::current::Column {
                         panes: vec![Pane {
                             label: "pane-1".into(),
                             pinned_name: None,
@@ -1639,7 +1640,7 @@ pub(crate) mod tests {
                     id: "t2".into(),
                     directory: b"/tmp/nova".to_vec(),
                     selected_pane: Some("pane-2".into()),
-                    columns: vec![eon_workspace_protocol::v52::Column {
+                    columns: vec![eon_workspace_protocol::current::Column {
                         panes: vec![Pane {
                             label: "pane-2".into(),
                             pinned_name: None,
@@ -1655,7 +1656,7 @@ pub(crate) mod tests {
                     attention_rollup: None,
                 },
             ],
-            geometry: eon_workspace_protocol::v52::PopupGeometry {
+            geometry: eon_workspace_protocol::current::PopupGeometry {
                 side_margin: 8.0,
                 vertical_margin: 4.0,
             },
@@ -2229,7 +2230,7 @@ pub(crate) mod tests {
             active_build: "g1-00000000000000000000000000000001".into(),
             workspace: "s1".into(),
             active_workspace: "s1".into(),
-            workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+            workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                 id: "s1".into(),
                 persistent_id: Some(format!("ps-{:048x}", 1)),
                 registration_error: None,
@@ -2270,7 +2271,7 @@ pub(crate) mod tests {
             claude_quota_failure: None,
             running: None,
             busy: None,
-            sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+            sidebar: eon_workspace_protocol::current::Sidebar::Open,
             attention_queue: Vec::new(),
         };
         let wire =
@@ -2325,7 +2326,7 @@ pub(crate) mod tests {
             active_build: "g1-00000000000000000000000000000001".into(),
             workspace: "s1".into(),
             active_workspace: "s1".into(),
-            workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+            workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                 id: "s1".into(),
                 persistent_id: Some(format!("ps-{:048x}", 1)),
                 registration_error: None,
@@ -2362,7 +2363,7 @@ pub(crate) mod tests {
             claude_quota_failure: None,
             running: None,
             busy: None,
-            sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+            sidebar: eon_workspace_protocol::current::Sidebar::Open,
             attention_queue: Vec::new(),
         };
         let mut model = WorkspaceModel::default();
@@ -2396,7 +2397,7 @@ pub(crate) mod tests {
 mod google_quota_tests {
     use super::*;
     use crate::scene::tests::bar::google_snapshot;
-    use eon_workspace_protocol::v52 as workspace;
+    use eon_workspace_protocol::current as workspace;
 
     #[test]
     fn google_only_refresh_preserves_workspace_structure_and_notice() {

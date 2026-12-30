@@ -1658,7 +1658,7 @@ mod tests {
             FontSettings, FontSetup, HOSTED_LOOK, HostedLook, PresentOutcome, Renderer,
         };
         use crate::{WorkspaceFocus, WorkspaceScene};
-        use eon_workspace_protocol::v52::{
+        use eon_workspace_protocol::current::{
             ALT, Column, Pane, Popup, PopupEntry, PopupGeometry, PopupKey, Shortcut, Sidebar,
             Snapshot, Tab, WorkspaceInfo,
         };

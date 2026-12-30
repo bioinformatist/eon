@@ -15,7 +15,7 @@ use super::{
     running::window_label,
     windows::{canonical_window_id, stop_command},
 };
-use eon_workspace_protocol::v52::WindowEntry;
+use eon_workspace_protocol::current::WindowEntry;
 use std::sync::mpsc;
 
 /// Dropping the supervisor's request wakes the command worker even if it
@@ -2556,7 +2556,7 @@ mod tests {
             generation: "g1-0123456789abcdef0123456789abcdef".into(),
             started_at: None,
             live_terminals: Some(terminals),
-            state: eon_workspace_protocol::v52::WindowState::Live,
+            state: eon_workspace_protocol::current::WindowState::Live,
         })
     }
 

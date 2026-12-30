@@ -1605,14 +1605,14 @@ line points agents to `eon --skill`.
 | `eon session close SESSION [--json]` | Stop every terminal of SESSION and remove it, asking first without `--json`; closing the last session quits the window |
 | `eon tab create [--json]` | Create a distinct pending tab on quick search, even while another tab waits for its directory. The JSON reply names the new tab in `created` as `{"tab": "tN", "pane": null}`: it has no pane until its directory is picked, and the pick's reply (`tab directory`, or `popup hide` of its quick search) does not name that pane |
 | `eon tab create [--json] [--no-focus] --dir DIR [-- COMMAND [ARGS...]]` | Create a tab at DIR without quick search, optionally running an exact command from a calling terminal; `--no-focus` preserves the active tab, selection and popup. The JSON reply names the new tab and its pane in `created`, as `{"tab": "tN", "pane": "pN"}` |
-| `eon tab close TAB [--yes] [--json]` | Close any tab of the addressed session without changing the active tab, selection or shown popup; busy closes ask first, as described after this table. The final tab quits the window, or closes the session while others remain, asking first from a terminal |
+| `eon tab close TAB [--yes] [--json]` | Close any tab of the addressed session without changing the active tab, selection or shown popup; busy closes ask first, as described after this table. The final tab quits the window, or closes the session while others remain, asking first from a terminal. After `close-changed`, nothing stopped and a rerun is safe |
 | `eon tab directory TAB [--json] -- DIRECTORY` | Set a tab's directory for future terminals; on a pending tab, use DIRECTORY as quick search would: start its first terminal there and hide its Files |
 | `eon tab switch TAB [--json]` | Make tab TAB active in the addressed session and restore its selection. Selecting the active tab preserves its shown popup. From an Eon terminal in a hidden session, the session stays hidden. Desktop focus stays where it is. A TAB that is no longer live exits 3 (`unknown-tab`) |
 | `eon tab move left\|right [--json]` | Move the active tab, or the calling terminal's tab, one position. If that tab is still waiting for a directory, the command exits 1 (`choose-directory-first`). |
 | `eon pane create [--json] [--no-focus] [--tab TAB]` | Create a pane in the active tab's selected column, or in the calling pane's column; with `--no-focus`, the tab's selected pane and any shown popup stay as they are. With `--tab TAB`, the pane goes to tab TAB of the same session instead, and the active tab stays as it is. The JSON reply names the new pane and its tab in `created`, as `{"tab": "tN", "pane": "pN"}` |
 | `eon pane create [--json] [--no-focus] [--tab TAB] -- COMMAND...` | From an Eon terminal, run COMMAND exactly as given (no shell) in a new pane of the caller's column, or of tab TAB, at that tab's directory, with `--no-focus` and `created` as above; refused with exit 1 outside an Eon terminal |
 | `eon edit [--json] -- FILE` | Open FILE in the configured editor: packaged Helix and selected Neovim use the tab's Editor popup by default, retaining loaded buffers and unsaved edits (Neovim works without Helix too); `[editor] open_in = "pane"`, other editors, directories, disabled Editor and an existing Editor without Eon's listener use a new pane placed as `pane create` places it. JSON reports a new pane in `created`. Find Editor in the target tab's `popups` |
-| `eon pane close PANE [--yes] [--json]` | Close a named pane in the addressed session. Busy closes ask first. Closing a background pane leaves the active tab, selection and shown popup alone. When the last pane closes, the tab closes if its remaining popups are idle, or shows its most recently shown busy popup. Closing the final tab this way quits the window or closes its session while others remain |
+| `eon pane close PANE [--yes] [--json]` | Close a named pane in the addressed session. Busy closes ask first. Closing a background pane leaves the active tab, selection and shown popup alone. When the last pane closes, the tab closes if its remaining popups are idle, or shows its most recently shown busy popup. Closing the final tab this way quits the window or closes its session while others remain. After `close-changed`, nothing stopped and a rerun is safe |
 | `eon column close PANE --yes [--json]` | Close the column (Stack) holding PANE. Without `--yes`, list every terminal it would stop and fail `not-confirmed` (exit 1); never reads stdin. A changed scope fails `close-changed` (exit 1) and stops nothing |
 | `eon pane move up\|down [--json]` | Move the selected pane, or the calling pane, one position within its column |
 | `eon pane move left\|right [--json]` | Move the selected pane, or the calling pane, into the neighbouring column, as Ctrl+Alt+H/L does |
@@ -1622,7 +1622,7 @@ line points agents to `eon --skill`.
 | `eon pane send TARGET [--enter] [--if-agent] [--force] [--stdin] [--json] [-- TEXT]` | Paste TEXT, or standard input with `--stdin`, into pane or popup TARGET in any session of the window, then with `--enter` press Enter; see [Sending to a terminal](#sending-to-a-terminal) |
 | `eon pane send TARGET --key KEY [--key KEY ...] [--if-agent] [--force] [--json]` | Press up to 64 named keys in order, such as `shift+left`, `escape` or `ctrl+c`; see [Sending keys](#sending-keys) |
 | `eon popup show ENTRY [--tab TAB] [--json]` | Start an enabled catalog entry only when its tab has no instance; --tab may name a background tab, and omission uses the addressed session's active tab; active tab and shown session stay as they are |
-| `eon popup hide POPUP [--json]` | Hide popup `uN` of the session as its window's dismissal would: a keep-alive popup keeps running, a transient one stops, and a pending tab's Files starts the tab's first terminal at its starting directory |
+| `eon popup hide POPUP [--json]` | Hide popup `uN` of the session as its window's dismissal would: a keep-alive popup keeps running, a transient one stops, and a pending tab's Files starts the tab's first terminal at its starting directory. If the hide would end the window and stop a run in no tab, it asks first. With `--json`, or without a yes on standard input, it stops nothing and fails `not-confirmed` (exit 1), naming the `eon tab close TAB --yes` that does it |
 | `eon files reveal PATH [--tab TAB] [--json]` | Select Files in the caller's tab, or the addressed session's active tab without a caller. `--tab` targets any tab in that session |
 | `eon sidebar show\|hide\|toggle [--json]` | Show, hide or toggle the window's agent sidebar, as Alt+Shift+H and the sidebar's Hide button do, and print the session, whose `sidebar` reads `open`, `closed` or `off`. `show` and `hide` set the state directly in Runtime, so repeating either changes nothing; the command or keypress that ran last determines visibility. With `[sidebar] enabled = false`, `hide` succeeds and `show` and `toggle` fail `unavailable` (exit 1) |
 | `eon focus PANE\|POPUP\|left\|right\|up\|down [--json]` | Focus a pane or exact existing popup `uN`, selecting its tab, or traverse the session; switch tabs with `eon tab switch` |
@@ -1940,8 +1940,13 @@ confirms, and anything else exits 1 with `not-confirmed`. `--json` never asks an
 reads standard input: it refuses a busy close with `not-confirmed` (exit 1)
 unless `--yes` confirms that one close, for example
 `eon tab close t3 --yes --json`. Busy terminals in other tabs do not count.
-The check uses the latest inspection; Eon checks the target again before
-stopping it, but not whether it became busy since.
+Eon checks busy work and the consequence together when it handles the close.
+It uses the last busy state it saw, so a command started just before the
+close can end without a question.
+If another program would be stopped or the close would end more than you
+approved, Eon asks again. With `--yes` it returns `close-changed` (exit 1).
+Nothing stopped, so a rerun is safe after checking the new scope. A program
+that ended on its own does not invalidate your answer.
 
 A busy close of the final tab or its last pane names the window or session
 consequence, whatever `warning_close_last_tab` says. With popups remaining,

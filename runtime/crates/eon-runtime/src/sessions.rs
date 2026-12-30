@@ -9,7 +9,7 @@ use super::{
         validate_private_directory,
     },
 };
-use eon_workspace_protocol::v52::{
+use eon_workspace_protocol::current::{
     Failure, MAX_APP_BYTES, MAX_HISTORY_TEXT_BYTES, MAX_NAME_BYTES, MAX_OTHER_RECORDS,
     MAX_PASTE_BYTES, MAX_SESSIONS, MAX_STATUS_MESSAGE_BYTES, MAX_TERMINAL_METADATA_BYTES,
     MAX_TERMINAL_TEXT_BYTES, MAX_TITLE_BYTES,
@@ -2401,8 +2401,8 @@ pub(super) fn validate_carried_lease(
 }
 
 impl RunningSession {
-    pub(super) fn inventory(&self) -> eon_workspace_protocol::v52::TerminalInventory {
-        eon_workspace_protocol::v52::TerminalInventory {
+    pub(super) fn inventory(&self) -> eon_workspace_protocol::current::TerminalInventory {
+        eon_workspace_protocol::current::TerminalInventory {
             terminal: self.id.clone(),
             run: self.identity.run_id.clone(),
             origin_build: self.origin_build.clone(),
@@ -2436,6 +2436,10 @@ impl RunningSession {
     /// A tracked terminal that was sent Stop is one whose Stop failed.
     pub(super) fn stop_failed(&self) -> bool {
         self.stop_sent && !self.is_finished()
+    }
+
+    pub(super) fn reap_pending(&self) -> bool {
+        matches!(self.reap, Reap::Pending(_))
     }
 
     pub(super) fn record_reap_failure(&mut self) -> bool {
@@ -3459,7 +3463,13 @@ fn probe_end(session: &mut RunningSession, mut wait: Duration) -> Result<Option<
                 // A failed local reader says nothing of Orbit: the lease's own EOF
                 // does, without waiting.
                 ReplyProgress::Complete | ReplyProgress::DrainerFailed => {
-                    match session.lease.read(&mut [0; management::MAX_MESSAGE_BYTES]) {
+                    // A signal can queue one Stopped frame immediately before EOF.
+                    let mut bytes = [0; management::MAX_MESSAGE_BYTES];
+                    let mut read = session.lease.read(&mut bytes);
+                    if matches!(read, Ok(1..)) {
+                        read = session.lease.read(&mut bytes);
+                    }
+                    match read {
                         Ok(1..) => return Ok(None),
                         Err(e) if matches!(e.kind(), WouldBlock | Interrupted) => return Ok(None),
                         Ok(0) | Err(_) => {}
@@ -3491,6 +3501,8 @@ pub(super) fn session_finished_at(
         Err(WaitError::Pending(error)) => match session.reap {
             Reap::Idle | Reap::Startup(_) => {
                 session.reap = Reap::Pending(now + SESSION_CLEANUP_TIMEOUT);
+                #[cfg(test)]
+                drop(tests::REAP_GATE.take());
                 Ok(None)
             }
             Reap::Pending(deadline) if now < deadline => Ok(None),
@@ -3753,6 +3765,7 @@ pub(crate) mod tests {
     };
 
     thread_local! {
+        pub(super) static REAP_GATE: std::cell::Cell<Option<std::process::ChildStdin>> = const { std::cell::Cell::new(None) };
         static WAIT_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = Default::default();
         pub(crate) static UNREADABLE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         pub(crate) static ON_OBSERVE: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
@@ -5308,6 +5321,25 @@ pub(crate) mod tests {
         number: usize,
         reason: TerminationReason,
     ) -> (RunningSession, UnixStream, Tombstone) {
+        tombstoned_host(root, number, reason, None)
+    }
+
+    pub(crate) fn tombstoned_host(
+        root: &Path,
+        number: usize,
+        reason: TerminationReason,
+        mut child: Option<Child>,
+    ) -> (RunningSession, UnixStream, Tombstone) {
+        let (process_id, process_start) = if let Some(host) = &mut child {
+            // Release the host only after Runtime observed its unfinished reap.
+            REAP_GATE.set(Some(host.stdin.take().unwrap()));
+            (
+                host.id(),
+                crate::platform::process(host.id()).unwrap().unwrap().start,
+            )
+        } else {
+            (std::process::id(), 1)
+        };
         let endpoint = crate::workspace::terminal_endpoint(root, number);
         let identity = LiveIdentity {
             session_id: format!("terminal-{number}"),
@@ -5315,8 +5347,8 @@ pub(crate) mod tests {
             component_generation: "g1-00000000000000000000000000000001".into(),
             record_generation: management::RECORD_GENERATION,
             management_generation: management::VERSION,
-            process_id: std::process::id(),
-            process_start: 1,
+            process_id,
+            process_start,
             uid: super::effective_uid(),
             presentation: EndpointIdentity {
                 path: endpoint.as_os_str().as_bytes().to_vec(),
@@ -5376,7 +5408,7 @@ pub(crate) mod tests {
             stop_sent: false,
             reap: super::Reap::Idle,
             default_shell: false,
-            child: None,
+            child,
             finished: None,
         };
         (session, peer, tombstone)
@@ -7471,16 +7503,17 @@ pub(crate) mod tests {
         let (mut session, peer, tombstone) =
             tombstoned_session(&root, 1, TerminationReason::NaturalExit);
         let key = || LeaseInput::key(orbs::PhysicalKey::ARROW_LEFT, orbs::Modifiers::SHIFT);
-        let expect = |failure: eon_workspace_protocol::v52::Failure, code, detail, uncertain| {
-            assert_eq!(failure.code, code, "{failure:?}");
-            assert!(failure.detail.ends_with(detail), "{failure:?}");
-            assert_eq!(
-                super::delivery_uncertain(&failure),
-                uncertain,
-                "{failure:?}"
-            );
-            assert!(!failure.detail.contains("has ended"), "{failure:?}");
-        };
+        let expect =
+            |failure: eon_workspace_protocol::current::Failure, code, detail, uncertain| {
+                assert_eq!(failure.code, code, "{failure:?}");
+                assert!(failure.detail.ends_with(detail), "{failure:?}");
+                assert_eq!(
+                    super::delivery_uncertain(&failure),
+                    uncertain,
+                    "{failure:?}"
+                );
+                assert!(!failure.detail.contains("has ended"), "{failure:?}");
+            };
         let lease_closed = "Orbit closed the management lease for terminal terminal-1 ";
         for (reply, code, detail, uncertain) in [
             (
@@ -8346,7 +8379,7 @@ pub(crate) mod tests {
     #[test]
     fn recovery_refuses_more_than_256_live_runs_before_leasing() {
         use crate::workspace::{Session, WorkspaceSet, tests::catalog};
-        use eon_workspace_protocol::v52::{MAX_SESSIONS, Response, encode_response};
+        use eon_workspace_protocol::current::{MAX_SESSIONS, Response, encode_response};
 
         // 257 listeners plus 256 leased socket pairs need ~770 FDs; macOS defaults to 256.
         let mut limit = getrlimit(Resource::Nofile);

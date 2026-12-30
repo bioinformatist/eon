@@ -5,7 +5,7 @@ use crate::Result;
 use crate::{
     CellMetrics, EonBar, SceneRect, ShortcutHintsScene, WorkspaceScene, workspace_column_width,
 };
-use eon_workspace_protocol::v52::MAX_COLUMNS;
+use eon_workspace_protocol::current::MAX_COLUMNS;
 use orbit_protocol::{MAX_CELLS, session::SurfaceSize};
 use winit::dpi::PhysicalSize;
 
@@ -28,7 +28,7 @@ pub(super) fn initial_window_size(
     rows: Option<u16>,
     metrics: CellMetrics,
     scale: f64,
-    snapshot: Option<&eon_workspace_protocol::v52::Snapshot>,
+    snapshot: Option<&eon_workspace_protocol::current::Snapshot>,
 ) -> Result<PhysicalSize<u32>> {
     let (horizontal, vertical) = snapshot.map_or((0.0, 0.0), |snapshot| {
         WorkspaceScene::initial_overhead(snapshot, metrics)
@@ -212,7 +212,7 @@ mod tests {
     use super::super::tests::show_test_popup;
     use super::super::*;
     use super::*;
-    use eon_workspace_protocol::v52::{Column, Pane, Sidebar, Snapshot, Tab};
+    use eon_workspace_protocol::current::{Column, Pane, Sidebar, Snapshot, Tab};
 
     fn startup_snapshot() -> Snapshot {
         Snapshot {
@@ -225,7 +225,7 @@ mod tests {
             active_build: "g1-00000000000000000000000000000001".into(),
             workspace: "s1".into(),
             active_workspace: "s1".into(),
-            workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+            workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                 id: "s1".into(),
                 persistent_id: Some(format!("ps-{:048x}", 1)),
                 registration_error: None,
@@ -235,7 +235,7 @@ mod tests {
                 recency: 0,
             }],
             active_tab: "t1".into(),
-            geometry: eon_workspace_protocol::v52::PopupGeometry {
+            geometry: eon_workspace_protocol::current::PopupGeometry {
                 side_margin: 8.0,
                 vertical_margin: 4.0,
             },
@@ -247,7 +247,7 @@ mod tests {
                 id: "t1".into(),
                 directory: b"/tmp".to_vec(),
                 selected_pane: Some("p1".into()),
-                columns: vec![eon_workspace_protocol::v52::Column {
+                columns: vec![eon_workspace_protocol::current::Column {
                     panes: (1..=3)
                         .map(|i| Pane {
                             label: format!("p{i}"),
@@ -272,7 +272,7 @@ mod tests {
             claude_quota_failure: None,
             running: None,
             busy: None,
-            sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+            sidebar: eon_workspace_protocol::current::Sidebar::Open,
             attention_queue: Vec::new(),
         }
     }
@@ -408,7 +408,7 @@ mod tests {
         show_test_popup(&mut snapshot);
         snapshot.tabs[0]
             .columns
-            .push(eon_workspace_protocol::v52::Column {
+            .push(eon_workspace_protocol::current::Column {
                 panes: vec![Pane {
                     label: "p4".into(),
                     pinned_name: None,

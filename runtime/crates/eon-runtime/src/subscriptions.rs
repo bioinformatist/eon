@@ -1,11 +1,11 @@
 //! EON-C39 event subscriptions: each subscriber's connection, its bounded
-//! nonblocking writer and the EONW v52 messages it reads.
+//! nonblocking writer and the current EONW messages it reads.
 
 use super::events::{
     ColumnOrder, Event, Events, Filter, FilterSpec, Kind, PaneChange, PopupChange, Projection,
     QueueItem, SnapshotState, TabChange, WorkspaceChange, WorkspaceItem,
 };
-use eon_workspace_protocol::v52::{
+use eon_workspace_protocol::current::{
     self as eonw, Change, End, EventKind, Failure, Gap, GapReason, Resume, Subscribed,
     SubscriptionMessage, Tabs, WindowSnapshot, WorkspaceEntry, WorkspaceInfo,
     encode_subscription_message,
@@ -536,7 +536,7 @@ fn filter_spec(filter: &eonw::Filter) -> FilterSpec {
     }
 }
 
-/// A subscription snapshot as EONW v52 carries it: the head's snapshot and
+/// A subscription snapshot as current EONW carries it: the head's snapshot and
 /// one `TABS` message per workspace with admitted tabs.
 fn window_snapshot(state: &SnapshotState) -> (WindowSnapshot, Vec<Tabs>) {
     let tabs: Vec<_> = state
@@ -589,7 +589,7 @@ fn column_order(column: &ColumnOrder) -> eonw::ColumnOrder {
     }
 }
 
-/// An event as EONW v52 carries it; the filter-only `hidden` and queue
+/// An event as current EONW carries it; the filter-only `hidden` and queue
 /// `previous` stay behind.
 fn event_message(seq: u64, event: &Event) -> SubscriptionMessage {
     let change = match event {
@@ -669,7 +669,7 @@ fn event_message(seq: u64, event: &Event) -> SubscriptionMessage {
 pub(crate) mod tests {
     use super::*;
     use crate::events::tests::{attention, base, pane_mut, tab_mut};
-    use eon_workspace_protocol::v52::{
+    use eon_workspace_protocol::current::{
         AttentionState as State, HEADER_BYTES, declared_message_len, decode_subscription_message,
     };
     use std::cell::Cell;

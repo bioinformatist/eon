@@ -1012,7 +1012,7 @@ fn update_keeps_exact_resources_and_reaps_the_exiting_host() {
 }
 
 fn update_exact_resources(parent: Option<&str>) {
-    use eon_workspace_protocol::v52::{
+    use eon_workspace_protocol::current::{
         Action, HEADER_BYTES, Request, Response, SubscriptionMessage, WorkspaceAction,
         declared_message_len, decode_response, decode_subscription_message, encode_request,
     };
@@ -1114,11 +1114,12 @@ fn update_exact_resources(parent: Option<&str>) {
     );
     assert!(fixture.root.join("verified-child").exists());
     assert!(NamespaceLock::try_acquire(namespace).unwrap().is_some());
-    // The updated window answers EONW v52 under the typed ID a fresh start
+    // The updated window answers current EONW under the typed ID a fresh start
     // gives it (EON-C23); its notices and Stop hints read the same ID.
     let expected = parent.map(|_| "w-abcdef01");
     let control = |action| {
         let request = Request {
+            consent: None,
             id: "typed".into(),
             caller: None,
             action,
@@ -1492,7 +1493,7 @@ fn update_cannot_audit_while_an_observer_is_between_socket_and_cloexec() {
 /// another EONW before dispatch. The Stop after it is the window's one Stop.
 #[test]
 fn update_drains_a_held_lease_and_leaves_queued_clients_to_their_owner() {
-    use eon_workspace_protocol::v52::{
+    use eon_workspace_protocol::current::{
         Action, Request, Response, VERSION, WorkspaceAction, decode_response, encode_request,
     };
     use rustix::process::{Pid, Signal, kill_process};
@@ -1508,6 +1509,7 @@ fn update_drains_a_held_lease_and_leaves_queued_clients_to_their_owner() {
     let host = fixture.live_host(1);
     let action = |id: &str, action| {
         encode_request(&Request {
+            consent: None,
             id: id.into(),
             caller: None,
             action: Action::Workspace(action),
@@ -1528,7 +1530,7 @@ fn update_drains_a_held_lease_and_leaves_queued_clients_to_their_owner() {
         Response::Snapshot(snapshot) => snapshot,
         other => panic!("{other:?}\n{}", fixture.transcript()),
     };
-    let names = |snapshot: &eon_workspace_protocol::v52::Snapshot| {
+    let names = |snapshot: &eon_workspace_protocol::current::Snapshot| {
         snapshot
             .workspaces
             .iter()
@@ -1619,7 +1621,7 @@ fn write_unknown_setting_config(root: &Path) -> String {
 
 #[test]
 fn update_handoff_prints_each_configuration_warning_once() {
-    use eon_workspace_protocol::v52::{
+    use eon_workspace_protocol::current::{
         Action, Request, Response, WorkspaceAction, decode_response, encode_request,
     };
     let mut fixture = Fixture::start(None, false, false);
@@ -1645,6 +1647,7 @@ fn update_handoff_prints_each_configuration_warning_once() {
     };
     assert_once("after handoff", fixture.transcript());
     let reread = encode_request(&Request {
+        consent: None,
         id: "reread".into(),
         caller: None,
         action: Action::Workspace(WorkspaceAction::SetTabDirectory {

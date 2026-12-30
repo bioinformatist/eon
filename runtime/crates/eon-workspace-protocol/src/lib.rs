@@ -3,12 +3,12 @@
 //! the little-endian version) no revision changes.
 #![forbid(unsafe_code)]
 
+pub mod current;
 pub mod ids;
 pub mod launch;
 pub mod shortcuts;
 pub mod stop;
 pub mod update;
-pub mod v52;
 
 use std::time::Duration;
 

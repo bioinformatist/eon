@@ -874,6 +874,7 @@ fn dispatch(
     action: Action,
 ) -> crate::control::ControlResponse {
     let request = crate::supervisor::Request {
+        consent: None,
         id: id.into(),
         caller: None,
         action,
@@ -892,7 +893,7 @@ fn dispatch(
 }
 
 #[cfg(target_os = "linux")]
-fn snapshot(state: &SupervisorState) -> eon_workspace_protocol::v52::Snapshot {
+fn snapshot(state: &SupervisorState) -> eon_workspace_protocol::current::Snapshot {
     state.workspaces.as_ref().unwrap().snapshot()
 }
 
@@ -977,7 +978,7 @@ fn pending_picker_export(
 ) -> (
     Hosts,
     PathBuf,
-    eon_workspace_protocol::v52::PopupTarget,
+    eon_workspace_protocol::current::PopupTarget,
     Exported,
     Lifetime,
 ) {
@@ -999,7 +1000,7 @@ fn pending_picker_export(
         .into_iter()
         .find(|t| t.pending)
         .unwrap();
-    let pick = eon_workspace_protocol::v52::PopupTarget {
+    let pick = eon_workspace_protocol::current::PopupTarget {
         tab: tab.id,
         instance: tab.popups[0].id.clone(),
     };

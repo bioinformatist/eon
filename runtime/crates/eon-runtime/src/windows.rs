@@ -21,7 +21,7 @@ use super::{
         validate_initial_directory,
     },
 };
-use eon_workspace_protocol::v52::Failure;
+use eon_workspace_protocol::current::Failure;
 use std::{
     collections::hash_map::RandomState,
     env,
@@ -1150,7 +1150,7 @@ pub(super) fn reload_window(
     arguments: &[OsString],
 ) -> Result<i32, Error> {
     use super::control::{ControlResponse, EndpointFailureKind, send_action};
-    use eon_workspace_protocol::v52::{Action, LifecycleResponse, WorkspaceAction};
+    use eon_workspace_protocol::current::{Action, LifecycleResponse, WorkspaceAction};
     let target = WorkspaceTarget {
         window: Some(window_id_argument(argument)?.into()),
         command: arguments.to_vec(),
@@ -1714,7 +1714,7 @@ mod tests {
 
     fn discovery_peer(root: &super::Path, id: &str, case: &'static str) -> impl FnOnce() + use<> {
         use crate::generation::tests::{bind_private_socket, fixture_runtime_reply};
-        use eon_workspace_protocol::v52::*;
+        use eon_workspace_protocol::current::*;
         use std::io::{ErrorKind::*, Read, Write};
         use std::sync::mpsc::RecvTimeoutError::Disconnected;
         use std::{os::unix::net::UnixStream, sync::mpsc, time::Duration};
@@ -1893,7 +1893,7 @@ mod tests {
         let selected = result.unwrap();
         assert_eq!(selected.generation, OWNER);
         if case == "exact" {
-            use eon_workspace_protocol::v52::Action;
+            use eon_workspace_protocol::current::Action;
             crate::control::send_action(&selected.socket, Action::CreateColumn).unwrap();
         }
     }

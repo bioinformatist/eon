@@ -1,5 +1,5 @@
 use eon_test_support::{poll_until, wait_unix_connect};
-use eon_workspace_protocol::v52::{
+use eon_workspace_protocol::current::{
     Action as ProtocolAction, AttentionState, Availability, CTRL, Change, Direction, End, Ended,
     EventKind, Failure as ProtocolFailure, Filter, HEADER_BYTES, InvokeIntent, LifecycleResponse,
     MAX_SESSIONS, Pane, Popup, PopupTarget, Request, Response, Runtime, SHIFT, Screen, SendTarget,
@@ -946,7 +946,7 @@ fn json_errors_follow_the_commands_option_slots() {
     let binary = Path::new(env!("CARGO_BIN_EXE_eon"));
     let oversized = format!(
         "/{}",
-        "x".repeat(eon_workspace_protocol::v52::MAX_DIRECTORY_BYTES)
+        "x".repeat(eon_workspace_protocol::current::MAX_DIRECTORY_BYTES)
     );
     for (arguments, error) in [
         (
@@ -4659,15 +4659,35 @@ fn protocol_action_from(
     caller: Option<&str>,
     action: ProtocolAction,
 ) -> Response {
-    let request = encode_request(&Request {
-        id: id.into(),
-        caller: caller.map(str::to_owned),
-        action,
-    })
-    .unwrap();
+    exchange(
+        socket,
+        &Request {
+            consent: None,
+            id: id.into(),
+            caller: caller.map(str::to_owned),
+            action,
+        },
+    )
+}
+
+fn approve_close(socket: &Path, id: &str, action: ProtocolAction) -> Response {
+    let response = protocol_action(socket, id, action.clone());
+    if let Response::Confirm(scope) = &response {
+        let request = Request {
+            id: format!("{id}-yes"),
+            caller: None,
+            action,
+            consent: Some(Box::new(scope.consent().unwrap())),
+        };
+        return exchange(socket, &request);
+    }
+    response
+}
+
+fn exchange(socket: &Path, request: &Request) -> Response {
     let mut stream = UnixStream::connect(socket).unwrap();
-    stream.write_all(&request).unwrap();
-    decode_response(&read_protocol_message(&mut stream, id)).unwrap()
+    stream.write_all(&encode_request(request).unwrap()).unwrap();
+    decode_response(&read_protocol_message(&mut stream, &request.id)).unwrap()
 }
 
 fn read_protocol_message(stream: &mut UnixStream, id: &str) -> Vec<u8> {
@@ -4711,6 +4731,7 @@ fn poll_control(socket: &Path, action: Action, remaining: Duration) -> std::io::
     let sequence = NEXT_INSPECT.fetch_add(1, Ordering::Relaxed);
     stream.write_all(
         &encode_request(&Request {
+            consent: None,
             id: format!("fixture-inspect-{sequence}"),
             caller: None,
             action: ProtocolAction::Workspace(action),
@@ -4877,6 +4898,7 @@ fn send_request(
     stream
         .write_all(
             &encode_request(&Request {
+                consent: None,
                 id: id.into(),
                 caller: caller.map(str::to_owned),
                 action,
@@ -5026,6 +5048,19 @@ fn held_requests_run_in_order_after_a_start() {
     for (id, stream) in &mut held {
         match decode_response(&read_protocol_message(stream, id)).unwrap() {
             Response::Snapshot(_) => {}
+            Response::Confirm(scope) if *id == "close-created" => {
+                assert_eq!(scope.pane.as_deref(), Some("p2"));
+                let request = Request {
+                    id: "close-confirmed".into(),
+                    caller: None,
+                    action: ProtocolAction::ClosePane { pane: "p2".into() },
+                    consent: scope.consent().map(Box::new),
+                };
+                assert!(matches!(
+                    exchange(&control, &request),
+                    Response::Snapshot(_)
+                ));
+            }
             response => panic!("{id}: {response:?}"),
         }
     }
@@ -5688,7 +5723,7 @@ fn closing_a_pending_pair_dismisses_it_and_starts_the_first_pane() {
     fs::write(&window.fail_stop_once, "terminal-2").unwrap();
     assert!(window.eon(&["tab", "switch", "t1"]).status.success());
     assert!(matches!(
-        workspace_action(&control, "close-t1-partial", Action::CloseTab { tab: "t1".into() }),
+        approve_close(&control, "close-t1-partial", ProtocolAction::Workspace(Action::CloseTab { tab: "t1".into() })),
         Response::Failure(failure)
             if failure.code == "tab-close-failed" && failure.detail.contains("injected stop failure")
     ));
@@ -9302,6 +9337,7 @@ fn events_cli_streams_resumes_interrupts_and_exits_on_closed_stdout() {
 /// Connects and subscribes to every event of the window behind `socket`.
 fn subscription(socket: &Path, id: &str) -> UnixStream {
     let request = encode_request(&Request {
+        consent: None,
         id: id.into(),
         caller: None,
         action: ProtocolAction::Subscribe {
@@ -11268,7 +11304,7 @@ fn workspace_requests_project_callers_and_close_only_the_target_workspace() {
         &control,
         "switch",
         Action::SwitchWorkspace {
-            workspace: eon_workspace_protocol::v52::WorkspaceTarget::Name("original".into()),
+            workspace: eon_workspace_protocol::current::WorkspaceTarget::Name("original".into()),
         },
     ));
     assert_eq!(switched.workspace, "s1");
@@ -11278,7 +11314,9 @@ fn workspace_requests_project_callers_and_close_only_the_target_workspace() {
                 &control,
                 "same",
                 Action::SwitchWorkspace {
-                    workspace: eon_workspace_protocol::v52::WorkspaceTarget::LocalId("s1".into())
+                    workspace: eon_workspace_protocol::current::WorkspaceTarget::LocalId(
+                        "s1".into()
+                    )
                 }
             ))
             .tabs
@@ -11289,7 +11327,7 @@ fn workspace_requests_project_callers_and_close_only_the_target_workspace() {
         &control,
         "back",
         Action::SwitchWorkspace {
-            workspace: eon_workspace_protocol::v52::WorkspaceTarget::LocalId("s2".into()),
+            workspace: eon_workspace_protocol::current::WorkspaceTarget::LocalId("s2".into()),
         },
     ));
     let inspected = snapshot(protocol_action_from(
@@ -11304,7 +11342,7 @@ fn workspace_requests_project_callers_and_close_only_the_target_workspace() {
     // The first confirmed stop is pruned; the failing terminal and workspace remain.
     fs::write(&fail, "terminal-2").unwrap();
     assert!(
-        matches!(workspace_action(&control, "close-fails", Action::CloseWorkspace { workspace: eon_workspace_protocol::v52::WorkspaceTarget::LocalId("s1".into()) }), Response::Failure(error) if error.code == "session-close-failed" && error.detail.contains("injected stop failure"))
+        matches!(workspace_action(&control, "close-fails", Action::CloseWorkspace { workspace: eon_workspace_protocol::current::WorkspaceTarget::LocalId("s1".into()) }), Response::Failure(error) if error.code == "session-close-failed" && error.detail.contains("injected stop failure"))
     );
     let remaining = snapshot(protocol_action_from(
         &control,
@@ -11322,14 +11360,14 @@ fn workspace_requests_project_callers_and_close_only_the_target_workspace() {
     );
     assert_eq!(remaining.active_workspace, "s2");
     assert!(
-        matches!(workspace_action(&control, "close-fails", Action::CloseWorkspace { workspace: eon_workspace_protocol::v52::WorkspaceTarget::LocalId("s1".into()) }), Response::Failure(error) if error.code == "duplicate-request")
+        matches!(workspace_action(&control, "close-fails", Action::CloseWorkspace { workspace: eon_workspace_protocol::current::WorkspaceTarget::LocalId("s1".into()) }), Response::Failure(error) if error.code == "duplicate-request")
     );
     let closed = snapshot(protocol_action_from(
         &control,
         "retry-close",
         Some(&second),
         ProtocolAction::Workspace(Action::CloseWorkspace {
-            workspace: eon_workspace_protocol::v52::WorkspaceTarget::LocalId("s1".into()),
+            workspace: eon_workspace_protocol::current::WorkspaceTarget::LocalId("s1".into()),
         }),
     ));
     assert_eq!(
@@ -11351,7 +11389,7 @@ fn workspace_requests_project_callers_and_close_only_the_target_workspace() {
             &control,
             "last",
             Action::CloseWorkspace {
-                workspace: eon_workspace_protocol::v52::WorkspaceTarget::LocalId("s2".into())
+                workspace: eon_workspace_protocol::current::WorkspaceTarget::LocalId("s2".into())
             }
         ),
         Response::Ended(_)
@@ -11895,6 +11933,7 @@ fn c38_typed_ids_round_trip_through_workspace_and_events() {
 
     // Losing a reply after acceptance cannot create another identity on replay.
     let request = Request {
+        consent: None,
         id: "c38-lost-reply".into(),
         caller: None,
         action: ProtocolAction::Workspace(Action::NewWorkspace {
@@ -11930,6 +11969,42 @@ fn c38_typed_ids_round_trip_through_workspace_and_events() {
             .len(),
         count
     );
+}
+
+#[test]
+fn session_close_asks_again_if_the_other_session_ends_during_confirmation() {
+    for warning in [false, true] {
+        let window = PairWindow::new();
+        fs::write(
+            window.config.join("config.toml"),
+            format!("[terminal]\nfont_fallbacks = []\n[anima]\nenabled = false\n[session]\nwarning_close_last_tab = {warning}\n"),
+        )
+        .unwrap();
+        let mut supervisor = window.start_ready(window.command(&[]));
+        let new = window.eon(&["session", "new", "--no-focus", "--json"]);
+        assert!(new.status.success(), "{new:?}");
+        let before = window.inspect("before-question");
+        assert_eq!(before.workspaces.len(), 2);
+        let answer = at_terminal(
+            &mut window.command_with_arguments(&["session", "close", "s1"]),
+            Some(b"y\nn\n"),
+            || {
+                let peer = window.eon(&["session", "close", "s2", "--json"]);
+                assert!(peer.status.success(), "{peer:?}");
+            },
+        );
+        let questions = String::from_utf8_lossy(&answer.stderr);
+        assert!(answer.status.success(), "{answer:?}");
+        assert_eq!(questions.matches("[y/N] ").count(), 2, "{questions}");
+        let (first, second) = questions.split_once("[y/N] ").unwrap();
+        assert!(!first.contains("quits the window"), "{first}");
+        assert!(second.contains("quits the window"), "{second}");
+        let after = window.inspect("after-cancel");
+        assert_eq!(after.workspaces.len(), 1);
+        assert_eq!(after.workspace, before.workspace);
+        assert_eq!(after.tabs, before.tabs);
+        window.stop_generation(&mut supervisor);
+    }
 }
 
 #[test]
@@ -13349,6 +13424,7 @@ fn delayed_second_cli_receives_committed_workspace_and_controls_three_sessions()
 
     for version in [VERSION - 1, VERSION + 1] {
         let mut incompatible = encode_request(&Request {
+            consent: None,
             id: "incompatible-1".into(),
             caller: None,
             action: ProtocolAction::Workspace(Action::Inspect),
@@ -13418,7 +13494,7 @@ fn delayed_second_cli_receives_committed_workspace_and_controls_three_sessions()
     assert_eq!(stdout(&closed).matches("\"expanded\":").count(), 2);
     wait_for_process_removal(second, "a closed pane's terminal kept running");
     let close_third = || {
-        protocol_action(
+        approve_close(
             &control,
             "close-p3",
             ProtocolAction::ClosePane { pane: "p3".into() },
@@ -14368,16 +14444,16 @@ fn a_workspace_final_close_shows_the_recent_one_and_attach_keeps_it() {
         &control,
         "back",
         Action::SwitchWorkspace {
-            workspace: eon_workspace_protocol::v52::WorkspaceTarget::LocalId("s1".into()),
+            workspace: eon_workspace_protocol::current::WorkspaceTarget::LocalId("s1".into()),
         },
     ));
     assert_eq!(first.tabs.len(), 1);
-    let closed = snapshot(workspace_action(
+    let closed = snapshot(approve_close(
         &control,
         "close-s1",
-        Action::CloseTab {
+        ProtocolAction::Workspace(Action::CloseTab {
             tab: first.active_tab.clone(),
-        },
+        }),
     ));
     assert_eq!(
         (closed.workspace.as_str(), closed.active_workspace.as_str()),
@@ -14423,23 +14499,23 @@ fn a_workspace_final_close_shows_the_recent_one_and_attach_keeps_it() {
     assert_eq!(ids(&presented), ["s2", "s3"]);
 
     // Only the last workspace's final close ends the window.
-    let emptied = snapshot(workspace_action(
+    let emptied = snapshot(approve_close(
         &control,
         "close-s3",
-        Action::CloseTab {
+        ProtocolAction::Workspace(Action::CloseTab {
             tab: presented.active_tab.clone(),
-        },
+        }),
     ));
     assert_eq!(ids(&emptied), ["s2"]);
     assert_eq!(emptied.active_workspace, "s2");
     assert!(supervisor.child.try_wait().unwrap().is_none());
     assert!(matches!(
-        workspace_action(
+        approve_close(
             &control,
             "close-s2",
-            Action::CloseTab {
+            ProtocolAction::Workspace(Action::CloseTab {
                 tab: emptied.active_tab.clone(),
-            },
+            }),
         ),
         Response::Ended(_)
     ));
@@ -17171,7 +17247,7 @@ fn agent_auto_popup_pins_the_resume_store_and_shares_cli_admission() {
 
 #[cfg(target_os = "linux")]
 fn check_agent_auto_popup_refusal(case: &str) {
-    use eon_workspace_protocol::v52::MAX_DETAIL_BYTES;
+    use eon_workspace_protocol::current::MAX_DETAIL_BYTES;
     let window = PairWindow::new();
     let launched = window.root.join("launched");
     executable(
@@ -18971,7 +19047,7 @@ fn running_window_peer_readiness_requires_inspected_metadata() {
 
 #[test]
 fn running_windows_name_each_other_and_refresh_on_start_and_end() {
-    use eon_workspace_protocol::v52::{WindowEntry, WindowState};
+    use eon_workspace_protocol::current::{WindowEntry, WindowState};
 
     let root = short_window("er");
     let runtime = root.join("r");
@@ -19052,6 +19128,7 @@ fn running_windows_name_each_other_and_refresh_on_start_and_end() {
             stream
                 .write_all(
                     &encode_request(&Request {
+                        consent: None,
                         id: format!("burst-{index}"),
                         caller: None,
                         action: ProtocolAction::Workspace(Action::InspectRuntime),
@@ -19070,7 +19147,7 @@ fn running_windows_name_each_other_and_refresh_on_start_and_end() {
         eon_process::socket::bound_io(&stream, stream.set_read_timeout(Some(remaining))).unwrap();
         let response = read_request(&mut stream);
         assert!(matches!(
-            eon_workspace_protocol::v52::decode_lifecycle_response(&response).unwrap(),
+            eon_workspace_protocol::current::decode_lifecycle_response(&response).unwrap(),
             LifecycleResponse::Runtime(_)
         ));
     }
@@ -21791,7 +21868,7 @@ fn previous_runtime(id: &str) -> Runtime {
     Runtime {
         created_build: OTHER_BUILD.into(),
         active_build: OTHER_BUILD.into(),
-        terminal_inventory: vec![eon_workspace_protocol::v52::TerminalInventory {
+        terminal_inventory: vec![eon_workspace_protocol::current::TerminalInventory {
             terminal: "terminal-1".into(),
             run: "fixture-run".into(),
             origin_build: None,
@@ -21880,11 +21957,13 @@ fn record_window_identity(
 }
 
 fn before_window_ends(action: ProtocolAction) -> Response {
-    use eon_workspace_protocol::v52 as v;
+    use eon_workspace_protocol::current as v;
     if let ProtocolAction::CloseColumn { pane, .. } = action {
         return Response::Confirm(v::CloseScope {
+            conditional: false,
+            required_ids: Vec::new(),
             generation: OTHER_BUILD.into(),
-            pane: pane.clone(),
+            pane: Some(pane.clone()),
             end: v::CloseEnd::Column,
             session: "s1".into(),
             terminals: vec![v::CloseTerminal {
@@ -21961,6 +22040,335 @@ fn before_window_ends(action: ProtocolAction) -> Response {
         running: None,
         busy: None,
     })
+}
+
+// Reply with a final close question. A second run appears before the JSON retry.
+fn final_question(args: &[&str], answer: Option<&[u8]>) -> (Output, usize) {
+    let Response::Snapshot(mut snapshot) =
+        before_window_ends(ProtocolAction::Workspace(Action::Inspect))
+    else {
+        unreachable!()
+    };
+    snapshot.tabs[0].pending = false;
+    snapshot.entries[0].id = "anima".into();
+    snapshot.tabs[0].popups[0].entry = "anima".into();
+    close_question(args, answer, snapshot)
+}
+
+fn close_question(args: &[&str], answer: Option<&[u8]>, snapshot: Snapshot) -> (Output, usize) {
+    answer_close(args, snapshot, &[], |cmd, _| {
+        if answer.is_some() {
+            at_terminal(cmd, answer, || {})
+        } else {
+            cmd.output().unwrap()
+        }
+    })
+}
+
+// `loose` counts the runs in no tab at each close attempt; the last count repeats.
+fn answer_close(
+    args: &[&str],
+    snapshot: Snapshot,
+    loose: &'static [usize],
+    run: impl FnOnce(&mut Command, &Path) -> Output,
+) -> (Output, usize) {
+    use eon_workspace_protocol::current as v;
+    let root = temporary_directory();
+    let runtime = root.join("r");
+    let listener = generation_listener(&runtime, OTHER_BUILD);
+    let socket = listener
+        .local_addr()
+        .unwrap()
+        .as_pathname()
+        .unwrap()
+        .to_owned();
+    let server = thread::spawn(move || {
+        let mut attempts = 0;
+        loop {
+            let (mut stream, _) = listener.accept().unwrap();
+            let bytes = read_request(&mut stream);
+            if stop::is_reserved(&bytes) {
+                return attempts;
+            }
+            let request = decode_request(&bytes).unwrap();
+            let response = match request.action {
+                ProtocolAction::Workspace(Action::InspectPresentation | Action::InspectRuntime) => {
+                    encode_lifecycle_response(&LifecycleResponse::Runtime(previous_runtime(
+                        OTHER_BUILD,
+                    )))
+                }
+                ProtocolAction::Workspace(Action::Inspect) => {
+                    encode_response(&Response::Snapshot(snapshot.clone()))
+                }
+                action => {
+                    attempts += 1;
+                    let session = matches!(
+                        action,
+                        ProtocolAction::Workspace(Action::CloseWorkspace { .. })
+                    );
+                    let Response::Confirm(mut scope) =
+                        before_window_ends(ProtocolAction::CloseColumn {
+                            pane: "p1".into(),
+                            consent: None,
+                        })
+                    else {
+                        unreachable!()
+                    };
+                    scope.pane = None;
+                    scope.end = v::CloseEnd::Window;
+                    scope.terminals[0].target.id = TargetId::Popup("u1".into());
+                    scope.terminals[0].run = "run-1".into();
+                    if let ProtocolAction::ClosePane { pane } = action {
+                        assert_eq!(pane, "p3");
+                        scope.end = v::CloseEnd::Target;
+                        scope.pane = Some(pane.clone());
+                        let run = &mut scope.terminals[0];
+                        run.target.tab = "t2".into();
+                        run.target.id = TargetId::Pane(pane.clone());
+                        run.target.terminal = "terminal-3".into();
+                        run.name = pane;
+                        run.busy = true;
+                    } else if session {
+                        for n in 0..attempts {
+                            let id = 7 + 2 * n;
+                            scope.untracked.push(v::UntrackedRun {
+                                terminal: format!("terminal-{id}"),
+                                run: format!("run-{id}"),
+                            });
+                        }
+                        if attempts == 2 {
+                            let grant = request.consent.unwrap();
+                            assert_eq!(grant.runs, ["run-1", "run-7"]);
+                            assert_eq!(grant.end, v::CloseEnd::Window);
+                        }
+                        assert!(attempts <= 2);
+                    } else {
+                        for n in 0..loose
+                            .get(attempts - 1)
+                            .or(loose.last())
+                            .copied()
+                            .unwrap_or(0)
+                        {
+                            let id = 7 + 2 * n;
+                            scope.untracked.push(v::UntrackedRun {
+                                terminal: format!("terminal-{id}"),
+                                run: format!("run-{id}"),
+                            });
+                        }
+                        let ends = request.consent.map_or(loose.is_empty(), |grant| {
+                            grant.end != v::CloseEnd::Target
+                                && scope
+                                    .untracked
+                                    .iter()
+                                    .all(|item| grant.runs.contains(&item.run))
+                        });
+                        if ends {
+                            let ended = Response::Ended(v::Ended {
+                                generation: OTHER_BUILD.into(),
+                            });
+                            stream.write_all(&encode_response(&ended).unwrap()).unwrap();
+                            continue;
+                        }
+                    }
+                    encode_response(&Response::Confirm(scope))
+                }
+            }
+            .unwrap();
+            stream.write_all(&response).unwrap();
+        }
+    });
+    let mut cmd = quit_command(&root);
+    cmd.args(["--window", "w-default"]).args(args);
+    let output = run(&mut cmd, &root);
+    UnixStream::connect(socket)
+        .unwrap()
+        .write_all(&stop::encode_request(OTHER_BUILD).unwrap())
+        .unwrap();
+    let attempts = server.join().unwrap();
+    fs::remove_dir_all(root).unwrap();
+    (output, attempts)
+}
+
+// Hides or closes the window's last popup from a script, returning the input it left unread.
+fn scripted_close(args: &[&str], input: &str, loose: &'static [usize]) -> (Output, usize, String) {
+    let Response::Snapshot(mut snapshot) =
+        before_window_ends(ProtocolAction::Workspace(Action::Inspect))
+    else {
+        unreachable!()
+    };
+    snapshot.tabs[0].pending = false;
+    snapshot.entries[0].id = "anima".into();
+    snapshot.tabs[0].popups[0].entry = "anima".into();
+    let mut rest = String::new();
+    let (output, attempts) = answer_close(args, snapshot, loose, |cmd, root| {
+        let path = root.join("stdin");
+        fs::write(&path, input).unwrap();
+        // The child shares this file's offset, so what is left here is what it did not read.
+        let mut file = fs::File::open(path).unwrap();
+        let output = cmd
+            .stdin(Stdio::from(file.try_clone().unwrap()))
+            .output()
+            .unwrap();
+        file.read_to_string(&mut rest).unwrap();
+        output
+    });
+    (output, attempts, rest)
+}
+
+const LOOSE_RUN_REFUSAL: &str = "hiding popup u1 would also stop runs in no tab; \
+     nothing was stopped; use eon tab close t1 --yes";
+
+#[test]
+fn a_json_popup_hide_refuses_to_stop_a_run_in_no_tab() {
+    let (output, attempts, rest) = scripted_close(&["popup", "hide", "u1", "--json"], "y\n", &[1]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    // One request without run consent: the popup and the run still live.
+    assert_eq!((attempts, rest.as_str()), (1, "y\n"));
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["error"]["code"], "not-confirmed");
+    assert_eq!(result["error"]["detail"], LOOSE_RUN_REFUSAL);
+    assert!(result.get("close").is_none());
+
+    // The command it names works.
+    let (_, named) = LOOSE_RUN_REFUSAL.split_once("use eon ").unwrap();
+    let named: Vec<_> = named.split(' ').collect();
+    let (output, attempts, rest) = scripted_close(&named, "n\n", &[1]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!((attempts, rest.as_str()), (2, "n\n"));
+}
+
+#[test]
+fn a_piped_popup_hide_asks_only_about_runs_in_no_tab() {
+    let hide = ["popup", "hide", "u1"];
+    for (input, left) in [("", ""), ("n\nu2\n", "u2\n")] {
+        let (output, attempts, rest) = scripted_close(&hide, input, &[1]);
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert_eq!((attempts, rest.as_str()), (1, left));
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("terminal-7"), "{error}");
+        assert!(error.contains(LOOSE_RUN_REFUSAL), "{error}");
+    }
+    let (output, attempts, rest) = scripted_close(&hide, "y\nu2\n", &[1]);
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!((attempts, rest.as_str()), (2, "u2\n"));
+
+    // The yes covers only the runs that the question named.
+    let (output, attempts, rest) = scripted_close(&hide, "y\ny\n", &[1, 2]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert_eq!((attempts, rest.as_str()), (2, "y\n"));
+    let error = String::from_utf8_lossy(&output.stderr);
+    let changed = "close of popup u1 changed; nothing was stopped; rerun";
+    assert!(error.contains(changed), "{error}");
+    assert!(!error.contains("--yes"), "{error}");
+}
+
+#[test]
+fn any_other_scripted_popup_hide_leaves_stdin_alone() {
+    for args in [
+        &["popup", "hide", "u1"][..],
+        &["popup", "hide", "u1", "--json"],
+    ] {
+        let (output, attempts, rest) = scripted_close(args, "u2\nu3\n", &[]);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!((attempts, rest.as_str()), (1, "u2\nu3\n"));
+    }
+}
+
+#[test]
+fn a_pane_close_warns_about_incomplete_busy_lists() {
+    use eon_workspace_protocol::current as v;
+    let Response::Snapshot(mut snapshot) =
+        before_window_ends(ProtocolAction::Workspace(Action::Inspect))
+    else {
+        unreachable!()
+    };
+    let pane = |n| v::Pane {
+        id: format!("p{n}"),
+        label: format!("p{n}"),
+        pinned_name: None,
+        tag: None,
+        session: format!("terminal-{n}"),
+        endpoint: format!("/p{n}").into_bytes(),
+        live: true,
+        attention: None,
+    };
+    let tab = |id: &str, panes: Vec<v::Pane>| Tab {
+        id: id.into(),
+        pending: false,
+        selected_popup: None,
+        popups: vec![],
+        selected_pane: Some(panes[0].id.clone()),
+        columns: vec![v::Column {
+            expanded: panes[0].id.clone(),
+            panes,
+        }],
+        ..snapshot.tabs[0].clone()
+    };
+    let others: Vec<_> = (4..4 + v::MAX_BUSY_TERMINALS).map(pane).collect();
+    let terminals = others
+        .iter()
+        .map(|p| v::BusyTerminal {
+            target: TerminalTarget {
+                workspace: "s1".into(),
+                tab: "t1".into(),
+                id: TargetId::Pane(p.id.clone()),
+                terminal: p.session.clone(),
+            },
+            name: p.label.clone(),
+        })
+        .collect();
+    snapshot.tabs = vec![tab("t1", others), tab("t2", vec![pane(3)])];
+    snapshot.workspaces[0].tab_count = 2;
+    let capped = v::BusyTerminals {
+        terminals,
+        omitted: 1,
+    };
+    for busy in [Some(capped), None] {
+        snapshot.busy = busy;
+        let (out, attempts) =
+            close_question(&["pane", "close", "p3"], Some(b"n\n"), snapshot.clone());
+        assert!(out.status.success(), "{out:?}");
+        let prompt = String::from_utf8_lossy(&out.stderr);
+        assert!(prompt.contains("busy state unknown: p3"), "{prompt}");
+        assert!(String::from_utf8_lossy(&out.stdout).contains("pane p3 stays open"));
+        assert_eq!(attempts, 1);
+    }
+}
+
+#[test]
+fn a_last_popup_hide_and_tab_close_ask_at_the_terminal() {
+    for verb in ["tab", "popup"] {
+        let args = if verb == "tab" {
+            ["tab", "close", "t1"]
+        } else {
+            ["popup", "hide", "u1"]
+        };
+        let (output, attempts) = final_question(&args, Some(b"n\n"));
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("quits the window"));
+        assert_eq!(attempts, 1);
+    }
+}
+
+#[test]
+fn a_session_question_names_the_extra_terminal() {
+    let (output, attempts) = final_question(&["session", "close", "s1"], Some(b"y\nn\n"));
+    assert_eq!(attempts, 1);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("1 terminal in no tab: terminal-7"));
+}
+
+#[test]
+fn json_session_close_consents_once_and_refuses_the_next_run() {
+    let (output, attempts) = final_question(&["session", "close", "s1", "--json"], None);
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(attempts, 2);
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(result["error"]["code"], "close-changed");
+    assert_eq!(
+        result["error"]["detail"],
+        "close of session s1 changed; nothing was stopped; rerun"
+    );
+    assert!(result.get("close").is_none());
 }
 
 #[test]
@@ -22207,7 +22615,7 @@ fn default_alias_fixture(
             snapshot.active_build = record.active_build.clone();
             snapshot.running = None;
             if current && id == ids.last().unwrap() {
-                use eon_workspace_protocol::v52::{RunningWindows, WindowEntry, WindowState};
+                use eon_workspace_protocol::current::{RunningWindows, WindowEntry, WindowState};
                 snapshot.running = Some(RunningWindows {
                     this: WindowEntry {
                         window: None,
@@ -23001,6 +23409,7 @@ fn end_older_supervisors(done: &Path, sockets: &[PathBuf], servers: Vec<thread::
 /// running that build's `eon`, which only attach runs (EON-C11, Reserved Stop).
 #[test]
 fn other_eonw_windows_stop_with_the_reserved_stop() {
+    const PRE_TYPED_IDS: u16 = 51;
     let root = temporary_directory();
     let runtime = root.join("r");
     let config = root.join("config");
@@ -23030,7 +23439,7 @@ fn other_eonw_windows_stop_with_the_reserved_stop() {
     let versions = eon(&["versions"], b"");
     let current = stdout(&versions).split_whitespace().nth(2).unwrap();
     let unknown = format!("g1-defa{:028x}", 30);
-    let unknown_server = other_eonw_supervisor(&runtime, &unknown, &done, VERSION - 1);
+    let unknown_server = other_eonw_supervisor(&runtime, &unknown, &done, PRE_TYPED_IDS);
     let stopped = eon(&["quit", "--json"], b"");
     assert_eq!(stopped.status.code(), Some(1), "{stopped:?}");
     let refusal: serde_json::Value = serde_json::from_slice(&stopped.stdout).unwrap();
@@ -23071,7 +23480,7 @@ fn other_eonw_windows_stop_with_the_reserved_stop() {
         &window,
         &windowed,
         &done,
-        VERSION - 1,
+        PRE_TYPED_IDS,
     ));
     let sockets = [
         runtime.join("generations").join(current).join("eon.sock"),
@@ -23111,7 +23520,7 @@ fn other_eonw_windows_stop_with_the_reserved_stop() {
         let version = if [windowed.as_str(), unknown.as_str()]
             .contains(&window["generation"].as_str().unwrap())
         {
-            VERSION - 1
+            PRE_TYPED_IDS
         } else {
             VERSION + 1
         };
@@ -23120,7 +23529,7 @@ fn other_eonw_windows_stop_with_the_reserved_stop() {
         assert_eq!(window["stop"]["available"], true, "{window}");
     }
 
-    // A live old peer cannot attach through this build.
+    // A live pre-v52 peer cannot attach through this build.
     let attached = eon(&["window", "attach", "w-0000beef"], b"");
     assert_eq!(attached.status.code(), Some(4), "{attached:?}");
     assert_eq!(take_log(), "");
@@ -23404,6 +23813,7 @@ fn session_commands_run_the_build_of_a_window_of_another_eonw() {
     stream
         .write_all(
             &encode_request(&Request {
+                consent: None,
                 id: "quota-wire-upgrade".into(),
                 caller: None,
                 action: ProtocolAction::Workspace(Action::Inspect),
@@ -23415,7 +23825,7 @@ fn session_commands_run_the_build_of_a_window_of_another_eonw() {
     stream.read_to_end(&mut reply).unwrap();
     assert_eq!(
         decode_response(&reply),
-        Err(eon_workspace_protocol::v52::Error::UnsupportedVersion {
+        Err(eon_workspace_protocol::current::Error::UnsupportedVersion {
             version: VERSION + 1
         })
     );
@@ -24508,7 +24918,7 @@ fn terminal_reads_and_sends_reach_a_hidden_workspace_and_change_nothing() {
             &control,
             id,
             ProtocolAction::SendTerminal {
-                target: eon_workspace_protocol::v52::SendTarget::Id(pane.id.clone()),
+                target: eon_workspace_protocol::current::SendTarget::Id(pane.id.clone()),
                 force: false,
                 input,
             },
@@ -25670,7 +26080,12 @@ fn editor_edit_rereads_pane_routing_and_preserves_an_editor_without_a_listener()
     fs::write(&settings, format!("{base}\n[editor]\ncommand = [\"hx\"]\n")).unwrap();
     let edit = edit_as(&window, OsStr::new("a.txt"), None);
     assert!(edit.status.success(), "{edit:?}");
-    assert!(stdout(&edit).contains("\"created\""));
+    let json: serde_json::Value = serde_json::from_str(stdout(&edit)).unwrap();
+    assert_eq!(
+        json["created"],
+        serde_json::json!({"tab": "t1", "pane": "p2"})
+    );
+    assert!(json.get("edited_popup").is_none());
     assert_eq!(live_identity(endpoint), identity);
     assert_eq!(
         window.inspect("no-listener-pane").tabs[0].panes().count(),
@@ -26020,7 +26435,7 @@ fn scrollback_opens_a_private_snapshot_and_removes_it_when_its_popup_ends() {
     let (_, file) = window.open_scrollback("second");
     assert!(file.exists());
     assert!(matches!(
-        workspace_action(&window.control(), "close-t2", Action::CloseTab { tab: "t2".into() }),
+        approve_close(&window.control(), "close-t2", ProtocolAction::Workspace(Action::CloseTab { tab: "t2".into() })),
         Response::Snapshot(snapshot) if snapshot.tabs.len() == 1
     ));
     wait_for_removal(file.parent().unwrap());
@@ -26906,7 +27321,7 @@ fn popup_show_scrollback_access_precedes_stale_and_replay_checks() {
         protocol_action(
             &window.control(),
             "hide",
-            ProtocolAction::DismissPopup(eon_workspace_protocol::v52::PopupTarget {
+            ProtocolAction::DismissPopup(eon_workspace_protocol::current::PopupTarget {
                 tab: "t1".into(),
                 instance: popup.id
             })
@@ -27047,7 +27462,7 @@ fn popup_show_refusals_precede_history_pair_and_input_effects() {
     protocol_action(
         &window.control(),
         "hide-scrollback",
-        ProtocolAction::DismissPopup(eon_workspace_protocol::v52::PopupTarget {
+        ProtocolAction::DismissPopup(eon_workspace_protocol::current::PopupTarget {
             tab: "t1".into(),
             instance: popup.id,
         }),
@@ -27171,7 +27586,7 @@ fn popup_show_background_scrollback_uses_target_terminal_and_preserves_selection
     protocol_action(
         &window.control(),
         "hide-background",
-        ProtocolAction::DismissPopup(eon_workspace_protocol::v52::PopupTarget {
+        ProtocolAction::DismissPopup(eon_workspace_protocol::current::PopupTarget {
             tab: target.id.clone(),
             instance: popup.id.clone(),
         }),
@@ -27239,7 +27654,7 @@ fn popup_show_background_scrollback_uses_target_terminal_and_preserves_selection
         &window.control(),
         "hide-hidden",
         Some(&caller),
-        ProtocolAction::DismissPopup(eon_workspace_protocol::v52::PopupTarget {
+        ProtocolAction::DismissPopup(eon_workspace_protocol::current::PopupTarget {
             tab: target.id.clone(),
             instance: hidden_popup.id.clone(),
         }),
@@ -28040,7 +28455,7 @@ fn pane_history_prints_the_text_or_json_and_names_what_the_bound_left_out() {
 
 #[test]
 fn focused_send_reports_the_persons_terminal_and_guards_enter() {
-    use eon_workspace_protocol::v52::{FocusReport, encode_focus_report};
+    use eon_workspace_protocol::current::{FocusReport, encode_focus_report};
     let root = temporary_directory();
     let fifo = root.join("focus-reports");
     assert!(
@@ -28243,7 +28658,7 @@ fn focused_send_reports_the_persons_terminal_and_guards_enter() {
     let before = sent();
     assert!(
         matches!(protocol_action(&control, "guarded-old-pane", ProtocolAction::SendTerminal {
-        target: eon_workspace_protocol::v52::SendTarget::Focused { expected_terminal: Some("terminal-1".into()) },
+        target: eon_workspace_protocol::current::SendTarget::Focused { expected_terminal: Some("terminal-1".into()) },
         force: true, input: TerminalInput::Enter,
     }), Response::Failure(failure) if failure.code == "focus-changed")
     );
@@ -29767,10 +30182,10 @@ fn cli_closes_background_ids_and_preserves_the_presented_workspace() {
         .unwrap()
         .to_owned();
     let close_t5 = || {
-        workspace_action(
+        approve_close(
             &control,
             "replayed-close",
-            Action::CloseTab { tab: t5.clone() },
+            ProtocolAction::Workspace(Action::CloseTab { tab: t5.clone() }),
         )
     };
     assert!(matches!(close_t5(), Response::Snapshot(_)));
@@ -30493,15 +30908,17 @@ fn a_confirmed_close_inspects_first_and_a_failed_inspection_closes_nothing() {
                     encode_lifecycle_response(&LifecycleResponse::Runtime(Runtime {
                         created_build: "g1-00000000000000000000000000000001".into(),
                         active_build: "g1-00000000000000000000000000000001".into(),
-                        terminal_inventory: vec![eon_workspace_protocol::v52::TerminalInventory {
-                            terminal: "terminal-1".into(),
-                            run: "fixture-run".into(),
-                            origin_build: None,
-                            management_version: 8,
-                            record_generation: 1,
-                            orbs: None,
-                            orbf: None,
-                        }],
+                        terminal_inventory: vec![
+                            eon_workspace_protocol::current::TerminalInventory {
+                                terminal: "terminal-1".into(),
+                                run: "fixture-run".into(),
+                                origin_build: None,
+                                management_version: 8,
+                                record_generation: 1,
+                                orbs: None,
+                                orbf: None,
+                            },
+                        ],
                         venus: None,
                         generation: server_id.clone(),
                         name: Some("test window".into()),
@@ -31769,7 +32186,7 @@ fn google_collection_never_executes_agy_planted_in_the_supervisor_start_director
     );
     assert_eq!(
         failure.reason,
-        eon_workspace_protocol::v52::QuotaFailureReason::Start
+        eon_workspace_protocol::current::QuotaFailureReason::Start
     );
     window.stop_generation(&mut supervisor);
     assert!(
@@ -32186,10 +32603,10 @@ fn native_quota_deadline_bounds_the_window_and_leaves_time_for_the_store() {
         let id = format!("g1-{:032x}", 151);
         write_native_quota_config(&root);
         let mut snapshot = inspected_snapshot();
-        snapshot.codex_quota = Some(eon_workspace_protocol::v52::CodexQuota {
-            state: eon_workspace_protocol::v52::CodexQuotaState::Fresh,
+        snapshot.codex_quota = Some(eon_workspace_protocol::current::CodexQuota {
+            state: eon_workspace_protocol::current::CodexQuotaState::Fresh,
             observed_at: 1,
-            windows: vec![eon_workspace_protocol::v52::QuotaWindow {
+            windows: vec![eon_workspace_protocol::current::QuotaWindow {
                 duration_minutes: 300,
                 remaining_percent: 80,
                 resets_at: None,
@@ -32610,10 +33027,10 @@ fn native_quota_selects_window_for_a_caller_and_store_without_one() {
     let id = format!("g1-{:032x}", 156);
     let now = unix_seconds();
     let mut snapshot = inspected_snapshot();
-    snapshot.codex_quota = Some(eon_workspace_protocol::v52::CodexQuota {
-        state: eon_workspace_protocol::v52::CodexQuotaState::Fresh,
+    snapshot.codex_quota = Some(eon_workspace_protocol::current::CodexQuota {
+        state: eon_workspace_protocol::current::CodexQuotaState::Fresh,
         observed_at: now - 5,
-        windows: vec![eon_workspace_protocol::v52::QuotaWindow {
+        windows: vec![eon_workspace_protocol::current::QuotaWindow {
             duration_minutes: 300,
             remaining_percent: 10,
             resets_at: None,

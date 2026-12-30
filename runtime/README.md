@@ -6,7 +6,7 @@ Neither crate depends on the `eon` product crate.
 | Package | Owns | Version |
 |---|---|---|
 | `eon-runtime` | Invocation, terminal lifecycle, session state, configuration parsing and generation identity | `0.1.0` |
-| `eon-workspace-protocol` | EONW v52 types, the Reserved Stop and bounded codecs | `0.1.0` |
+| `eon-workspace-protocol` | EONW types, the Reserved Stop and bounded codecs | `0.1.0` |
 
 ## Consumer boundary
 
@@ -137,8 +137,8 @@ Codex/Claude provider bounds stay unchanged.
 
 ## Protocol
 
-EONW is the workspace protocol at version 52 in
-`crates/eon-workspace-protocol/src/v52.rs`. Every message starts with a
+EONW is the workspace protocol whose `VERSION` is defined in
+`crates/eon-workspace-protocol/src/current.rs`. Every message starts with a
 12-byte header followed by its payload, and the six-byte prefix layout is
 fixed (`EONW` and little-endian `u16` wire revision), while Reserved Stop uses
 version zero (EON-C11). The envelope limit is 2 MiB
@@ -146,7 +146,7 @@ except the `History` response, which carries up to 8 MiB of text plus framing
 (EON-C10). The frozen Reserved Stop in
 `crates/eon-workspace-protocol/src/stop.rs`
 remains usable across versions, and no revision changes its bytes or the
-six-byte prefix (EON-C11). EONW v52 uses tagged session selectors and typed
+six-byte prefix (EON-C11). EONW uses tagged session selectors and typed
 IDs. A different wire version is rejected, never reinterpreted, and live
 generations are not stopped by a wire upgrade. The CLI inspects supervisors
 at its own EONW version, lists any other as incompatible and stops every one
@@ -165,14 +165,14 @@ depends on the in-tree `eon-workspace-protocol`, `eon-orbit-protocol` and
 EONW's complete package under `crates/eon-workspace-protocol/` is its
 `Cargo.toml` and its tracked files `src/lib.rs`, `src/ids.rs`, `src/launch.rs`,
 `src/shortcuts.rs`, `src/stop.rs`, `src/update.rs`, `src/update/tests.rs`,
-`src/v52.rs`, `src/v52/subscription.rs`, `src/v52/tests/laws.rs` and
-`testdata/google-quota-selectors.json`. `src/v52.rs` defines `VERSION = 52`
-and the bounded EONW v52 codec, with `src/v52/subscription.rs` carrying the
+`src/current.rs`, `src/current/subscription.rs`, `src/current/tests/laws.rs` and
+`testdata/google-quota-selectors.json`. `src/current.rs` defines `VERSION`
+and the bounded EONW codec, with `src/current/subscription.rs` carrying the
 EON-C39 subscription messages. `src/update.rs` owns the independent EONU
 version 1 update control format (EON-C11). The remaining modules hold the
 canonical identity grammar in `src/ids.rs`, the Venus launch boundary in
 `src/launch.rs` and shared shortcut descriptors in `src/shortcuts.rs`, with
-tests in `src/update/tests.rs` and `src/v52/tests/laws.rs` and the quota
+tests in `src/update/tests.rs` and `src/current/tests/laws.rs` and the quota
 selector fixture in `testdata/google-quota-selectors.json`. The package has no
 runtime dependencies or feature declarations, uses `proptest` only for tests,
 has no build script and uses no workspace-inherited settings.

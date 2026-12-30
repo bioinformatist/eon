@@ -47,12 +47,15 @@ open unless the person asks. When the person asks to see a tab, run
 and popup state and leaves desktop focus alone. Selecting the active tab
 preserves its shown popup. If asked to clean up, close what you opened with
 `eon tab close tN --json` or `eon pane close pN --json`: they close targets in
-any tab of your session without moving focus. If an affected terminal is still
-running a command, or Eon cannot tell (always so in an eonbase window), `--json`
+any tab of your session without moving focus. Eon uses the last busy state it
+saw, so a command started just before the close can end without a question.
+If Eon saw an affected terminal running a command or cannot tell (always
+so in an eonbase window), `--json`
 refuses with exit 1 (`not-confirmed`); do not automatically retry with
 `--yes`. Pass `--yes` (`eon tab close tN --yes --json` or
 `eon pane close pN --yes --json`) only when stopping that busy work is
-authorized.
+authorized. If the command returns `close-changed` (exit 1), nothing stopped.
+A rerun is safe after you check the new scope and its authorization.
 For a whole Stack, `eon column close pN --json` reports every run it would
 stop and always refuses without `--yes`, even when idle or one pane. It never
 reads stdin. Only pass `--yes` when stopping all those runs is authorized;

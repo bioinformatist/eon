@@ -23,7 +23,7 @@ use crate::{
         tests::catalog,
     },
 };
-use eon_workspace_protocol::v52::{Action, Request, Response, WorkspaceAction, encode_request};
+use eon_workspace_protocol::current::{Action, Request, Response, WorkspaceAction, encode_request};
 use orbit_protocol::management::{
     Foreground, ProcessIdentity, ProgramProcesses, ProgramRecord, ProgramState, ProgramStatus,
     TerminationReason,
@@ -268,6 +268,7 @@ fn export_refuses_a_held_client_and_failed_starts_and_pair_work() {
             client
                 .write_all(
                     &encode_request(&Request {
+                        consent: None,
                         id: "held".into(),
                         caller: None,
                         action: Action::Workspace(WorkspaceAction::Inspect),

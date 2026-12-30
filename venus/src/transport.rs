@@ -1,8 +1,8 @@
-use eon_workspace_protocol::stop;
-use eon_workspace_protocol::v52::{
+use eon_workspace_protocol::current::{
     self as workspace, Action as WorkspaceAction, Request as WorkspaceRequest,
     Response as WorkspaceResponse,
 };
+use eon_workspace_protocol::stop;
 use orbit_protocol::session::{self, ClientMessage, ScrollOutcome, ServerMessage, WheelOutcome};
 use std::{
     collections::VecDeque,
@@ -102,7 +102,7 @@ pub enum WorkspaceEvent {
     },
 }
 
-/// Bounded semantic-action handle for EONW v52.
+/// Bounded semantic-action handle for current EONW.
 pub struct WorkspaceTransport {
     /// Serialized with the next ticket so queued actions reach the worker in ticket order.
     actions: Mutex<(mpsc::SyncSender<WorkerItem>, u64)>,
@@ -126,7 +126,7 @@ impl From<WorkspaceAction> for Outgoing {
 }
 
 /// A request for the workspace worker and its ticket; a refresh carries none.
-type WorkerItem = (Outgoing, Option<u64>);
+pub(crate) type WorkerItem = (Outgoing, Option<u64>, Option<workspace::CloseConsent>);
 
 /// The fallback refresh; an event the subscription reads refreshes at once.
 pub(crate) const WORKSPACE_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
@@ -298,10 +298,18 @@ impl WorkspaceTransport {
         (transport, started)
     }
 
-    /// Queues `action` and returns the ticket its `WorkspaceEvent::Answered` carries.
+    #[cfg(test)]
     pub fn send(&self, outgoing: impl Into<Outgoing>) -> Result<u64, SendError> {
+        self.send_close(outgoing.into(), None)
+    }
+    /// Queues the action and returns the ticket its `WorkspaceEvent::Answered` carries.
+    pub(crate) fn send_close(
+        &self,
+        outgoing: Outgoing,
+        consent: Option<workspace::CloseConsent>,
+    ) -> Result<u64, SendError> {
         let (tx, next) = &mut *self.actions.lock().expect("workspace action lock poisoned");
-        tx.try_send((outgoing.into(), Some(*next)))
+        tx.try_send((outgoing, Some(*next), consent))
             .map(|()| {
                 *next += 1;
                 *next - 1
@@ -440,6 +448,7 @@ fn run_workspace(
         workspace::WorkspaceAction::Inspect,
     ));
     let mut ticket = None;
+    let mut consent = None;
     loop {
         let begun = subscription.presented().changes;
         let now = Instant::now();
@@ -456,23 +465,24 @@ fn run_workspace(
                 ),
             );
         }
-        let result = workspace_exchange(&socket, nonce, counter, action, &mut deadline);
+        let result = workspace_exchange(&socket, nonce, counter, action, consent, &mut deadline);
         bench_trace("workspace_answer", counter);
         deadline.report_slow(Instant::now());
         let event = result.map_or_else(ExchangeError::into_event, WorkspaceEvent::Response);
         subscription.deliver(event, ticket, begun, &*notify);
         counter = counter.wrapping_add(1);
-        (action, ticket) = match receiver.recv_timeout(waits.refresh) {
-            Ok((action, ticket)) => {
+        (action, ticket, consent) = match receiver.recv_timeout(waits.refresh) {
+            Ok((action, ticket, consent)) => {
                 if ticket.is_none() {
                     subscription.link().refresh_due = false;
                 }
-                (action, ticket)
+                (action, ticket, consent)
             }
             Err(mpsc::RecvTimeoutError::Timeout) => (
                 Outgoing::Action(WorkspaceAction::Workspace(
                     workspace::WorkspaceAction::Inspect,
                 )),
+                None,
                 None,
             ),
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
@@ -640,6 +650,7 @@ impl Subscription {
     /// Connects and asks for an unfiltered subscription; a handle for awaiting its bytes.
     fn open(&self, socket: &Path) -> Option<UnixStream> {
         let request = WorkspaceRequest {
+            consent: None,
             id: format!("venus-{}-events", std::process::id()),
             caller: None,
             action: WorkspaceAction::Subscribe {
@@ -832,6 +843,7 @@ fn queue_refresh(worker: Option<&mpsc::SyncSender<WorkerItem>>, due: &mut bool) 
                         workspace::WorkspaceAction::Inspect,
                     )),
                     None,
+                    None,
                 ))
                 .is_ok()
         });
@@ -947,10 +959,12 @@ fn workspace_exchange(
     nonce: u128,
     counter: usize,
     outgoing: Outgoing,
+    consent: Option<workspace::CloseConsent>,
     deadline: &mut Deadline<'_>,
 ) -> Result<WorkspaceResponse, ExchangeError> {
     let encoded = match &outgoing {
         Outgoing::Action(action) => workspace::encode_request(&WorkspaceRequest {
+            consent: consent.map(Box::new),
             id: format!("venus-{}-{nonce}-{counter}", std::process::id()),
             caller: None,
             action: action.clone(),
@@ -1858,7 +1872,7 @@ pub fn frame_elapsed(start: Option<u64>) -> u64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use eon_workspace_protocol::v52::{
+    use eon_workspace_protocol::current::{
         InvokeIntent, Pane, Popup, PopupEntry, PopupKey, Shortcut, Snapshot, SubscriptionMessage,
         Tab,
     };
@@ -1882,7 +1896,7 @@ pub(crate) mod tests {
     }
 
     impl WorkspaceTransport {
-        pub(crate) fn capture() -> (Self, mpsc::Receiver<(Outgoing, Option<u64>)>) {
+        pub(crate) fn capture() -> (Self, mpsc::Receiver<WorkerItem>) {
             let (actions, rx) = mpsc::sync_channel(32);
             let t = Self {
                 subscription: Arc::new(Subscription::new(actions.clone())),
@@ -2590,7 +2604,7 @@ pub(crate) mod tests {
         let mut blank = shown.clone();
         blank.tabs[0].selected_popup = None;
         let bytes = workspace::encode_response(&WorkspaceResponse::Snapshot(blank.clone()))
-            .expect("EONW v52 admits a tab with hidden popups");
+            .expect("current EONW admits a tab with hidden popups");
         assert!(
             read_workspace_response(&mut bytes.as_slice())
                 .unwrap_err()
@@ -2638,6 +2652,7 @@ pub(crate) mod tests {
             1,
             0,
             WorkspaceAction::Workspace(workspace::WorkspaceAction::Inspect).into(),
+            None,
             &mut quiet_deadline(Instant::now() + WAITS.answer),
         )
         .unwrap_err();
@@ -2671,6 +2686,7 @@ pub(crate) mod tests {
                 focus: true,
             }
             .into(),
+            None,
             &mut quiet_deadline(Instant::now() + WAITS.answer),
         );
 
@@ -2869,6 +2885,7 @@ pub(crate) mod tests {
             1,
             1,
             Outgoing::Action(focus_pane()),
+            None,
             &mut quiet_deadline(started + waits.answer),
         );
         let elapsed = started.elapsed();
@@ -3219,6 +3236,7 @@ pub(crate) mod tests {
                 1,
                 0,
                 stop(),
+                None,
                 &mut quiet_deadline(Instant::now() + WAITS.stop)
             ),
             Ok(WorkspaceResponse::Ended(workspace::Ended {
@@ -3231,6 +3249,7 @@ pub(crate) mod tests {
                 1,
                 1,
                 stop(),
+                None,
                 &mut quiet_deadline(Instant::now() + WAITS.stop)
             ),
             Ok(WorkspaceResponse::Failure(failure))
@@ -4122,6 +4141,7 @@ pub(crate) mod tests {
     fn fake_eon_times_out_an_accepted_incomplete_request() {
         let (socket, mut eon) = FakeEon::bound();
         let request = workspace::encode_request(&WorkspaceRequest {
+            consent: None,
             id: "req-1".into(),
             caller: None,
             action: WorkspaceAction::Workspace(workspace::WorkspaceAction::Inspect),
@@ -4182,7 +4202,7 @@ pub(crate) mod tests {
             active_build: "g1-00000000000000000000000000000001".into(),
             workspace: "s1".into(),
             active_workspace: "s1".into(),
-            workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+            workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                 id: "s1".into(),
                 persistent_id: Some(format!("ps-{:048x}", 1)),
                 registration_error: None,
@@ -4205,7 +4225,7 @@ pub(crate) mod tests {
                 id: "t1".into(),
                 directory: b"/tmp/eon".to_vec(),
                 selected_pane: Some("p1".into()),
-                columns: vec![eon_workspace_protocol::v52::Column {
+                columns: vec![eon_workspace_protocol::current::Column {
                     panes: vec![Pane {
                         label: "p1".into(),
                         pinned_name: None,
@@ -4220,7 +4240,7 @@ pub(crate) mod tests {
                 }],
                 attention_rollup: None,
             }],
-            geometry: eon_workspace_protocol::v52::PopupGeometry {
+            geometry: eon_workspace_protocol::current::PopupGeometry {
                 side_margin: 8.0,
                 vertical_margin: 4.0,
             },
@@ -4240,7 +4260,7 @@ pub(crate) mod tests {
             claude_quota_failure: None,
             running: None,
             busy: None,
-            sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+            sidebar: eon_workspace_protocol::current::Sidebar::Open,
             attention_queue: Vec::new(),
         }
     }
@@ -4253,7 +4273,7 @@ pub(crate) mod tests {
             id: "t2".into(),
             directory: b"/tmp/nova".to_vec(),
             selected_pane: Some("p2".into()),
-            columns: vec![eon_workspace_protocol::v52::Column {
+            columns: vec![eon_workspace_protocol::current::Column {
                 panes: vec![Pane {
                     label: "p2".into(),
                     pinned_name: None,
@@ -4379,6 +4399,7 @@ pub(crate) mod tests {
                 1,
                 0,
                 req,
+                None,
                 &mut quiet_deadline(Instant::now() + WAITS.stop),
             ))
             .ok()

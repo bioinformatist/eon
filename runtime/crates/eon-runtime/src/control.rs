@@ -8,13 +8,13 @@ use eon_process::socket::{self, StaleSocketError, bound_io, connect_unix_stream}
 pub(super) use eon_process::socket::{
     SocketIdentity, StreamSocketProbe, probe_stream_socket, socket_identity_from,
 };
-use eon_workspace_protocol::stop;
-use eon_workspace_protocol::v52::{
-    Action, Error as ProtocolError, Failure, HEADER_BYTES, LifecycleResponse, MAX_DETAIL_BYTES,
-    Request, Response, Runtime, SendTarget, VERSION, WorkspaceAction, declared_message_len,
-    declared_response_len, decode_lifecycle_response, decode_request, decode_response,
-    encode_lifecycle_response, encode_request, encode_response,
+use eon_workspace_protocol::current::{
+    Action, CloseConsent, Error as ProtocolError, Failure, HEADER_BYTES, LifecycleResponse,
+    MAX_DETAIL_BYTES, Request, Response, Runtime, SendTarget, VERSION, WorkspaceAction,
+    declared_message_len, declared_response_len, decode_lifecycle_response, decode_request,
+    decode_response, encode_lifecycle_response, encode_request, encode_response,
 };
+use eon_workspace_protocol::stop;
 use orbit_protocol::management::{terminal_number, valid_run_id};
 use rustix::event::{PollFd, PollFlags};
 use std::{
@@ -319,6 +319,19 @@ pub(super) fn send_action_on(
     send_prepared_action(stream, prepare_action(caller, action)?, None)
 }
 
+pub(super) fn send_close_on(
+    stream: UnixStream,
+    caller: Option<String>,
+    action: Action,
+    consent: CloseConsent,
+) -> Result<ControlResponse, EndpointFailure> {
+    send_prepared_action(
+        stream,
+        prepare_request(caller, action, Some(consent))?,
+        None,
+    )
+}
+
 fn is_lifecycle(action: &Action) -> bool {
     matches!(
         action,
@@ -335,6 +348,14 @@ fn prepare_action(
     caller: Option<String>,
     action: Action,
 ) -> Result<(bool, Vec<u8>, Duration), EndpointFailure> {
+    prepare_request(caller, action, None)
+}
+
+fn prepare_request(
+    caller: Option<String>,
+    action: Action,
+    consent: Option<CloseConsent>,
+) -> Result<(bool, Vec<u8>, Duration), EndpointFailure> {
     let timeout = if matches!(
         action,
         Action::Workspace(WorkspaceAction::ReloadPresentation { .. })
@@ -349,6 +370,7 @@ fn prepare_action(
     };
     let lifecycle = is_lifecycle(&action);
     let request = encode_request(&Request {
+        consent: consent.map(Box::new),
         id: request_id(),
         caller,
         action,
@@ -693,6 +715,7 @@ pub(super) fn probe_launch_mode(socket: &Path) -> Result<LaunchMode, EndpointFai
             | Response::Text(_)
             | Response::Sent(_)
             | Response::History(_)
+            | Response::Edited { .. }
             | Response::Editing(_),
         )
         | ControlResponse::Lifecycle(_) => Err(EndpointFailure::new(
@@ -1305,6 +1328,16 @@ fn read_incoming(stream: &mut impl Source, deadline: Instant) -> Result<Incoming
     message.resize(length, 0);
     read(&mut message[HEADER_BYTES..]).map_err(|error| workspace(incomplete(error)))?;
     let request = decode_request(&message).map_err(|error| workspace(protocol_failure(error)))?;
+    let consent = match &request.action {
+        Action::CloseColumn { consent, .. } => consent.as_ref(),
+        _ => request.consent.as_deref(),
+    };
+    if consent.is_some_and(|grant| !grant.runs.iter().all(|run| valid_run_id(run))) {
+        return Err(workspace(failure(
+            "malformed-action",
+            "close consent requires canonical run- IDs",
+        )));
+    }
     match &request.action {
         Action::SendTerminal {
             target:
@@ -1315,13 +1348,6 @@ fn read_incoming(stream: &mut impl Source, deadline: Instant) -> Result<Incoming
         } if terminal_number(terminal).is_none() => Err(workspace(failure(
             "malformed-action",
             "expected terminal must be a canonical terminal-N ID",
-        ))),
-        Action::CloseColumn {
-            consent: Some(consent),
-            ..
-        } if !consent.runs.iter().all(|run| valid_run_id(run)) => Err(workspace(failure(
-            "malformed-action",
-            "close consent requires canonical run- IDs",
         ))),
         _ => Ok(Incoming::Request(request)),
     }
@@ -1547,7 +1573,7 @@ fn read_timed(
 
 #[cfg(test)]
 pub(crate) fn test_history(bytes: usize) -> Response {
-    use eon_workspace_protocol::v52::{Screen, TargetId, TerminalHistory, TerminalTarget};
+    use eon_workspace_protocol::current::{Screen, TargetId, TerminalHistory, TerminalTarget};
     Response::History(TerminalHistory {
         target: TerminalTarget {
             workspace: "s1".into(),
@@ -1787,6 +1813,7 @@ pub(super) mod tests {
     fn handle_client_dispatches_buffered_request_after_peer_closes() {
         let (stream, mut peer) = UnixStream::pair().unwrap();
         let request = super::Request {
+            consent: None,
             id: "r1".into(),
             caller: None,
             action: super::Action::Workspace(super::WorkspaceAction::InspectRuntime),
@@ -1898,6 +1925,7 @@ pub(super) mod tests {
         let (stream, mut peer) = UnixStream::pair().unwrap();
         stream.set_nonblocking(true).unwrap();
         let request = super::Request {
+            consent: None,
             id: "r1".into(),
             caller: None,
             action: super::Action::Workspace(super::WorkspaceAction::Inspect),
@@ -1932,6 +1960,7 @@ pub(super) mod tests {
     fn a_dribbling_request_is_bounded_by_one_whole_request_deadline() {
         use eon_workspace_protocol::stop;
         let action = super::encode_request(&super::Request {
+            consent: None,
             id: "d".repeat(100),
             caller: None,
             action: super::Action::Workspace(super::WorkspaceAction::Inspect),

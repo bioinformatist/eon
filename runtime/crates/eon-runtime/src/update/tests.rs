@@ -961,23 +961,31 @@ fn a_window_that_cannot_read_its_own_record_refuses_internally() {
     );
 }
 
+/// Whether `source` names EONW's codec: `current::`, or a versioned module path
+/// (`v48::`, `crate::v48`, any version).
+fn names_workspace_module(source: &str) -> bool {
+    source.contains("crate::v")
+        || source.contains("current::")
+        || source.match_indices('v').any(|(at, _)| {
+            let after = source[at + 1..].trim_start_matches(|c: char| c.is_ascii_digit());
+            after.len() < source.len() - at - 1 && after.starts_with("::")
+        })
+}
+
 #[test]
 fn the_endpoint_module_names_no_workspace_module() {
-    // The Runtime side of EONU never learns EONW either: no versioned
-    // module path (`v52::`, `crate::v52`, any version) in update.rs.
+    // The Runtime side of EONU never learns EONW.
     let source = include_str!("../update.rs");
-    let bytes = source.as_bytes();
-    for (at, _) in source.match_indices('v') {
-        let digits = bytes[at + 1..]
-            .iter()
-            .take_while(|byte| byte.is_ascii_digit())
-            .count();
-        assert!(
-            digits == 0 || !source[at + 1 + digits..].starts_with("::"),
-            "update.rs names a versioned module at byte {at}"
-        );
+    assert!(!names_workspace_module(source));
+    for named in [
+        "use eon_workspace_protocol::current::VERSION;",
+        "crate::current::VERSION",
+        "use eon_workspace_protocol::v52::VERSION;",
+        "crate::v52",
+    ] {
+        assert!(names_workspace_module(named), "{named}");
     }
-    assert!(!source.contains("crate::v"));
+    assert!(!names_workspace_module("std::thread::current().id()"));
 }
 
 #[test]

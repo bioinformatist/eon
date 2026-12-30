@@ -7,7 +7,7 @@ use crate::application::tests::{
 use crate::rune_candidate::fixture_messages;
 use crate::rune_candidate::offscreen_frame;
 use crate::rune_candidate::rune_host::grid_view;
-use eon_workspace_protocol::v52::{Response, Sidebar, Snapshot};
+use eon_workspace_protocol::current::{Response, Sidebar, Snapshot};
 use std::{ffi::OsString, os::unix::fs::PermissionsExt, sync::mpsc};
 use winit::{
     event::{DeviceId, Touch, TouchPhase},
@@ -259,7 +259,7 @@ fn macos_quit_follows_the_close_policy_and_quits_only_an_exiting_venus() {
         assert_eq!(host.app.quit, QuitProgress::Inspecting(0, false));
     }
     let inspect = Outgoing::Action(WorkspaceAction::Workspace(CommonAction::Inspect));
-    assert_eq!(queued.try_recv().unwrap(), (inspect, Some(0)));
+    assert_eq!(queued.try_recv().unwrap(), (inspect, Some(0), None));
     assert!(queued.try_recv().is_err());
     // A failed Stop leaves the window, and the next Quit detaches and ends Venus.
     let ended = Recorder::default();
@@ -270,7 +270,7 @@ fn macos_quit_follows_the_close_policy_and_quits_only_an_exiting_venus() {
     host.app.quit = QuitProgress::Stopping(1);
     host.app
         .handle_workspace(WorkspaceEvent::Response(Response::Failure(
-            eon_workspace_protocol::v52::Failure {
+            eon_workspace_protocol::current::Failure {
                 code: "stop-incomplete".into(),
                 detail: "window cleanup is incomplete".into(),
             },
@@ -398,7 +398,7 @@ fn native_close_detaches_when_runtime_cannot_complete_stop() {
                 .handle_workspace(WorkspaceEvent::answered(7, false, false));
             h.app
                 .handle_workspace(WorkspaceEvent::Response(Response::Failure(
-                    eon_workspace_protocol::v52::Failure {
+                    eon_workspace_protocol::current::Failure {
                         code: "stop-incomplete".into(),
                         detail: "window cleanup is incomplete".into(),
                     },
@@ -2078,6 +2078,10 @@ fn a_rune_modal_unmount_keeps_a_pending_stack_close_and_terminal_focus() {
         Outgoing::Action(WorkspaceAction::CloseColumn {
             pane: "p1".into(),
             consent: Some(CloseConsent {
+                workspace: "s1".into(),
+                tab: Some("t1".into()),
+                check_busy: false,
+                override_ids: Vec::new(),
                 generation: "g7".into(),
                 runs: runs.iter().map(|run| run.to_string()).collect(),
                 end: CloseEnd::Column,
@@ -2098,7 +2102,7 @@ fn a_rune_modal_unmount_keeps_a_pending_stack_close_and_terminal_focus() {
 
     // Confirm with Return: send_close moves focus to Terminal and requests the consented close.
     dialog_enter(&mut rig.rt.state.app);
-    let (confirmed, ticket) = queued.try_recv().expect("confirmed request");
+    let (confirmed, ticket, _) = queued.try_recv().expect("confirmed request");
     assert_eq!(confirmed, close_req(&["run-p1"]));
     let ticket = ticket.unwrap();
     rig.frames(2);
@@ -2159,7 +2163,7 @@ fn a_rune_modal_unmount_keeps_a_pending_stack_close_and_terminal_focus() {
     // Re-confirming the changed prompt keeps the same generation with only the new run IDs.
     age_prompt(&mut rig.rt.state.app);
     dialog_enter(&mut rig.rt.state.app);
-    let (reconfirmed, ticket) = queued.try_recv().expect("reconfirmed request");
+    let (reconfirmed, ticket, _) = queued.try_recv().expect("reconfirmed request");
     assert_eq!(reconfirmed, close_req(&["run-p1-next", "run-p2"]));
     rig.rt
         .state
@@ -2257,7 +2261,7 @@ fn a_workspace_wake_projects_the_last_snapshot_and_recovers_focus_in_one_build()
 
 #[test]
 fn unrelated_snapshots_preserve_warm_dialogs_and_the_next_sidebar_scroll() {
-    use eon_workspace_protocol::v52::{
+    use eon_workspace_protocol::current::{
         Attention, AttentionState, QuotaFailure, QuotaFailureReason,
     };
     let mut host = busy_host(|| {});
@@ -2350,7 +2354,7 @@ fn rune_inbox_updates_and_resize_do_not_build_the_legacy_dialog() {
 
 #[test]
 fn quota_clock_changes_settle_without_the_clock_chip() {
-    use eon_workspace_protocol::v52::{CodexQuota, CodexQuotaState, QuotaWindow};
+    use eon_workspace_protocol::current::{CodexQuota, CodexQuotaState, QuotaWindow};
     let mut host = busy_host(|| {});
     let app = &mut host.app;
     app.bar_items = vec![BarItem::CodexQuota5h];
@@ -3578,7 +3582,7 @@ fn set_menu_peer(host: &mut Host, generation: &str, count: usize) -> WindowMenuA
     let action = WindowMenuAction::peer(&peer);
     let mut peers = vec![peer.clone()];
     peers.extend(
-        (1..count).map(|i| eon_workspace_protocol::v52::WindowEntry {
+        (1..count).map(|i| eon_workspace_protocol::current::WindowEntry {
             window: Some(format!("w-{i:08x}")),
             generation: format!("g1-{i:032x}"),
             ..peer.clone()
@@ -3586,10 +3590,10 @@ fn set_menu_peer(host: &mut Host, generation: &str, count: usize) -> WindowMenuA
     );
     running.others = Some(peers);
     running.omitted = u16::from(count > 1);
-    snapshot.entries = vec![eon_workspace_protocol::v52::PopupEntry {
+    snapshot.entries = vec![eon_workspace_protocol::current::PopupEntry {
         id: "commands".into(),
         label: "Commands".into(),
-        shortcut: eon_workspace_protocol::v52::PopupKey::Unbound,
+        shortcut: eon_workspace_protocol::current::PopupKey::Unbound,
     }];
     host.app
         .handle_workspace(WorkspaceEvent::Response(Response::Snapshot(snapshot)));
@@ -5160,7 +5164,7 @@ fn occluded_resize_and_scale_reach_orbit_before_a_new_draw() {
 
 #[test]
 fn canonical_workspace_slots_follow_snapshot_zoom_and_popup_without_motion() {
-    use eon_workspace_protocol::v52::{Column, Sidebar, decode_response, encode_response};
+    use eon_workspace_protocol::current::{Column, Sidebar, decode_response, encode_response};
     use rune::{
         Env, Runtime,
         render::{EffectSite, Kind},
@@ -5227,7 +5231,7 @@ fn canonical_workspace_slots_follow_snapshot_zoom_and_popup_without_motion() {
                     let panes = (0..2)
                         .map(|offset| {
                             let id = format!("p{}", index * 2 + offset + 1);
-                            eon_workspace_protocol::v52::Pane {
+                            eon_workspace_protocol::current::Pane {
                                 label: id.clone(),
                                 session: format!("s{}", index * 2 + offset + 1),
                                 endpoint: format!("/tmp/unused-rune-{id}.sock").into_bytes(),
@@ -5455,7 +5459,7 @@ impl<'a> Readback<'a> {
 #[test]
 #[ignore = "needs an isolated Vulkan or Metal adapter, see venus/docs/DEVELOPMENT.md"]
 fn partitioned_workspace_pixels_match_the_full_venus_painter() {
-    use eon_workspace_protocol::v52::{Column, Sidebar};
+    use eon_workspace_protocol::current::{Column, Sidebar};
 
     let gpu = rune::render::Gpu::headless();
     let size = (1280, 800);
@@ -5488,7 +5492,7 @@ fn partitioned_workspace_pixels_match_the_full_venus_painter() {
     let pane = snapshot.tabs[0].columns[0].panes[0].clone();
     snapshot.tabs[0].columns.push(Column {
         expanded: "p2".into(),
-        panes: vec![eon_workspace_protocol::v52::Pane {
+        panes: vec![eon_workspace_protocol::current::Pane {
             id: "p2".into(),
             label: "p2".into(),
             session: "s2".into(),
@@ -6465,11 +6469,11 @@ fn rune_heading_accessibility_matches_winit_and_routes_only_admitted_actions() {
         .snapshot()
         .unwrap()
         .clone();
-    attention_snap.sidebar = eon_workspace_protocol::v52::Sidebar::Open;
+    attention_snap.sidebar = eon_workspace_protocol::current::Sidebar::Open;
     attention_snap.tabs[0].columns[0].panes[0].attention =
-        Some(eon_workspace_protocol::v52::Attention {
-            state: eon_workspace_protocol::v52::AttentionState::NeedsInput,
-            record: Some(eon_workspace_protocol::v52::AttentionRecord {
+        Some(eon_workspace_protocol::current::Attention {
+            state: eon_workspace_protocol::current::AttentionState::NeedsInput,
+            record: Some(eon_workspace_protocol::current::AttentionRecord {
                 kind: None,
                 progress: None,
                 app: "claude-code".into(),
@@ -6482,7 +6486,7 @@ fn rune_heading_accessibility_matches_winit_and_routes_only_admitted_actions() {
             }),
         });
     attention_snap.tabs[0].attention_rollup =
-        Some(eon_workspace_protocol::v52::AttentionState::NeedsInput);
+        Some(eon_workspace_protocol::current::AttentionState::NeedsInput);
     waiting
         .rt
         .state
@@ -6792,7 +6796,7 @@ fn rune_heading_accessibility_reads_columns_left_to_right() {
     snap.tabs[0].columns[0].panes[0].live = false;
     snap.tabs[0].columns[1].panes[0].label = "p2  Review · ../repo".into();
     snap.tabs[0].columns[1].panes[0].live = true;
-    let extra = eon_workspace_protocol::v52::Pane {
+    let extra = eon_workspace_protocol::current::Pane {
         id: "p4".into(),
         label: "p4  unavailable".into(),
         pinned_name: None,
@@ -6925,7 +6929,7 @@ fn rune_heading_accessibility_reads_columns_left_to_right() {
 #[test]
 fn empty_sidebar_hide_releases_focus() {
     use accesskit::Action;
-    use eon_workspace_protocol::v52::{Attention, AttentionState::Unavailable};
+    use eon_workspace_protocol::current::{Attention, AttentionState::Unavailable};
     use winit::keyboard::{KeyLocation::Standard, NamedKey};
 
     let mut rig = HeadingRig::capturing_at(busy_host(|| {}), true, FULL);
@@ -6990,7 +6994,7 @@ fn empty_sidebar_hide_releases_focus() {
 fn rune_hide_buttons_publish_their_bounds_and_route_actions() {
     use crate::HeadingAction::{HidePopup, HideSidebar};
     use accesskit::{Action, Rect, Role};
-    use eon_workspace_protocol::v52::PopupTarget;
+    use eon_workspace_protocol::current::PopupTarget;
 
     for (action, label, snapshot, request) in [
         (
@@ -7584,7 +7588,9 @@ fn unfocused_terminal_title_change_updates_accesskit_node_name() {
 fn heading_presses_send_eon_their_own_requests() {
     use crate::transport::tests::{FakeEon, TestSocket};
     use crate::{HeadingAction, PaneHeaderAction};
-    use eon_workspace_protocol::v52::{Action as WorkspaceAction, WorkspaceAction as CommonAction};
+    use eon_workspace_protocol::current::{
+        Action as WorkspaceAction, WorkspaceAction as CommonAction,
+    };
     use std::os::unix::net::UnixListener;
 
     let socket = TestSocket::new();
@@ -7776,8 +7782,8 @@ fn heading_snapshot(
     per_column: usize,
     popup: bool,
     sidebar: bool,
-) -> eon_workspace_protocol::v52::Snapshot {
-    use eon_workspace_protocol::v52::{Column, Sidebar};
+) -> eon_workspace_protocol::current::Snapshot {
+    use eon_workspace_protocol::current::{Column, Sidebar};
     let mut snapshot = busy_window_snapshot(b"/tmp/unused-rune-peer.sock".to_vec());
     snapshot.sidebar = if sidebar {
         Sidebar::Open
@@ -7793,7 +7799,7 @@ fn heading_snapshot(
             let panes = (0..per_column)
                 .map(|offset| {
                     let id = format!("p{}", index * per_column + offset + 1);
-                    eon_workspace_protocol::v52::Pane {
+                    eon_workspace_protocol::current::Pane {
                         label: id.clone(),
                         session: format!("s{}", index * per_column + offset + 1),
                         endpoint: format!("/tmp/unused-rune-{id}.sock").into_bytes(),
@@ -7939,7 +7945,7 @@ fn check_heading_hover(rig: &HeadingRig, context: &dyn Fn() -> String) {
 #[test]
 fn seeded_heading_steps_keep_input_on_attested_controls() {
     use accesskit::Action;
-    use eon_workspace_protocol::v52::{decode_response, encode_response};
+    use eon_workspace_protocol::current::{decode_response, encode_response};
 
     for seed in 0_u64..8 {
         let mut rig = HeadingRig::new(busy_host(|| {}));
@@ -8939,7 +8945,7 @@ fn show_tab(rig: &mut HeadingRig, count: usize, shown: &str, frames: usize) {
     rig.frames(frames);
 }
 
-fn close_rig() -> (HeadingRig, mpsc::Receiver<(Outgoing, Option<u64>)>) {
+fn close_rig() -> (HeadingRig, mpsc::Receiver<crate::transport::WorkerItem>) {
     let mut rig = HeadingRig::new(busy_host(|| {}));
     let (transport, queued) = WorkspaceTransport::capture();
     rig.rt.state.app.workspace_transport = Some(transport);
@@ -9000,7 +9006,7 @@ fn close_waits_for_the_snapshot_after_hidden_popups_overflow() {
                 app.handle_workspace(WorkspaceEvent::answered(ticket + 1, false, false))
             }
             "refused" | "retry" => app.handle_workspace(WorkspaceEvent::Response(
-                Response::Failure(eon_workspace_protocol::v52::Failure {
+                Response::Failure(eon_workspace_protocol::current::Failure {
                     code: "denied".into(),
                     detail: "refused".into(),
                 }),
@@ -9080,7 +9086,7 @@ fn a_shown_selection_fixes_the_close_target_before_the_sidebar_answer() {
         let selection = queued.try_recv().unwrap().1.unwrap();
         app.input.set_modifiers(M::ALT | M::SHIFT);
         press_key(app, KeyCode::KeyH);
-        let (action, sidebar) = queued.try_recv().unwrap();
+        let (action, sidebar, _) = queued.try_recv().unwrap();
         assert_eq!(action, Outgoing::Action(WorkspaceAction::ToggleSidebar));
         app.input
             .set_modifiers(if tabs { M::ALT | M::SHIFT } else { M::ALT });
@@ -9170,7 +9176,7 @@ fn close_shortcuts_wait_for_the_selection_answer() {
             rig.rt.state.app.handle_workspace(snapshot_event(initial));
             rig.frames(4);
         }
-        let next = || queued.try_recv().ok().map(|(action, _)| action);
+        let next = || queued.try_recv().ok().map(|(action, _, _)| action);
         let pane = |id: &str| Outgoing::Action(ClosePane { pane: id.into() });
         let immediate = |app: &mut Application, id| {
             app.input.set_modifiers(M::ALT);
@@ -9221,7 +9227,7 @@ fn close_shortcuts_wait_for_the_selection_answer() {
             press(&mut rig.rt.state.app, modifiers, code);
             Workspace(action)
         };
-        let (sent, ticket) = queued.try_recv().unwrap();
+        let (sent, ticket, _) = queued.try_recv().unwrap();
         assert_eq!(sent, Outgoing::Action(selection), "{case}");
         let ticket = ticket.unwrap();
         let app = &mut rig.rt.state.app;
@@ -9410,7 +9416,7 @@ fn close_shortcuts_wait_for_the_selection_answer() {
 fn enter_for_a_retired_last_tab_warning_never_reaches_the_shell() {
     use ElementState::{Pressed, Released};
     use KeyCode::{Enter, KeyW, KeyX};
-    use eon_workspace_protocol::v52::Failure;
+    use eon_workspace_protocol::current::Failure;
     use winit::keyboard::{KeyLocation::Standard, NamedKey};
     let freeze_guard = |app: &mut Application, before: Instant| {
         let at = app.final_prompt_retired.unwrap();
@@ -9522,6 +9528,236 @@ fn enter_for_a_retired_last_tab_warning_never_reaches_the_shell() {
 }
 
 #[test]
+fn a_late_close_counts_untracked_runs_and_names_a_reduced_end() {
+    use crate::scene::DialogScene;
+    use eon_workspace_protocol::current::{CloseScope, UntrackedRun};
+    let mut scope = super::super::tests::chrome::close_scope("p1");
+    scope.pane = None;
+    scope.end = CloseEnd::Window;
+    scope.untracked.push(UntrackedRun {
+        terminal: "terminal-7".into(),
+        run: "run-7".into(),
+    });
+    let snap = heading_snapshot(1, 1, false, false);
+    let metrics = crate::render::CellMetrics::for_scale(1.0);
+    let draw = |scope: &CloseScope| {
+        DialogScene::close_last_tab(
+            Some((scope, if scope.pane.is_some() { "pane" } else { "tab" })),
+            &snap.tabs[0],
+            scope.pane.as_deref(),
+            &[],
+            None,
+            None,
+            PhysicalSize::new(1280, 800),
+            metrics,
+            0.0,
+            &crate::CellText(metrics),
+        )
+    };
+    let quit = draw(&scope);
+    assert_eq!(
+        quit.kind.subtitle(),
+        "This quits the window and stops 2 terminals."
+    );
+    assert_eq!(quit.groups[0].rows[1].action, "terminal-7 · in no tab");
+    scope.end = CloseEnd::Target;
+    scope.untracked.clear();
+    let tab = draw(&scope);
+    assert_eq!(tab.kind.title(), "Close this tab?");
+    assert_eq!(
+        tab.kind.subtitle(),
+        "This tab changed. This stops 1 terminal."
+    );
+    assert!(tab.kind.enter_closes());
+    scope.pane = Some("p1".into());
+    scope.terminals[0].busy = true;
+    let pane = draw(&scope);
+    assert_eq!(pane.kind.title(), "Close this pane?");
+    assert_eq!(
+        pane.kind.subtitle(),
+        "This pane changed. This stops 1 terminal; 1 still running."
+    );
+}
+
+#[test]
+fn enter_cannot_upgrade_a_drawn_session_warning_to_quit() {
+    let (mut rig, queued) = close_rig();
+    let mut snapshot = heading_snapshot(1, 1, false, false);
+    let mut other = snapshot.workspaces[0].clone();
+    other.id = "s2".into();
+    snapshot.workspaces.push(other);
+    let app = &mut rig.rt.state.app;
+    app.warning_close_last_tab = true;
+    app.handle_workspace(snapshot_event(snapshot.clone()));
+    rig.frames(4);
+    let app = &mut rig.rt.state.app;
+    app.pane_button("p1", PaneHeaderAction::Close, true);
+    rig.frames(4);
+    let app = &mut rig.rt.state.app;
+    assert!(app.close_prompt.as_ref().unwrap().shown.is_some());
+    snapshot.workspaces.pop();
+    app.handle_workspace(snapshot_event(snapshot));
+    dialog_enter(app);
+    assert!(queued.try_recv().is_err());
+    rig.frames(4);
+    dialog_enter(&mut rig.rt.state.app);
+    assert_eq!(queued.try_recv().unwrap().2.unwrap().end, CloseEnd::Window);
+}
+
+#[test]
+fn an_enter_in_flight_cannot_accept_a_late_final_pane_question() {
+    use super::super::tests::chrome::close_scope;
+
+    let (mut rig, queued) = close_rig();
+    rig.rt
+        .state
+        .app
+        .handle_workspace(snapshot_event(heading_snapshot(1, 1, true, false)));
+    rig.frames(4);
+    let app = &mut rig.rt.state.app;
+    app.warning_close_last_tab = true;
+    app.heading_button(crate::HeadingAction::HidePopup, true);
+    let (_, dismissal, grant) = queued.try_recv().unwrap();
+    assert_eq!(grant.unwrap().end, CloseEnd::Target);
+    app.handle_workspace(WorkspaceEvent::answered(dismissal.unwrap(), true, false));
+    assert!(
+        app.workspace_model.snapshot().unwrap().tabs[0]
+            .selected_popup
+            .is_some()
+    );
+    app.input.set_modifiers(ModifiersState::ALT);
+    press_key(app, KeyCode::KeyW);
+    let (close, ticket, grant) = queued.try_recv().unwrap();
+    assert_eq!(grant.unwrap().end, CloseEnd::Target);
+    assert!(
+        matches!(&close, Outgoing::Action(WorkspaceAction::ClosePane { pane }) if pane == "p1")
+    );
+    assert!(app.close_prompt.is_none());
+
+    let current = heading_snapshot(1, 1, false, false);
+    let mut scope = close_scope("p1");
+    scope.end = CloseEnd::Window;
+    scope.generation.clone_from(&current.generation);
+    scope.terminals[0]
+        .target
+        .terminal
+        .clone_from(&current.tabs[0].panes().next().unwrap().session);
+    app.handle_workspace(WorkspaceEvent::Response(Response::Confirm(scope)));
+    app.handle_workspace(WorkspaceEvent::answered(ticket.unwrap(), false, false));
+    app.handle_workspace(snapshot_event(current));
+    rig.frames(4);
+
+    let app = &mut rig.rt.state.app;
+    app.input.set_modifiers(ModifiersState::empty());
+    let prompt = app
+        .close_prompt
+        .as_mut()
+        .expect("Runtime asked before stopping p1");
+    assert!(matches!(prompt.target, PromptTarget::CloseTab { .. }));
+    prompt.shown.as_mut().unwrap().turn = app.turns;
+    dialog_enter(app);
+    assert!(queued.try_recv().is_err());
+    let shown = app.close_prompt.as_mut().unwrap().shown.as_mut().unwrap();
+    shown.at = shown.at.checked_sub(CONFIRM_DELAY).unwrap();
+    app.turns = shown.turn.wrapping_add(2);
+    dialog_enter(app);
+    let (retry, _, grant) = queued.try_recv().unwrap();
+    assert_eq!(retry, close);
+    assert_eq!(grant.unwrap().end, CloseEnd::Window);
+    assert!(queued.try_recv().is_err());
+}
+
+#[test]
+fn a_late_close_question_never_opens_behind_another_dialog() {
+    use super::super::tests::chrome::close_scope;
+
+    for dialog in ["menu", "prompt"] {
+        let (mut rig, queued) = close_rig();
+        let current = heading_snapshot(1, 1, false, false);
+        let app = &mut rig.rt.state.app;
+        let mut opened = heading_snapshot(1, 1, true, false);
+        // The window menu opens only over a snapshot that lists the running windows.
+        opened.running = busy_window_snapshot(Vec::new()).running;
+        app.handle_workspace(snapshot_event(opened));
+        rig.frames(4);
+        let app = &mut rig.rt.state.app;
+        app.warning_close_last_tab = true;
+        app.heading_button(crate::HeadingAction::HidePopup, true);
+        let (_, dismissal, _) = queued.try_recv().unwrap();
+        app.handle_workspace(WorkspaceEvent::answered(dismissal.unwrap(), true, false));
+        app.input.set_modifiers(ModifiersState::ALT);
+        press_key(app, KeyCode::KeyW);
+        app.input.set_modifiers(ModifiersState::empty());
+        let (_, ticket, _) = queued.try_recv().unwrap();
+        assert!(app.close_prompt.is_none());
+        if dialog == "menu" {
+            app.set_window_menu(true);
+            assert!(app.window_menu.open);
+        } else {
+            app.change_dialog(|app| {
+                app.close_prompt = Some(ClosePrompt::new(PromptTarget::QuitWindow));
+            });
+        }
+
+        let mut scope = close_scope("p1");
+        scope.end = CloseEnd::Window;
+        scope.generation.clone_from(&current.generation);
+        app.handle_workspace(WorkspaceEvent::Response(Response::Confirm(scope)));
+        app.handle_workspace(WorkspaceEvent::answered(ticket.unwrap(), false, false));
+        if dialog == "menu" {
+            assert!(app.close_prompt.is_none(), "hidden behind the open menu");
+            // One Escape still reaches the menu the person sees.
+            press_key(app, KeyCode::Escape);
+            assert!(!app.window_menu.open);
+        } else {
+            let prompt = app.close_prompt.as_ref().unwrap();
+            assert!(matches!(prompt.target, PromptTarget::QuitWindow));
+        }
+        assert!(queued.try_recv().is_err());
+    }
+}
+
+#[test]
+fn every_native_close_path_states_its_end() {
+    use ModifiersState as M;
+    for path in ["pane", "tab", "bar", "hide", "toggle"] {
+        let (mut rig, queued) = close_rig();
+        if matches!(path, "hide" | "toggle") {
+            rig.rt
+                .state
+                .app
+                .handle_workspace(snapshot_event(heading_snapshot(1, 1, true, false)));
+            rig.frames(4);
+        } else {
+            show_tab(&mut rig, 2, "t1", 4);
+        }
+        let app = &mut rig.rt.state.app;
+        app.warning_close_last_tab = true;
+        match path {
+            "bar" => app.activate_workspace_header(crate::WorkspaceHeaderControl::CloseTab),
+            "hide" => app.heading_button(crate::HeadingAction::HidePopup, true),
+            _ => {
+                app.input.set_modifiers(if path == "pane" {
+                    M::ALT
+                } else {
+                    M::ALT | M::SHIFT
+                });
+                press_key(
+                    app,
+                    if path == "toggle" {
+                        KeyCode::KeyY
+                    } else {
+                        KeyCode::KeyW
+                    },
+                );
+            }
+        }
+        let (_, _, grant) = queued.try_recv().unwrap();
+        assert_eq!(grant.unwrap().end, CloseEnd::Target, "{path}");
+    }
+}
+
+#[test]
 fn a_quick_close_asks_before_ending_the_last_pane_or_tab() {
     use super::super::tests::chrome::close_scope;
     use KeyCode::{Escape, KeyW};
@@ -9566,7 +9802,7 @@ fn a_quick_close_asks_before_ending_the_last_pane_or_tab() {
         let app = &mut rig.rt.state.app;
         app.warning_close_last_tab = case != "off";
         let mut snapshot = app.workspace_model.snapshot().unwrap().clone();
-        let next = || queued.try_recv().ok().map(|(action, _)| action);
+        let next = || queued.try_recv().ok().map(|(action, _, _)| action);
         let button = |app: &mut Application| app.pane_button("p1", PaneHeaderAction::Close, true);
         match case {
             "same" => press(app, M::ALT, KeyW),
@@ -9590,7 +9826,7 @@ fn a_quick_close_asks_before_ending_the_last_pane_or_tab() {
             }
             _ => button(app),
         }
-        let Ok((Outgoing::Action(first), Some(ticket))) = queued.try_recv() else {
+        let Ok((Outgoing::Action(first), Some(ticket), _)) = queued.try_recv() else {
             failures.push(format!("{case}: missing first request or ticket"));
             continue;
         };
@@ -9725,7 +9961,7 @@ fn stale_accessible_close_tab_never_closes_the_tab_shown_in_its_place() {
     for (key, closed) in [(old, None), (new, Some(Outgoing::Action(close)))] {
         rig.rt.accessibility_action(&key, Click, None);
         rig.frame();
-        assert_eq!(queued.try_recv().ok().map(|(action, _)| action), closed);
+        assert_eq!(queued.try_recv().ok().map(|(action, _, _)| action), closed);
     }
 }
 
@@ -9750,7 +9986,7 @@ fn held_close_tab_press_closes_only_the_tab_it_began_on() {
         assert!(rig.rt.state.app.header_press.is_some());
         show_tab(&mut rig, count, shown, frames);
         left(&mut rig.rt.state, ElementState::Released);
-        let sent = queued.try_recv().ok().map(|(action, _)| action);
+        let sent = queued.try_recv().ok().map(|(action, _, _)| action);
         assert_eq!(sent, closed, "{count} tabs, {shown} shown, {frames} frames");
     }
 }
@@ -9882,7 +10118,7 @@ fn slow_notice_wiring_holds_through_answer_and_clears_after_hold() {
 #[test]
 fn terminal_failures_outrank_workspace_notice() {
     use TransportEvent::{InvalidInput, Lost, Server};
-    use eon_workspace_protocol::v52::Failure;
+    use eon_workspace_protocol::current::Failure;
 
     let paste = clipboard_paste_notice("The native clipboard contains no text");
     let invalid = Some(InvalidInput("bad".into()));
@@ -9958,7 +10194,7 @@ fn terminal_failures_outrank_workspace_notice() {
 
 #[test]
 fn a_zoom_refusal_outranks_copy_success_and_omitted_images_but_not_a_failed_write() {
-    use eon_workspace_protocol::v52::Failure;
+    use eon_workspace_protocol::current::Failure;
 
     let mut host = busy_host(|| {});
     let app = &mut host.app;
@@ -10027,7 +10263,7 @@ fn standalone_startup_admits_ui_font_in_rune_and_falls_back_on_rejection() {
 }
 
 fn inbox_host_with_timestamped_entry() -> Host {
-    use eon_workspace_protocol::v52::{Attention, AttentionRecord, AttentionState, QueueEntry};
+    use eon_workspace_protocol::current::{Attention, AttentionRecord, AttentionState, QueueEntry};
     let mut host = busy_host(|| {});
     host.app.bar_items.clear();
     let mut snapshot = host.app.workspace_model.snapshot().unwrap().clone();

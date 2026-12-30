@@ -13,7 +13,7 @@ use super::{
     control::{self, Client, ControlResponse, Incoming, PendingReplies},
     diagnostics::{DiagnosticLog, bench_trace, bench_tracing},
 };
-use eon_workspace_protocol::v52::{
+use eon_workspace_protocol::current::{
     Action, BusyTerminals, LifecycleResponse, Request, Response, WorkspaceAction,
 };
 use std::{
@@ -217,7 +217,7 @@ pub(crate) mod tests {
         control::{Incoming, failure},
         test_support::TempDir,
     };
-    use eon_workspace_protocol::v52::{
+    use eon_workspace_protocol::current::{
         Action, HEADER_BYTES, Request, Response, WorkspaceAction, declared_message_len,
         decode_response, encode_request,
     };
@@ -299,6 +299,7 @@ pub(crate) mod tests {
         stream
             .write_all(
                 &encode_request(&Request {
+                    consent: None,
                     id: id.into(),
                     caller: caller.map(str::to_owned),
                     action: Action::Workspace(action),
@@ -441,7 +442,7 @@ pub(crate) mod tests {
         let log = crate::diagnostics::DiagnosticLog::open_in(Ok(root.join("logs")), "g1-0", "eon");
         let mut pump = c.start_pump(log);
         let full = test_history(1 << 20);
-        let expected = eon_workspace_protocol::v52::encode_response(&full).unwrap();
+        let expected = eon_workspace_protocol::current::encode_response(&full).unwrap();
         let mut slow = send(&root, "slow", None, WorkspaceAction::Inspect);
         assert!(
             c.accept(|_, _| (ControlResponse::Workspace(full), false))

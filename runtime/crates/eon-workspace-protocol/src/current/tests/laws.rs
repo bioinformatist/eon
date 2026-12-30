@@ -1,4 +1,4 @@
-//! The laws of EONW v52 (EON-C10, C11, C28, C39), fuzzed with proptest.
+//! The laws of current EONW (EON-C10, C11, C28, C39), fuzzed with proptest.
 //! Requests, which any same-UID process may send a supervisor, have a
 //! structural strategy; responses and subscription messages grow from seed
 //! values by byte sweeps. Each law is stated once, for every codec it binds.
@@ -58,12 +58,12 @@ impl<T: Clone + Debug + PartialEq> Codec<T> {
     }
 
     /// `bytes`, the encoding of `value`, decode to it; its frame length is
-    /// its whole encoding, which keeps the `EONW` and version 52 prefix and
+    /// its whole encoding, which keeps the `EONW` and current version prefix and
     /// is never a Reserved Stop.
     fn round_trips(&self, value: &T, bytes: &[u8]) -> Law {
         prop_assert_eq!((self.decode)(bytes), Ok(value.clone()));
         prop_assert_eq!((self.len)(bytes), Ok(bytes.len()));
-        prop_assert_eq!(&bytes[..6], b"EONW\x34\x00");
+        prop_assert_eq!(&bytes[..6], b"EONW\x35\x00");
         prop_assert_eq!(stop::version(bytes), Some(VERSION));
         prop_assert!(!stop::is_reserved(bytes));
         Ok(())
@@ -132,6 +132,10 @@ fn responses() -> (Vec<Response>, Vec<LifecycleResponse>) {
     };
     let responses = vec![
         Response::Snapshot(snapshot()),
+        Response::Edited {
+            snapshot: snapshot(),
+            target: TargetId::Pane("p1".into()),
+        },
         Response::Snapshot(attention_queue_snapshot()),
         Response::Failure(failure.clone()),
         Response::Ended(Ended {
@@ -268,6 +272,10 @@ fn action() -> impl Strategy<Value = Action> {
         select(vec![CloseEnd::Column, CloseEnd::Session, CloseEnd::Window]),
     )
         .prop_map(|(generation, runs, end)| CloseConsent {
+            workspace: "s1".into(),
+            tab: Some("t1".into()),
+            check_busy: false,
+            override_ids: Vec::new(),
             generation,
             runs,
             end,
@@ -321,6 +329,8 @@ fn action() -> impl Strategy<Value = Action> {
             }
         }),
         1 => (tab(), popup()).prop_map(|(tab, instance)| DismissPopup(PopupTarget { tab, instance })),
+        1 => pane().prop_map(|id| Protect(TargetId::Pane(id))),
+        1 => popup().prop_map(|id| Unprotect(TargetId::Popup(id))),
         1 => pane().prop_map(|pane| ClosePane { pane }),
         4 => (pane(), prop::option::of(consent))
             .prop_map(|(pane, consent)| CloseColumn { pane, consent }),
@@ -353,6 +363,7 @@ fn action() -> impl Strategy<Value = Action> {
 
 fn request() -> impl Strategy<Value = Request> {
     (id(), prop::option::of(id()), action()).prop_map(|(id, caller, action)| Request {
+        consent: None,
         id,
         caller,
         action,
@@ -369,6 +380,7 @@ fn generated(action: &Action) {
         Workspace(SwitchWorkspace { .. } | RenameWorkspace { .. } | CloseWorkspace { .. }) => {}
         Workspace(FocusId(_) | Focus(_) | Move(_) | CloseTab { .. } | SetTabDirectory { .. }) => {}
         InputLock(_) | InvokePopup { .. } | DismissPopup(_) | CreateColumn | ClosePane { .. } => {}
+        Protect(_) | Unprotect(_) => {}
         CloseColumn { .. } | RenamePane { .. } | MovePaneSideways(_) | Edit { .. } => {}
         RevealFiles { .. } | CreatePane { .. } | LaunchTab { .. } | ToggleSidebar => {}
         SetSidebar { .. } | FocusAttention { .. } | NextAttention | PreviousAttention => {}
@@ -468,7 +480,7 @@ fn eonw_seeds_round_trip() -> Law {
     for response in &responses {
         match response {
             R::Snapshot(_) | R::Failure(_) | R::Ended(_) | R::Confirm(_) | R::Text(_) => {}
-            R::Sent(_) | R::History(_) | R::Editing(_) => {}
+            R::Sent(_) | R::History(_) | R::Editing(_) | R::Edited { .. } => {}
         }
     }
     for response in &lifecycle {

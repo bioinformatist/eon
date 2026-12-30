@@ -3,7 +3,7 @@ use super::super::{
     workspace as projection,
 };
 use super::*;
-use eon_workspace_protocol::v52::{self as wire, EventKind, Filter, Resume};
+use eon_workspace_protocol::current::{self as wire, EventKind, Filter, Resume};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 use std::os::fd::{AsFd, BorrowedFd};
 
@@ -244,6 +244,7 @@ fn subscribe(
         }
     };
     let request = wire::encode_request(&wire::Request {
+        consent: None,
         id: request_id(),
         caller,
         action,
@@ -868,7 +869,12 @@ fn has_agent_until(
         let (after, mut filter) = (None, Filter::default());
         filter.targets.push(id.into());
         let (id, action) = (request_id(), Action::Subscribe { filter, after });
-        let request = wire::encode_request(&wire::Request { id, caller, action });
+        let request = wire::encode_request(&wire::Request {
+            consent: None,
+            id,
+            caller,
+            action,
+        });
         let mut stream = stream.map_err(|error| invalid(&error.detail))?;
         stream.write_all(&request.map_err(std::io::Error::other)?)?;
         let head = match read_message(&mut stream, &stdout, deadline)? {

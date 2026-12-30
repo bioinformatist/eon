@@ -12,10 +12,10 @@ use super::supervisor::{
 };
 use super::windows::{DEFAULT_WINDOW, WINDOW_RUNTIME, canonical_window_id, valid_window_id};
 use super::workspace::{busy_json, json_inventory, json_line, json_text, object, terminal_text};
-use eon_workspace_protocol::stop;
-use eon_workspace_protocol::v52::{
+use eon_workspace_protocol::current::{
     Availability, BusyTerminals, Failure, MAX_RUNNING_WINDOWS, WindowEntry, WindowState,
 };
+use eon_workspace_protocol::stop;
 use serde::Serialize;
 use std::{
     env,
@@ -59,7 +59,7 @@ fn generation_id(input: &[u8]) -> String {
 }
 
 pub(super) fn valid_generation(value: &str) -> bool {
-    eon_workspace_protocol::v52::valid_generation(value)
+    eon_workspace_protocol::current::valid_generation(value)
 }
 
 pub(super) const SHORT_PARENT: &str = "g";
@@ -483,7 +483,7 @@ fn count_generations(
 #[derive(Debug, Default)]
 struct KnownTerminals {
     ids: Vec<String>,
-    inventory: Vec<eon_workspace_protocol::v52::TerminalInventory>,
+    inventory: Vec<eon_workspace_protocol::current::TerminalInventory>,
 }
 
 #[derive(Debug)]
@@ -535,7 +535,7 @@ impl GenerationRecord {
             .map_or_else(|| unknown.into(), |ids| ids.len().to_string())
     }
 
-    fn terminal_inventory(&self) -> Option<&[eon_workspace_protocol::v52::TerminalInventory]> {
+    fn terminal_inventory(&self) -> Option<&[eon_workspace_protocol::current::TerminalInventory]> {
         self.known_terminals().map(|t| t.inventory.as_slice())
     }
 
@@ -1790,7 +1790,7 @@ pub(super) fn stop_checked(
         }
     };
     if let Some((question, cancelled)) = question
-        && let Some(status) = confirm(&question, &cancelled)?
+        && let Some(status) = confirm(&question, &cancelled, None)?
     {
         return Ok(status);
     }
@@ -1888,7 +1888,13 @@ fn unknown_terminals_question(record: &GenerationRecord, ask: &Ask) -> (String, 
     }
 }
 
-pub(super) fn confirm(question: &str, cancelled: &str) -> Result<Option<i32>, String> {
+/// Asks `question` on standard error and reads one line. `None` is a yes. Outside a terminal
+/// any other answer fails with `refusal`, or with what `cancelled` says stays as it was.
+pub(super) fn confirm(
+    question: &str,
+    cancelled: &str,
+    refusal: Option<&str>,
+) -> Result<Option<i32>, String> {
     eprint!("{question}");
     let mut answer = Vec::new();
     loop {
@@ -1908,17 +1914,18 @@ pub(super) fn confirm(question: &str, cancelled: &str) -> Result<Option<i32>, St
             write_stdout(cancelled)?;
             Ok(Some(0))
         }
-        Confirmation::Refused => report_failure(
-            &failure(
-                "not-confirmed",
-                format!(
-                    "{}; no yes was read and stdin is not a terminal",
-                    cancelled.trim_end().trim_start_matches("cancelled; ")
-                ),
-            ),
-            false,
-        )
-        .map(Some),
+        Confirmation::Refused => {
+            let detail = refusal.map_or_else(
+                || {
+                    format!(
+                        "{}; no yes was read and stdin is not a terminal",
+                        cancelled.trim_end().trim_start_matches("cancelled; ")
+                    )
+                },
+                str::to_owned,
+            );
+            report_failure(&failure("not-confirmed", detail), false).map(Some)
+        }
     }
 }
 
@@ -2221,7 +2228,7 @@ pub(crate) mod tests {
         id: &str,
         opt: ((&str, &str), Option<&str>, bool, bool, bool),
     ) -> Vec<u8> {
-        use eon_workspace_protocol::v52::*;
+        use eon_workspace_protocol::current::*;
         let (builds, name, term, attach, busy) = opt;
         let ok = Availability {
             available: true,
@@ -2262,7 +2269,7 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn serve_replies(listener: UnixListener, replies: &[&[u8]]) -> UnixListener {
-        use eon_workspace_protocol::v52::{HEADER_BYTES, declared_message_len};
+        use eon_workspace_protocol::current::{HEADER_BYTES, declared_message_len};
         use std::io::{Read, Write};
         for reply in replies {
             let (mut stream, _) = listener.accept().unwrap();
@@ -2277,7 +2284,7 @@ pub(crate) mod tests {
 
     #[test]
     fn read_only_inventory_preserves_build_roles_and_excludes_eonbase() {
-        use eon_workspace_protocol::v52::VERSION;
+        use eon_workspace_protocol::current::VERSION;
         let id = "g1-11111111111111111111111111111111";
         let created = "g1-22222222222222222222222222222222";
         let active = "g1-33333333333333333333333333333333";
@@ -2466,7 +2473,7 @@ pub(crate) mod tests {
 
     #[test]
     fn quit_asks_only_while_busy_in_window_language() {
-        use eon_workspace_protocol::v52::{BusyTerminal, TargetId, TerminalTarget};
+        use eon_workspace_protocol::current::{BusyTerminal, TargetId, TerminalTarget};
         let mut record = super::dead_generation("g1", "current", "/runtime".into(), "ended");
         let sessions = ["terminal-1".to_owned(), "terminal-2".to_owned()];
         let busy = |names: &[&str], omitted| BusyTerminals {
@@ -2578,7 +2585,7 @@ pub(crate) mod tests {
 
     #[test]
     fn window_json_leaves_out_labels_only_when_asked() {
-        use eon_workspace_protocol::v52::{BusyTerminal, TargetId, TerminalTarget};
+        use eon_workspace_protocol::current::{BusyTerminal, TargetId, TerminalTarget};
         let mut record = super::dead_generation("g1", "current", "/runtime".into(), "ended");
         record.name = Some("client-acme-window".into());
         record.state = "live";
@@ -2764,7 +2771,7 @@ pub(crate) mod tests {
 
     #[test]
     fn later_attach_refusal_retries_only_the_probed_lifetime() {
-        use eon_workspace_protocol::v52::{
+        use eon_workspace_protocol::current::{
             LifecycleResponse::Runtime, decode_lifecycle_response, encode_lifecycle_response,
         };
         let inputs = crate::fixtures::inputs();
@@ -3125,7 +3132,7 @@ pub(crate) mod tests {
 
     #[test]
     fn listing_distinguishes_unknown_and_known_terminals() {
-        use eon_workspace_protocol::v52::VERSION;
+        use eon_workspace_protocol::current::VERSION;
         use std::io::ErrorKind::WouldBlock;
         assert_eq!(
             size_of::<Option<super::KnownTerminals>>(),

@@ -15,7 +15,7 @@ use crate::{
 };
 use crate::{Result, launch::LaunchArguments};
 use crate::{WindowCommand, external_command};
-use eon_workspace_protocol::v52::{
+use eon_workspace_protocol::current::{
     Action as WorkspaceAction, CloseConsent, CloseEnd, CloseScope, FocusReport, InvokeIntent,
     PopupEntry, PopupTarget, Response as WorkspaceResponse, Sidebar, Snapshot, TargetId,
     WorkspaceAction as CommonAction,
@@ -78,7 +78,7 @@ use shortcuts::{
 };
 
 #[cfg(test)]
-use eon_workspace_protocol::v52::Direction as WorkspaceDirection;
+use eon_workspace_protocol::current::Direction as WorkspaceDirection;
 #[cfg(test)]
 use shortcuts::{copy_paste_modifiers, native_key_shortcut_for};
 
@@ -701,7 +701,7 @@ impl DialogKindTag {
             DialogKind::AttentionInbox => Self::AttentionInbox,
             DialogKind::WindowMenu => Self::WindowMenu,
             DialogKind::QuitOtherWindow { .. } => Self::QuitOtherWindow,
-            DialogKind::CloseLastTab { .. } => Self::CloseLastTab,
+            DialogKind::CloseLastTab { .. } | DialogKind::CloseChanged { .. } => Self::CloseLastTab,
             DialogKind::CloseLastPane { .. } => Self::CloseLastPane,
             DialogKind::QuitWindow { .. } => Self::QuitWindow,
             DialogKind::CloseStack { .. } => Self::CloseStack,
@@ -994,8 +994,8 @@ struct AttentionInboxState {
 impl AttentionInboxState {
     fn entries<'a>(
         &self,
-        snapshot: &'a eon_workspace_protocol::v52::Snapshot,
-    ) -> impl Iterator<Item = &'a eon_workspace_protocol::v52::QueueEntry> {
+        snapshot: &'a eon_workspace_protocol::current::Snapshot,
+    ) -> impl Iterator<Item = &'a eon_workspace_protocol::current::QueueEntry> {
         let filter = self.filter;
         snapshot
             .attention_queue
@@ -1003,13 +1003,13 @@ impl AttentionInboxState {
             .filter(move |entry| filter.matches(entry.attention.state))
     }
 
-    fn index(&self, snapshot: &eon_workspace_protocol::v52::Snapshot) -> Option<usize> {
+    fn index(&self, snapshot: &eon_workspace_protocol::current::Snapshot) -> Option<usize> {
         let (tab, target) = self.highlighted.as_ref()?;
         self.entries(snapshot)
             .position(|entry| entry.tab == *tab && entry.target == *target)
     }
 
-    fn select(&mut self, snapshot: &eon_workspace_protocol::v52::Snapshot, index: usize) {
+    fn select(&mut self, snapshot: &eon_workspace_protocol::current::Snapshot, index: usize) {
         let entries: Vec<_> = self.entries(snapshot).collect();
         self.highlighted = entries
             .get(index.min(entries.len().saturating_sub(1)))
@@ -1018,7 +1018,7 @@ impl AttentionInboxState {
 
     fn set_filter(
         &mut self,
-        snapshot: &eon_workspace_protocol::v52::Snapshot,
+        snapshot: &eon_workspace_protocol::current::Snapshot,
         filter: AttentionFilter,
     ) {
         self.filter = filter;
@@ -1029,7 +1029,7 @@ impl AttentionInboxState {
 
     fn move_highlight(
         &mut self,
-        snapshot: &eon_workspace_protocol::v52::Snapshot,
+        snapshot: &eon_workspace_protocol::current::Snapshot,
         backwards: bool,
     ) {
         let index = self.index(snapshot).unwrap_or(0);
@@ -1045,7 +1045,7 @@ impl AttentionInboxState {
 
     fn reconcile(
         &mut self,
-        snapshot: &eon_workspace_protocol::v52::Snapshot,
+        snapshot: &eon_workspace_protocol::current::Snapshot,
         previous_index: usize,
     ) {
         if self.index(snapshot).is_none() {
@@ -1092,7 +1092,7 @@ impl PendingPaneAction {
     /// None waits for this request's answer; false retires a failed or displaced target.
     fn update(
         &mut self,
-        snapshot: Option<&eon_workspace_protocol::v52::Snapshot>,
+        snapshot: Option<&eon_workspace_protocol::current::Snapshot>,
         answer: Option<(u64, bool)>,
     ) -> Option<bool> {
         if let Some((_, accepted)) = answer.filter(|(ticket, _)| *ticket == self.ticket) {
@@ -1167,8 +1167,10 @@ impl PendingClose {
     fn on_workspace(slot: &mut Option<Self>, event: &WorkspaceEvent) -> Option<(CloseScope, bool)> {
         let pending = slot.as_mut()?;
         match event {
-            WorkspaceEvent::Response(eon_workspace_protocol::v52::Response::Confirm(scope)) => {
-                pending.answer = (scope.pane == pending.pane).then(|| scope.clone());
+            WorkspaceEvent::Response(eon_workspace_protocol::current::Response::Confirm(scope)) => {
+                pending.answer = (scope.pane.as_ref() == Some(&pending.pane)
+                    && !scope.terminals.is_empty())
+                .then(|| scope.clone());
             }
             WorkspaceEvent::Answered { ticket, .. } if *ticket == pending.ticket => {
                 let pending = slot.take()?;
@@ -1238,16 +1240,7 @@ fn enter_approves(now: Instant, shown: Option<Shown>, turns: u64) -> bool {
 /// The consent that repeats `scope` exactly: its generation, the run IDs of its terminals and
 /// then its untracked runs, and its end (EON-C8).
 fn consent_of(scope: &CloseScope) -> CloseConsent {
-    CloseConsent {
-        generation: scope.generation.clone(),
-        runs: scope
-            .terminals
-            .iter()
-            .map(|terminal| terminal.run.clone())
-            .chain(scope.untracked.iter().map(|run| run.run.clone()))
-            .collect(),
-        end: scope.end,
-    }
+    scope.consent().expect("a Stack lists its panes")
 }
 
 /// A consent names stable runs; only the initial request needs presented target geometry.
@@ -1258,6 +1251,7 @@ fn stack_close_admitted(presentation: &PresentationState, consent: Option<&Close
 /// A pending workspace close or Quit prompt.
 #[derive(Debug)]
 struct ClosePrompt {
+    late: Option<CloseScope>,
     target: PromptTarget,
     scroll: f32,
     shown: Option<Shown>, // First frame presenting this prompt.
@@ -1285,6 +1279,7 @@ enum PromptTarget {
 impl ClosePrompt {
     fn new(target: PromptTarget) -> Self {
         Self {
+            late: None,
             target,
             scroll: 0.0,
             shown: None,
@@ -1303,7 +1298,7 @@ impl ClosePrompt {
                     Some(DialogKind::CloseStack { .. })
                 ) | (
                     PromptTarget::CloseTab { .. },
-                    Some(DialogKind::CloseLastTab { .. })
+                    Some(DialogKind::CloseLastTab { .. } | DialogKind::CloseChanged { .. })
                 ) | (
                     PromptTarget::CloseTab {
                         action: WorkspaceAction::ClosePane { .. },
@@ -1333,6 +1328,9 @@ impl ClosePrompt {
 
     /// Whether Enter can confirm the current prompt.
     fn accepts_enter(&self, now: Instant, turns: u64) -> bool {
+        if self.late.is_some() {
+            return enter_approves(now, self.shown, turns);
+        }
         if self.redraw_required && self.shown.is_none() {
             return false;
         }
@@ -1345,14 +1343,14 @@ impl ClosePrompt {
 
     fn confirm_turn_deadline(&self, turns: u64) -> Option<Instant> {
         let shown = self.shown?;
-        (matches!(self.target, PromptTarget::CloseColumn { .. })
+        ((self.late.is_some() || matches!(self.target, PromptTarget::CloseColumn { .. }))
             && turns.wrapping_sub(shown.turn) < 2)
             .then_some(shown.at + CONFIRM_DELAY)
     }
 
     /// Whether the snapshot still holds what the prompt names: the tab and pane of a close, or
     /// the running window of a quit.
-    fn names_live_target(&self, snapshot: &eon_workspace_protocol::v52::Snapshot) -> bool {
+    fn names_live_target(&self, snapshot: &eon_workspace_protocol::current::Snapshot) -> bool {
         match &self.target {
             PromptTarget::CloseTab { tab, action } => snapshot
                 .tabs
@@ -1364,7 +1362,9 @@ impl ClosePrompt {
                 }),
             PromptTarget::QuitWindow => snapshot.running.is_some(),
             PromptTarget::QuitOtherWindow(action) => peer_window(snapshot, action).is_some(),
-            PromptTarget::CloseColumn { scope, .. } => snapshot_has_pane(snapshot, &scope.pane),
+            PromptTarget::CloseColumn { scope, .. } => {
+                snapshot_has_pane(snapshot, scope.pane.as_deref().unwrap_or_default())
+            }
         }
     }
 }
@@ -1404,7 +1404,7 @@ fn has_quota(snapshot: &Snapshot) -> bool {
 }
 
 /// Whether `pane` is a pane of some tab of the snapshot.
-fn snapshot_has_pane(snapshot: &eon_workspace_protocol::v52::Snapshot, pane: &str) -> bool {
+fn snapshot_has_pane(snapshot: &eon_workspace_protocol::current::Snapshot, pane: &str) -> bool {
     snapshot
         .tabs
         .iter()
@@ -1412,7 +1412,7 @@ fn snapshot_has_pane(snapshot: &eon_workspace_protocol::v52::Snapshot, pane: &st
 }
 
 /// The one-based number of the Stack holding `pane`, unless its tab has one column.
-fn stack_number(snapshot: &eon_workspace_protocol::v52::Snapshot, pane: &str) -> Option<usize> {
+fn stack_number(snapshot: &eon_workspace_protocol::current::Snapshot, pane: &str) -> Option<usize> {
     snapshot.tabs.iter().find_map(|tab| {
         let index = tab
             .columns
@@ -1424,7 +1424,7 @@ fn stack_number(snapshot: &eon_workspace_protocol::v52::Snapshot, pane: &str) ->
 
 /// The Stop `eon quit` sends for the snapshot's window; None without a running-windows
 /// summary (eonbase).
-fn quit_action(snapshot: &eon_workspace_protocol::v52::Snapshot) -> Option<Outgoing> {
+fn quit_action(snapshot: &eon_workspace_protocol::current::Snapshot) -> Option<Outgoing> {
     let running = snapshot.running.as_ref()?;
     Some(Outgoing::Stop {
         generation: running.this.generation.clone(),
@@ -1433,7 +1433,7 @@ fn quit_action(snapshot: &eon_workspace_protocol::v52::Snapshot) -> Option<Outgo
 
 /// Whether quitting asks first. An absent busy list reads as every terminal busy; an empty one
 /// quits without asking, as `eon quit` does (EON-C11).
-fn quit_asks(snapshot: &eon_workspace_protocol::v52::Snapshot) -> bool {
+fn quit_asks(snapshot: &eon_workspace_protocol::current::Snapshot) -> bool {
     snapshot
         .busy
         .as_ref()
@@ -1453,7 +1453,7 @@ enum CloseRequest {
 /// quit does, and one without a running-windows summary (eonbase), without a snapshot yet, or
 /// while the workspace is unavailable, detaches.
 fn close_request(
-    snapshot: Option<&eon_workspace_protocol::v52::Snapshot>,
+    snapshot: Option<&eon_workspace_protocol::current::Snapshot>,
     unavailable: bool,
 ) -> CloseRequest {
     if !unavailable && snapshot.is_some_and(|snapshot| snapshot.running.is_some()) {
@@ -1465,8 +1465,8 @@ fn close_request(
 
 /// Whether an open quit prompt words `next` differently from `current`.
 fn quit_prompt_changed(
-    current: &eon_workspace_protocol::v52::Snapshot,
-    next: &eon_workspace_protocol::v52::Snapshot,
+    current: &eon_workspace_protocol::current::Snapshot,
+    next: &eon_workspace_protocol::current::Snapshot,
 ) -> bool {
     let count = |snapshot: &Snapshot| {
         snapshot
@@ -1510,7 +1510,7 @@ impl QuitProgress {
     /// A busy window asks at once. An idle one needs a fresh snapshot.
     fn begin(
         &mut self,
-        snapshot: Option<&eon_workspace_protocol::v52::Snapshot>,
+        snapshot: Option<&eon_workspace_protocol::current::Snapshot>,
     ) -> Option<QuitStep> {
         let snapshot = snapshot.filter(|snapshot| snapshot.running.is_some())?;
         if *self != Self::Idle {
@@ -1528,11 +1528,11 @@ impl QuitProgress {
     /// model holds.
     fn on_workspace(
         &mut self,
-        current: Option<&eon_workspace_protocol::v52::Snapshot>,
+        current: Option<&eon_workspace_protocol::current::Snapshot>,
         event: &WorkspaceEvent,
     ) -> Option<QuitStep> {
         use WorkspaceEvent as E;
-        use eon_workspace_protocol::v52::Response;
+        use eon_workspace_protocol::current::Response;
         // After a failed Stop the supervisor refuses every refresh. Only that failure
         // permits a decision on the retained snapshot.
         let retry =
@@ -1964,6 +1964,8 @@ struct Application {
     held_close: Option<NativeShortcutAction>,
     // A stale acceptance has no snapshot. Keep its IDs without a ticket until a worker snapshot.
     closing_targets: Vec<(Option<u64>, String)>,
+    guarded: Vec<(u64, String, WorkspaceAction)>,
+    close_answer: Option<CloseScope>,
     /// A Stack's Close awaiting Runtime's answer, which opens its prompt (VEN-C8).
     pending_close: Option<PendingClose>,
     pending_picker: Option<PendingPicker>,
@@ -2138,6 +2140,8 @@ impl Application {
             close_refresh: false,
             held_close: None,
             closing_targets: Vec::new(),
+            guarded: Vec::new(),
+            close_answer: None,
             pending_close: None,
             pending_picker: None,
             turns: 0,
@@ -2451,7 +2455,8 @@ impl Application {
             Some(PromptTarget::QuitWindow) => entries || lock || quit_prompt_changed(before, after),
             Some(PromptTarget::CloseColumn { scope, .. }) => {
                 scope.end != CloseEnd::Column && (entries || lock)
-                    || stack_number(before, &scope.pane) != stack_number(after, &scope.pane)
+                    || stack_number(before, scope.pane.as_deref().unwrap_or_default())
+                        != stack_number(after, scope.pane.as_deref().unwrap_or_default())
             }
             Some(PromptTarget::CloseTab { tab, .. }) => {
                 entries
@@ -2531,7 +2536,7 @@ impl Application {
             PromptTarget::CloseColumn { scope, changed, .. } => {
                 return Some(DialogScene::close_stack(
                     scope,
-                    stack_number(snapshot, &scope.pane),
+                    stack_number(snapshot, scope.pane.as_deref().unwrap_or_default()),
                     (scope.end != CloseEnd::Column).then(detach).flatten(),
                     *changed,
                     state.renderer.size(),
@@ -2556,6 +2561,18 @@ impl Application {
         let tab = snapshot.tabs.iter().find(|live| live.id == *tab)?;
         // The open prompt follows the workspace count and which popups can survive.
         Some(DialogScene::close_last_tab(
+            prompt.late.as_ref().map(|scope| {
+                let target = match &prompt.target {
+                    PromptTarget::CloseTab {
+                        action:
+                            WorkspaceAction::DismissPopup(_) | WorkspaceAction::InvokePopup { .. },
+                        ..
+                    } => "popup",
+                    _ if pane.is_some() => "pane",
+                    _ => "tab",
+                };
+                (scope, target)
+            }),
             tab,
             pane,
             &snapshot.entries,
@@ -3095,8 +3112,28 @@ impl Application {
     /// Sends the prompt's close or quit.
     fn send_close(&mut self, prompt: ClosePrompt) {
         match prompt.target {
-            PromptTarget::CloseTab { action, .. } => {
-                if self.queue_workspace(action)
+            PromptTarget::CloseTab { action, tab } => {
+                let Some(snapshot) = self.workspace_model.snapshot() else {
+                    return;
+                };
+                let consent = prompt
+                    .late
+                    .as_ref()
+                    .and_then(CloseScope::consent)
+                    .unwrap_or_else(|| {
+                        Self::close_grant(
+                            snapshot,
+                            tab,
+                            if snapshot.workspaces.len() > 1 {
+                                CloseEnd::Session
+                            } else {
+                                CloseEnd::Window
+                            },
+                        )
+                    });
+                if self
+                    .queue_with_consent(action.into(), Some(consent))
+                    .is_some()
                     && self.workspace_focus == WorkspaceFocus::PaneAction(PaneHeaderAction::Close)
                 {
                     self.set_workspace_focus(WorkspaceFocus::Terminal);
@@ -3112,7 +3149,7 @@ impl Application {
             PromptTarget::CloseColumn { scope, .. } => {
                 // First, since a focus change forgets a pending request.
                 self.set_workspace_focus(WorkspaceFocus::Terminal);
-                self.request_stack_close(scope.pane.clone(), Some(&scope));
+                self.request_stack_close(scope.pane.clone().unwrap_or_default(), Some(&scope));
             }
         }
     }
@@ -3147,10 +3184,9 @@ impl Application {
     /// left, takes precedence: nothing opens.
     fn ask_stack_close(&mut self, scope: CloseScope, changed: bool) {
         if self.dialog_open()
-            || !self
-                .workspace_model
-                .snapshot()
-                .is_some_and(|snapshot| snapshot_has_pane(snapshot, &scope.pane))
+            || !self.workspace_model.snapshot().is_some_and(|snapshot| {
+                snapshot_has_pane(snapshot, scope.pane.as_deref().unwrap_or_default())
+            })
         {
             return;
         }
@@ -3170,7 +3206,10 @@ impl Application {
         // Before the worker starts, its initial Inspect will already be fresh enough.
         if starting && self.quit == QuitProgress::Pending && self.workspace_transport.is_some() {
             self.quit = self
-                .send_workspace_ticket(WorkspaceAction::Workspace(CommonAction::Inspect).into())
+                .send_workspace_ticket(
+                    WorkspaceAction::Workspace(CommonAction::Inspect).into(),
+                    None,
+                )
                 .map_or(QuitProgress::Idle, |ticket| {
                     QuitProgress::Inspecting(ticket, false)
                 });
@@ -3325,7 +3364,7 @@ impl Application {
         }
         if recognized {
             self.queue_workspace(WorkspaceAction::InputLock(
-                eon_workspace_protocol::v52::InputLock::Toggle,
+                eon_workspace_protocol::current::InputLock::Toggle,
             ));
         }
         true
@@ -4648,7 +4687,7 @@ impl Application {
             // generation; exit as on control loss.
             if matches!(
                 event,
-                WorkspaceEvent::Response(eon_workspace_protocol::v52::Response::Ended(_))
+                WorkspaceEvent::Response(eon_workspace_protocol::current::Response::Ended(_))
             ) {
                 self.presentation.popup_close = None;
                 self.native_requests.exit = true;
@@ -4755,6 +4794,21 @@ impl Application {
             self.held_close = None;
         }
         let ask = PendingClose::on_workspace(&mut self.pending_close, &event);
+        match &event {
+            WorkspaceEvent::Response(WorkspaceResponse::Confirm(scope)) => {
+                self.close_answer = Some(scope.clone())
+            }
+            WorkspaceEvent::AnswersLostThrough(n) => {
+                self.guarded.retain(|(t, ..)| t > n);
+                self.close_answer = None;
+            }
+            WorkspaceEvent::Unavailable { .. } | WorkspaceEvent::NoWorker { .. } => {
+                self.guarded.clear();
+                self.close_answer = None;
+            }
+            WorkspaceEvent::Response(_) => self.close_answer = None,
+            _ => {}
+        }
         let quit = self
             .quit
             .on_workspace(self.workspace_model.snapshot(), &event);
@@ -4839,6 +4893,22 @@ impl Application {
             // A refused action's notice is new even when it repeats a poll's or an earlier one.
             // Runtime's question about a Stack close refuses nothing: it opens the prompt.
             let renewed = ask.is_none() && !accepted && self.workspace_model.renew_notice();
+            let answer = self.close_answer.take();
+            if let Some(i) = self.guarded.iter().position(|(t, ..)| *t == ticket) {
+                let (_, tab, action) = self.guarded.swap_remove(i);
+                if let Some(scope) = answer
+                    && let Some(snapshot) = self.workspace_model.snapshot()
+                    && scope.generation == snapshot.generation
+                    && scope.terminals.first().is_some_and(|t| t.target.tab == tab)
+                {
+                    let mut prompt = ClosePrompt::new(PromptTarget::CloseTab { tab, action });
+                    prompt.late = Some(scope);
+                    // Another dialog takes precedence, as for a Stack close.
+                    if !self.dialog_open() && prompt.names_live_target(snapshot) {
+                        self.change_dialog(|app| app.close_prompt = Some(prompt));
+                    }
+                }
+            }
             if let Some((scope, changed)) = ask {
                 self.ask_stack_close(scope, changed);
             }
@@ -4910,6 +4980,13 @@ impl Application {
         let unavailable = matches!(&event, WorkspaceEvent::Unavailable { .. });
         let quota_expired = unavailable && self.workspace_model.snapshot().is_some_and(has_quota);
         if let Some((before, after)) = changes {
+            if let Some(prompt) = &mut self.close_prompt
+                && matches!(prompt.target, PromptTarget::CloseTab { .. })
+                && prompt.late.is_none()
+                && close_prompt_workspace(before) != close_prompt_workspace(after)
+            {
+                prompt.withdraw_draw();
+            }
             let old = active_popup(before).map(|popup| &popup.id);
             let shown = active_popup(after).map(|popup| &popup.id);
             let tab = after.tabs.iter().find(|tab| tab.id == after.active_tab);
@@ -4934,9 +5011,9 @@ impl Application {
             }
         }
         let (view_changed, workspace_changed) = match event {
-            WorkspaceEvent::Response(eon_workspace_protocol::v52::Response::Failure(failure))
-                if failure.code == "stop-incomplete" =>
-            {
+            WorkspaceEvent::Response(eon_workspace_protocol::current::Response::Failure(
+                failure,
+            )) if failure.code == "stop-incomplete" => {
                 let notice = stop_incomplete_notice(self.workspace_model.snapshot());
                 (self.workspace_model.stop_incomplete(notice), false)
             }
@@ -5183,10 +5260,69 @@ impl Application {
 
     /// Queues `action`, returning the ticket its answer carries.
     fn queue_workspace_ticket(&mut self, action: impl Into<Outgoing>) -> Option<u64> {
+        self.queue_with_consent(action.into(), None)
+    }
+
+    fn close_grant(s: &Snapshot, tab: String, end: CloseEnd) -> CloseConsent {
+        CloseConsent {
+            generation: s.generation.clone(),
+            workspace: s.workspace.clone(),
+            tab: Some(tab),
+            end,
+            check_busy: false,
+            runs: Vec::new(),
+            override_ids: Vec::new(),
+        }
+    }
+
+    fn queue_with_consent(
+        &mut self,
+        action: Outgoing,
+        mut consent: Option<CloseConsent>,
+    ) -> Option<u64> {
         use CommonAction::{CreateTab, Focus, FocusId, SwitchWorkspace};
         use WorkspaceAction as A;
         self.forget_pending();
-        let action = action.into();
+        let guarded = if let Outgoing::Action(a) = &action {
+            let tab = match a {
+                A::ClosePane { pane } => Some(
+                    &self
+                        .workspace_model
+                        .snapshot()?
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.panes().any(|p| p.id == *pane))?
+                        .id,
+                ),
+                A::Workspace(CommonAction::CloseTab { tab })
+                | A::InvokePopup {
+                    tab,
+                    intent: InvokeIntent::Toggle,
+                    ..
+                } => Some(tab),
+                A::DismissPopup(target) => Some(&target.tab),
+                _ => None,
+            };
+            if let Some(tab) = tab {
+                let snapshot = self.workspace_model.snapshot()?;
+                consent.get_or_insert_with(|| {
+                    Self::close_grant(
+                        snapshot,
+                        tab.clone(),
+                        if self.warning_close_last_tab {
+                            CloseEnd::Target
+                        } else {
+                            CloseEnd::Window
+                        },
+                    )
+                });
+                Some((tab.clone(), a.clone()))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let target = match &action {
             Outgoing::Action(
                 A::Workspace(CommonAction::CloseTab { tab: id }) | A::ClosePane { pane: id },
@@ -5214,7 +5350,10 @@ impl Application {
             }) => *id == p.id,
             _ => false,
         });
-        let ticket = self.send_workspace_ticket(action)?;
+        let ticket = self.send_workspace_ticket(action, consent)?;
+        if let Some((tab, a)) = guarded {
+            self.guarded.push((ticket, tab, a));
+        }
         if let Some(id) = target {
             self.closing_targets.push((Some(ticket), id));
         }
@@ -5231,10 +5370,14 @@ impl Application {
         Some(ticket)
     }
 
-    fn send_workspace_ticket(&mut self, action: Outgoing) -> Option<u64> {
+    fn send_workspace_ticket(
+        &mut self,
+        action: Outgoing,
+        consent: Option<CloseConsent>,
+    ) -> Option<u64> {
         let transport = self.workspace_transport.as_ref()?;
         bench_trace("workspace_queue", "attempt");
-        match transport.send(action) {
+        match transport.send_close(action, consent) {
             Ok(ticket) => {
                 bench_trace("workspace_queued", ticket);
                 Some(ticket)
@@ -7238,7 +7381,7 @@ impl Application {
         let socket = self.terminal.orbit_socket.as_deref();
         let generation = socket
             .and_then(|socket| socket.parent()?.file_name()?.to_str())
-            .filter(|name| eon_workspace_protocol::v52::valid_generation(name))
+            .filter(|name| eon_workspace_protocol::current::valid_generation(name))
             .map_or_else(String::new, |generation| format!(" {generation}"));
         format!("Close this window, then run `eonbase attach{generation}`.")
     }
@@ -8573,7 +8716,7 @@ struct ZoomTarget {
     columns: Vec<(String, Vec<String>)>,
 }
 
-fn zoom_target(snapshot: &eon_workspace_protocol::v52::Snapshot) -> Option<ZoomTarget> {
+fn zoom_target(snapshot: &eon_workspace_protocol::current::Snapshot) -> Option<ZoomTarget> {
     let tab = snapshot
         .tabs
         .iter()
@@ -8652,7 +8795,7 @@ fn diagnose(event: WorkspaceEvent, report: impl FnOnce(&str)) -> Option<Workspac
 /// starts a fresh Venus. Without a snapshot Venus exits before its window opens, and knows
 /// neither its namespace nor its window, so it says only what failed. Fixed error text, as
 /// VEN-C8's notices are.
-fn no_worker_notice(snapshot: Option<&eon_workspace_protocol::v52::Snapshot>) -> String {
+fn no_worker_notice(snapshot: Option<&eon_workspace_protocol::current::Snapshot>) -> String {
     const FAILED: &str = "Venus could not start its link to Eon.";
     let Some(snapshot) = snapshot else {
         return FAILED.into();
@@ -9016,12 +9159,12 @@ fn accessibility_workspace_focus(
 /// What a heading's button sends: the popup's dismissal that `eon popup hide` sends, the
 /// sidebar's closing while the sidebar is open, or a Stack's first, unconsented close.
 fn heading_request(
-    snapshot: &eon_workspace_protocol::v52::Snapshot,
+    snapshot: &eon_workspace_protocol::current::Snapshot,
     action: HeadingAction,
 ) -> Option<WorkspaceAction> {
     match action {
         HeadingAction::HidePopup => active_popup(snapshot).map(|popup| {
-            WorkspaceAction::DismissPopup(eon_workspace_protocol::v52::PopupTarget {
+            WorkspaceAction::DismissPopup(eon_workspace_protocol::current::PopupTarget {
                 tab: snapshot.active_tab.clone(),
                 instance: popup.id.clone(),
             })
@@ -9035,7 +9178,7 @@ fn heading_request(
 /// What a Stack's Close button sends: a column close naming that column's expanded pane, with
 /// no consent, which stops nothing (EON-C8). Every Stack asks this way, one pane or many.
 fn stack_close_request(
-    snapshot: &eon_workspace_protocol::v52::Snapshot,
+    snapshot: &eon_workspace_protocol::current::Snapshot,
     index: usize,
 ) -> Option<WorkspaceAction> {
     Some(WorkspaceAction::CloseColumn {
@@ -9095,7 +9238,7 @@ fn workspace_focus_lost(focus: WorkspaceFocus, before: &Snapshot, after: &Snapsh
 /// What releasing a held heading button sends: what it sent when `pressed`, while the heading
 /// still sends that. A popup shown in place of the pressed one is not dismissed for it.
 fn held_heading_request(
-    snapshot: &eon_workspace_protocol::v52::Snapshot,
+    snapshot: &eon_workspace_protocol::current::Snapshot,
     action: HeadingAction,
     pressed: &WorkspaceAction,
 ) -> Option<WorkspaceAction> {
@@ -9104,7 +9247,7 @@ fn held_heading_request(
 
 /// The tab that would be last after earlier closes take effect.
 fn final_close_tab(
-    snapshot: &eon_workspace_protocol::v52::Snapshot,
+    snapshot: &eon_workspace_protocol::current::Snapshot,
     action: &WorkspaceAction,
     targets: &[(Option<u64>, String)],
 ) -> Option<String> {
@@ -9128,7 +9271,7 @@ fn final_close_tab(
 
 /// The shown workspace's name or `sN`, which a final close removes while other workspaces
 /// remain; `None` while that close ends the window.
-fn close_prompt_workspace(snapshot: &eon_workspace_protocol::v52::Snapshot) -> Option<String> {
+fn close_prompt_workspace(snapshot: &eon_workspace_protocol::current::Snapshot) -> Option<String> {
     shown_workspace(snapshot)
         .filter(|&(_, _, count)| count >= 2)
         .map(|(name, _, _)| name.to_owned())
@@ -9304,9 +9447,9 @@ fn next_window_action(
 }
 
 fn peer_window<'a>(
-    snapshot: &'a eon_workspace_protocol::v52::Snapshot,
+    snapshot: &'a eon_workspace_protocol::current::Snapshot,
     action: &WindowMenuAction,
-) -> Option<&'a eon_workspace_protocol::v52::WindowEntry> {
+) -> Option<&'a eon_workspace_protocol::current::WindowEntry> {
     snapshot
         .running
         .as_ref()?
@@ -9317,7 +9460,7 @@ fn peer_window<'a>(
 }
 
 fn peer_quit_target<'a>(
-    snapshot: &'a eon_workspace_protocol::v52::Snapshot,
+    snapshot: &'a eon_workspace_protocol::current::Snapshot,
     action: &'a WindowMenuAction,
 ) -> std::result::Result<(&'a str, &'a str), String> {
     let Some(peer) = peer_window(snapshot, action) else {
@@ -9351,7 +9494,7 @@ fn peer_stop_json_error(stdout: &[u8]) -> Option<(String, String)> {
 
 fn stop_other_window(
     executable: &WindowCommand,
-    snapshot: &eon_workspace_protocol::v52::Snapshot,
+    snapshot: &eon_workspace_protocol::current::Snapshot,
     action: &WindowMenuAction,
 ) -> std::result::Result<(), String> {
     let (id, generation) = peer_quit_target(snapshot, action)?;
@@ -9668,7 +9811,7 @@ fn send_focus(mailbox: &FocusMailbox, mut output: impl Write) -> io::Result<()> 
     let mut sent = None;
     while let Some(focused) = mailbox.take() {
         if sent.as_ref() != Some(&focused) {
-            let bytes = eon_workspace_protocol::v52::encode_focus_report(&focused)
+            let bytes = eon_workspace_protocol::current::encode_focus_report(&focused)
                 .map_err(io::Error::other)?;
             output.write_all(&bytes)?;
             sent = Some(focused);

@@ -16,13 +16,12 @@ movement. Venus-local view state, such as hover and selection, has exceptions
 
 EONW is the **protocol**, the message agreement at that workspace boundary.
 Its owner crate defines versioned values, validation and encoding. Runtime
-owns the live model; Orbit owns its own terminal transport. The current EONW
-codec, the code that converts messages to and from bytes, names version 52 and
-a 12-byte header. Those numbers identify a wire
-format, not a count of product contracts
+owns the live model. Orbit owns its own terminal transport. The EONW
+codec converts messages to and from bytes. Its `VERSION` constant and
+12-byte header identify the wire format
 ([docs/ARCHITECTURE.md:382](../ARCHITECTURE.md),
-[v52.rs:1](../../runtime/crates/eon-workspace-protocol/src/v52.rs),
-[v52.rs:67](../../runtime/crates/eon-workspace-protocol/src/v52.rs)).
+[current.rs:1](../../runtime/crates/eon-workspace-protocol/src/current.rs),
+[current.rs:67](../../runtime/crates/eon-workspace-protocol/src/current.rs)).
 
 For one concrete trace, follow `CreateTab`. In the parity map, that EONW action
 maps to the CLI words `tab create`. A test parses the words back and checks

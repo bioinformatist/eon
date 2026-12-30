@@ -5,7 +5,7 @@ remaining limitations. Beads and Git retain execution history; `CHANGELOG.md`
 retains accepted user-visible chronology.
 
 `VEN-C16` owns platform scope. Venus consumes ORBF v3 / ORBS v16 through the
-in-tree `eon-orbit-protocol` crate and canonical EONW v52 through the in-tree
+in-tree `eon-orbit-protocol` crate and the current EONW codec through the in-tree
 `eon-workspace-protocol` crate. A protocol version named in a contract below
 records when that behavior entered the wire; the current consumer is the
 in-tree version. VEN-C31 entered with ORBF v3 in ORBS v14.
@@ -1075,6 +1075,10 @@ automated proof. Later proof records retain their own exact scope.
     is sent. For 400 ms after the final-close prompt closes itself, Enter is
     consumed and reaches nothing; an Enter pressed in that time stays consumed
     until it is released. Both closes may target the final tab and its last pane.
+    When Runtime answers a close with a question, Venus shows the close prompt
+    for the same target with the current facts. Enter counts only after the
+    confirmation delay and sends a new close with the consequence shown. Escape
+    sends nothing.
     Such a final close, whatever the session count, when the
     `--warning-close-last-tab` launch argument is true (its default), first
     shows the EON-C8 prompt, which Venus owns: Enter sends the held close
@@ -1117,7 +1121,7 @@ automated proof. Later proof records retain their own exact scope.
     earlier is discarded: it does nothing then or later and leaves the prompt
     open, so a key pressed before a list was shown, and delivered as the list
     appears, never approves it. The delay is fixed. An accepted Enter sends the
-    column close again with a consent that repeats exactly the answer's
+    column close again with a consent that repeats the canonical session and tab IDs and exactly the answer's
     generation, the run IDs of its terminals and untracked runs, and its end;
     Escape sends nothing. Venus sends a consent only on that Enter. If Runtime
     answers `Confirm` again, because the Stack's runs or the close's end

@@ -860,10 +860,18 @@ names its socket. CLI JSON names a session `session` and a terminal
     stays represented in the partially pruned tab. A terminal that ended
     naturally during the request is reconciled and pruned as an exit rather
     than reported as a successful Stop.
+    With `warning_close_last_tab` on, a close from Venus, or from a CLI that may
+    ask, states the most it may end: its target only, the session, or the
+    window. Runtime compares this with what the close would end when it runs. If
+    it would end more, Runtime stops nothing and the person is asked again with
+    the current facts. If it would end the same or less, it runs at once. This
+    also covers a popup whose closing would end an established tab without a
+    pane. `--yes`, JSON mode, a command without a terminal and the setting off
+    keep their rules (EON-C10).
     Closing the final tab of the window's last session (EON-C33) ends the
-    window. Eon stops its pane and popup
-    terminals as above, then, as Stop does, any run of the generation that no
-    tab tracks; once every stop is confirmed it ends the generation, as when
+    window. Eon stops its pane and popup terminals and any untracked runs
+    the consent covers. Once every stop is confirmed and no run remains,
+    it ends the generation, as when
     the last terminal exits. The reply is EONW `Ended`, and Venus then exits.
     While other sessions remain, closing a session's final tab stops that
     tab's pane and popup terminals and removes the session; if it was shown, the
@@ -1038,9 +1046,10 @@ names its socket. CLI JSON names a session `session` and a terminal
     terminal ID and run ID. A run ID names one start of a terminal and is
     never reused, where a terminal ID can be after a failed start. The busy
     marks inform the person and never decide whether a close runs. A consent
-    names a generation, run IDs and an end. Runtime stops terminals only
+    names a generation, session ID, tab ID, run IDs and an end. Runtime stops terminals only
     when, as the close runs, the consent's generation is the window's, its
-    run IDs are exactly those of the scope's terminals and untracked runs,
+    session and tab IDs match the column's, its run IDs are exactly those
+    of the scope's terminals and untracked runs,
     and its end is the scope's end; otherwise it stops nothing and answers
     `Confirm` with the current scope. So a consent never covers a pane that
     joined the column, a column the pane moved to, a column a pane has left,
@@ -1057,8 +1066,8 @@ names its socket. CLI JSON names a session `session` and a terminal
     so the column leaves its tab and selection moves as when a column's last
     pane exits; with the end `session` it removes the session as final-tab
     close does. It leases the listed untracked runs before it stops
-    anything, and a lease that fails stops nothing. Unlike tab and pane
-    closes, a column close never stops a run the consent did not name: once
+    anything, and a lease that fails stops nothing. A column close never
+    stops a run the consent did not name. Once
     the stops are confirmed and no terminal of the window remains, it ends
     the generation only if no other run of the generation is live. A run
     that appeared in between is left running; the close then fails
@@ -2632,6 +2641,11 @@ names its socket. CLI JSON names a session `session` and a terminal
     `unknown-popup`; one that leaves between the read and the dismissal fails
     with `stale-popup`. Both exit 3 and change nothing. When this dismissal
     ends the window, success returns `Ended` in place of a Snapshot.
+    With `--json`, or when stdin is not a terminal and gives no yes, a hide
+    that would end the window and stop a run in no tab stops nothing and
+    fails `not-confirmed` (exit 1). Its detail is `hiding popup POPUP would
+    also stop runs in no tab; nothing was stopped; use eon tab close TAB
+    --yes`. JSON has the error fields only, without `close`.
   - `eon files reveal PATH [--tab TAB] [--json]` selects Files in the
     target tab of the addressed session. An explicit TAB may be inactive.
     With no TAB, the validated caller's tab is used, or the addressed
@@ -2682,8 +2696,8 @@ names its socket. CLI JSON names a session `session` and a terminal
     Selection removed by an active-target close follows EON-C8's exit rules.
   - Before every tab or pane close, including with `--json` or `--yes`, the
     CLI successfully inspects the addressed session and validates the
-    named target. It uses EON-C11's busy classification for the runs the
-    request directly targets, including the caller when it is a target.
+    named target. Runtime uses EON-C11's busy classification for the runs
+    the request directly targets, including the caller when it is a target.
     An unavailable busy list or a nonzero omitted count is unknown and
     requires confirmation. A busy or unknown close in human mode lists its
     affected terminals and asks for confirmation; cancellation stops
@@ -2692,9 +2706,20 @@ names its socket. CLI JSON names a session `session` and a terminal
     confirmation; rerun with --yes` or `close of pane PANE requires
     confirmation; rerun with --yes`. `--yes` explicitly confirms this one
     named close and never bypasses target, caller, popup or Stop validation.
-    Busy confirmation is independent of `warning_close_last_tab`. It uses
-    the latest successful inspection, not an atomic inspect-and-close
-    transaction; Runtime revalidates the exact live target before stopping.
+    Busy confirmation is independent of `warning_close_last_tab`. Runtime
+    checks the live target, its busy state and consent together in the
+    turn that decides whether to stop it. That busy state is the last one
+    Runtime saw (EON-C11), so a command started just before the close can
+    end without a question. An idle target may close without
+    run consent when the end is allowed. For a busy or unknown target
+    without matching run consent, or a close that would end more than
+    allowed, Runtime stops nothing and returns one `Confirm` with the
+    current scope. The CLI combines both questions when both apply.
+    A reply to that question covers only the named generation, place and
+    runs, including popup runs and any final cleanup. A run that it did not name, a higher end or another place returns a fresh question without stopping anything. A named run that has already ended changes nothing. `--yes` never
+    silently approves a replacement scope. A second refusal with `--yes`
+    fails `close-changed` (exit 1). For a pane or tab its detail is `close of tab TAB changed; nothing was stopped; rerun with --yes`, or the same with `pane PANE`. Human mode prints the new list.
+    For pane and tab closes, `not-confirmed` and `close-changed` JSON replies keep the existing error fields and omit `close`.
     The CLI checks callerless covered-pane refusal from the snapshot.
     For an authenticated caller naming a covered last pane, popup lifetime
     comes from Runtime's launch catalog. The CLI may ask, or in JSON mode
@@ -2705,9 +2730,11 @@ names its socket. CLI JSON names a session `session` and a terminal
     (EON-C33). Closing that tab's last pane does the same when no popup
     survives EON-C8's ended-terminal rule. A final-pane close with popups
     warns of the possible final-close consequence under the same setting
-    and names the exact pane it closes. Busy confirmation uses the named
-    pane as its scope. The disposition of the remaining popups uses the
-    shared busy test when Runtime reconciles the pane's end.
+    and names the exact pane it closes. The named pane is the direct
+    busy target. Runtime applies the shared busy test to remaining popups
+    and includes any it would stop in the scope before accepting consent.
+    If final cleanup would stop a run that the request does not cover, Runtime returns `Confirm` before it stops anything, also when the target is idle.
+    A run that appears after the stops began is left running. The close then fails and names that run, and the window stays for a Stop, as an incomplete Stop does (EON-C11).
     With `warning_close_last_tab = true`, its
     default, a human-mode CLI at a terminal asks first even when the target
     is idle, unless `--yes` was given. An idle final close in JSON mode or
@@ -2741,12 +2768,13 @@ names its socket. CLI JSON names a session `session` and a terminal
     and each untracked run by terminal ID as `in no tab` and `running`.
 
     With `--yes` it sends the close again with a consent that repeats that
-    answer's generation, the run IDs of its terminals and untracked runs,
-    and its end. `--yes` consents to that one answer without showing it
-    first, and never bypasses target, caller, popup or Stop validation. If
-    Runtime answers `Confirm` again, what the close stops changed in between
-    and nothing was stopped: the command fails `close-changed` (exit 1) and
-    human mode prints the new answer as above. With `--json`, `not-confirmed`
+    answer's generation, canonical session and tab IDs, the run IDs of its
+    terminals and untracked runs, and its end. `--yes` consents to that one
+    answer without showing it first, and never bypasses target, caller,
+    popup or Stop validation. If Runtime answers `Confirm` again, the
+    scope of the close changed and nothing was stopped. The command fails
+    `close-changed` (exit 1) and human mode prints the new answer as above.
+    With `--json`, `not-confirmed`
     and `close-changed` add a `close` member beside `error`, with
     `generation`, `pane`, `end` (`column`, `session` or `window`), `session`,
     `terminals`, each with `session`, `tab`, `pane`, `popup`, `terminal`,
@@ -2883,7 +2911,7 @@ names its socket. CLI JSON names a session `session` and a terminal
 - **Owner:** Eon Runtime supervisor session/action state and CLI projection;
   its canonical EONW package owns types, codec and result ordering. Eon supplies
   validated component facts and product defaults.
-- **Consumes:** Current EONW v52 and accepted Orbit management operations.
+- **Consumes:** Current EONW and accepted Orbit management operations.
 - **Boundary:** Additive lifecycle tags do not widen the pinned Venus workspace
   consumer. There is no event stream or subscription policy other than
   EON-C39's event subscription, and no remote transport,
@@ -2894,17 +2922,41 @@ names its socket. CLI JSON names a session `session` and a terminal
   direct
   child-protocol escape hatch.
 - **Package owner:** The canonical EONW crate lives in
-  `runtime/crates/eon-workspace-protocol` and owns EONW v52. Venus, Eon Runtime
+  `runtime/crates/eon-workspace-protocol` and owns the current EONW codec. Venus, Eon Runtime
   and Eon consume it by path.
   See [package selection](ARCHITECTURE.md#in-tree-package-selection).
-  An EONW v52 session target carries one discriminator byte and a bounded
+  An EONW session target carries one discriminator byte and a bounded
   string: 0 for literal name, 1 for a full persistent ID (EON-C38), 2 for a
   local session ID (EON-C33). Subscription session filters carry the same
   target representation. A literal-name field carries NAME without the CLI's
   `name:` prefix. Tab, pane and popup request fields require the matching
   `tN`, `pN` and `uN` forms with canonical positive u64 decimal N. A field
-  accepting several kinds accepts only its documented kinds. Close consent names a
-  canonical `g1-` generation. Encoding and decoding reject malformed,
+  accepting several kinds accepts only its documented kinds.
+  In the next free EONW version, `ClosePane`, `CloseTab`, `CloseWorkspace`,
+  `DismissPopup` and popup toggles take optional `CloseConsent`, as does
+  `CloseColumn`. It names a canonical `g1-` generation, the session ID
+  (`workspace`, `sN`), the tab ID (`tab`, `tN`, absent for session close),
+  `end`, `runs`, `check_busy` and `override_ids`. Empty runs state only the
+  greatest permitted end (`target`, `session` or `window`). No consent on
+  pane or tab close allows any end but still checks busy. CLI pane and tab
+  requests always check busy. Venus can omit the busy check without
+  bypassing the end check. Session close in human mode always states its
+  permitted end, even with the final warning off. JSON session close consents once to the runs in no tab that the answer names, with that answer's end. A higher end or a new run after that stops nothing and fails `close-changed`.
+  Column close requires exact consent including its
+  end (`column`, `session` or `window`). Clients copy canonical place IDs
+  from the target, never from the session display name.
+  `Confirm(CloseScope)` carries the current consequence and affected runs.
+  Its `pane` may be absent when there is no pane anchor. A consequence-only
+  question may have empty run lists. `conditional` means a surviving popup
+  can prevent the stated end. Nonempty run consent must match the generation and place and name every live run that the close would stop. Column close requires the exact set. A higher consequence requires new
+  consent. The reserved `protected` bit on panes and popups, `Protect` and
+  `Unprotect` actions naming a pane or popup, and bounded, duplicate-free
+  lists of target IDs (`required_ids` on the scope, `override_ids` on the
+  consent) share this version. All affected protected targets count,
+  including idle ones. A different set invalidates consent. Until marks exist, Runtime refuses `Protect` and `Unprotect` as `unavailable` and changes nothing, and every `protected` bit is false.
+  A successful `Edit` replies with `Edited`, the snapshot and a `TargetId`
+  naming the pane made or Editor popup used, including deferred reuse.
+  Encoding and decoding reject malformed,
   untyped or wrong-kind Eon-owned targets before dispatch. EONW carries
   Orbit terminal guards and run IDs as bounded opaque strings. Runtime
   validates them against ORB-C13 before dispatch or matching consent.
@@ -3751,6 +3803,8 @@ discovery marker is distinct from lesson progress: tutor commands do not consume
 popup or automatic tutorial launch.
 
 ## EON-C11 — Runtime generations and presentation
+
+The next free EONW version leaves the six-byte prefix and Reserved Stop unchanged and rejects mismatched ordinary workspace requests.
 
 - Amended on 2026-12-22 (approved by eon-desk under the contract-text decision right) by `eon-yody0`: A lifetime directory also holds `dds.sock`, its
   Files Yazis' shared socket. Cleanup removes it by exact name and only once
@@ -7363,7 +7417,8 @@ A missing or nonexecutable agy is `start`; an invalid reset timestamp is
   - **Close.** `eon session close SESSION` and Commands > Close this session
     ask for confirmation, as `eon window stop` does, naming the session and
     saying that closing stops every terminal in it, and that it quits the window
-    when it is the last one; `--json` asks nothing. Closing then stops every
+    when it is the last one. Consent to close one session while others remain never covers quitting the window. If the session has become the last one when the close runs, nothing stops and the command asks again, naming that consequence, whatever `warning_close_last_tab` is. `--json` still asks nothing.
+    Closing then stops every
     terminal of that session, as closing each of its tabs does (EON-C8),
     and removes it.
     Closing the last session is the window's final close (EON-C8).
@@ -7454,7 +7509,7 @@ A missing or nonexecutable agy is `start`; an invalid reset timestamp is
   shown session and the bar label (VEN-C8, VEN-C21). Orbit owns every
   terminal.
 - **Consumes:** EON-C8, EON-C10, EON-C11, EON-C15, EON-C23, EON-C31,
-  EONW v52, VEN-C8, VEN-C18 and VEN-C21.
+  Current EONW, VEN-C8, VEN-C18 and VEN-C21.
 - **Boundary:** No showing another window's or generation's session in this
   window (Venus never changes supervisor), moving a session, tab or pane
   between sessions or windows, a window with zero sessions, names or

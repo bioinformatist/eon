@@ -25,7 +25,7 @@ use super::{
         terminal_history_json, terminal_sent_json, terminal_text_json,
     },
 };
-use eon_workspace_protocol::v52::{
+use eon_workspace_protocol::current::{
     Action, AttentionState, CloseConsent, CloseEnd, CloseScope, Direction, FILES_ENTRY, Failure,
     InputLock, InvokeIntent, MAX_DETAIL_BYTES, MAX_HISTORY_TEXT_BYTES, MAX_PASTE_BYTES, Pane,
     PopupTarget, Response, SHIFT, Sent, Side, Snapshot, Tab, TargetId, TerminalHistory,
@@ -1848,7 +1848,8 @@ and shown session. Omit it to use the active tab. Popup focus selects its tab.
 Show and focus leave desktop focus alone and never replace a transient popup.
 Scrollback show and focus obey [agents] terminal_access, even without a caller."),
     (&["popup hide"], "A keep-alive popup keeps running. A transient one stops. Hiding a pending
-tab's Files popup starts its first terminal."),
+tab's Files popup starts its first terminal. A hide that would end the window
+and stop a run in no tab asks first, and with --json it refuses."),
     (&["focus"], "Use focus uN to select an existing popup. See eon popup -h for popup rules."),
     (&["files reveal"], "Uses the caller's tab, or the active tab outside Eon. Use -- before an
 option-like path."),
@@ -2184,7 +2185,7 @@ fn control(
         Err(error) => return report_failure(&error, json),
     };
     let socket = &resolved.socket;
-    let mut conn = None;
+    let mut completed = None;
     // Every tab or pane close inspects first, even with --json or --yes, and
     // asks about its own busy or unknown terminals and a final close (EON-C10).
     if let Some(target_label) = close_target_label(&action) {
@@ -2192,42 +2193,19 @@ fn control(
             Ok(snapshot) => snapshot,
             Err(error) => return report_failure(&error, json),
         };
-        let has_caller = caller.is_some();
-        let mut question = match close_question(&snapshot, &action, has_caller, false) {
-            Ok(question) => question,
+        let tab = match close_tab(&snapshot, &action, caller.is_some()) {
+            Ok(id) => id,
             Err(error) => return report_failure(&error, json),
         };
-        // The idle final warning asks only a person at a terminal, and the
-        // setting is read only when it changes the question.
-        if !yes && !json && std::io::stdin().is_terminal() {
-            let warned = match close_question(&snapshot, &action, has_caller, true) {
-                Ok(warned) => warned,
-                Err(error) => return report_failure(&error, json),
-            };
-            if warned != question {
-                let parsed = managed_environment::ParsedConfig::read(&configuration_directory()?)?;
-                parsed.warn(None);
-                if parsed.warning_close_last_tab(&inputs.defaults) {
-                    question = warned;
-                }
-            }
-        }
-        if let Some((question, cancelled)) = question
-            && !yes
-        {
-            if json {
-                return report_failure(
-                    &failure(
-                        "not-confirmed",
-                        format!("close of {target_label} requires confirmation; rerun with --yes"),
-                    ),
-                    true,
-                );
-            }
-            if let Some(status) = confirm(&question, &cancelled)? {
-                return Ok(status);
-            }
-        }
+        return close_inspected(
+            inputs,
+            &resolved,
+            caller,
+            action,
+            &snapshot,
+            (tab, target_label),
+            (json, yes),
+        );
     }
     // Confirm the resolved member, then send its exact persistent identity.
     if let Action::Workspace(WorkspaceAction::CloseWorkspace { workspace }) = &mut action
@@ -2254,51 +2232,109 @@ fn control(
             Err(error) => return report_failure(&error, json),
         };
         let id = &target.id;
-        let (question, cancelled) =
-            session_close_prompt(id, target.name.as_deref(), listed.len() == 1);
-        if let Some(status) = confirm(&question, &cancelled)? {
-            return Ok(status);
-        }
-        if endpoint.is_none() || super::control::socket_identity(socket)? != endpoint {
-            return report_failure(
-                &failure("unknown-session", "supervisor changed during confirmation"),
-                json,
-            );
-        }
-        let confirmed =
-            match inspect(socket, caller.as_deref(), &resolved.label).and_then(|snapshot| {
-                snapshot
-                    .workspaces
-                    .iter()
-                    .find_map(|item| confirmed_close_target(target, item))
-                    .ok_or_else(|| failure("unknown-session", format!("session {id} is not live")))
-            }) {
-                Ok(target) => target,
-                Err(error) => return report_failure(&error, json),
-            };
-        *workspace = confirmed;
-        let stream = match super::control::connect_control(socket) {
-            Ok(stream) => stream,
-            Err(error) => {
-                return report_failure(&unreachable_supervisor(error, &resolved.label), json);
-            }
+        let mut grant = CloseConsent {
+            generation: resolved.generation.clone(),
+            workspace: id.clone(),
+            tab: None,
+            check_busy: false,
+            runs: vec![],
+            override_ids: vec![],
+            end: if listed.len() == 1 {
+                CloseEnd::Window
+            } else {
+                CloseEnd::Session
+            },
         };
-        if super::control::socket_identity(socket)? != endpoint {
-            return report_failure(
-                &failure("unknown-session", "supervisor changed during confirmation"),
-                json,
-            );
+        let mut extra = Vec::<String>::new();
+        loop {
+            let name = target.name.as_deref();
+            let (question, cancelled) = if extra.is_empty() {
+                session_close_prompt(id, name, grant.end == CloseEnd::Window)
+            } else {
+                let count = extra.len();
+                (
+                    format!(
+                        "Close session {id}{}? This quits the window and also stops {count} terminal{} in no tab: {}. [y/N] ",
+                        session_label(name),
+                        if count == 1 { "" } else { "s" },
+                        extra.join(", ")
+                    ),
+                    format!("cancelled; session {id} stays open\n"),
+                )
+            };
+            if let Some(status) = confirm(&question, &cancelled, None)? {
+                return Ok(status);
+            }
+            if endpoint.is_none() || super::control::socket_identity(socket)? != endpoint {
+                return report_failure(
+                    &failure("unknown-session", "supervisor changed during confirmation"),
+                    json,
+                );
+            }
+            let confirmed =
+                match inspect(socket, caller.as_deref(), &resolved.label).and_then(|snapshot| {
+                    snapshot
+                        .workspaces
+                        .iter()
+                        .find_map(|item| confirmed_close_target(target, item))
+                        .ok_or_else(|| {
+                            failure("unknown-session", format!("session {id} is not live"))
+                        })
+                }) {
+                    Ok(target) => target,
+                    Err(error) => return report_failure(&error, json),
+                };
+            *workspace = confirmed;
+            let stream = match super::control::connect_control(socket) {
+                Ok(stream) => stream,
+                Err(error) => {
+                    return report_failure(&unreachable_supervisor(error, &resolved.label), json);
+                }
+            };
+            if super::control::socket_identity(socket)? != endpoint {
+                return report_failure(
+                    &failure("unknown-session", "supervisor changed during confirmation"),
+                    json,
+                );
+            }
+            let request = Action::Workspace(WorkspaceAction::CloseWorkspace {
+                workspace: workspace.clone(),
+            });
+            match super::control::send_close_on(stream, caller.clone(), request, grant) {
+                Ok(ControlResponse::Workspace(Response::Confirm(scope))) => {
+                    grant = scope.consent().ok_or("empty session close scope")?;
+                    grant.tab = None;
+                    extra = scope
+                        .untracked
+                        .iter()
+                        .map(|run| prompt_text(&run.terminal))
+                        .collect();
+                }
+                Ok(reply) => {
+                    completed = Some(reply);
+                    break;
+                }
+                Err(error) => {
+                    return report_failure(&unreachable_supervisor(error, &resolved.label), json);
+                }
+            }
         }
-        conn = Some(stream);
     }
-    send_control(&resolved, caller, action, conn, (json, list), write_stdout)
+    send_control(
+        &resolved,
+        caller,
+        action,
+        completed,
+        (json, list),
+        write_stdout,
+    )
 }
 
 pub(crate) fn send_control(
     resolved: &super::generation::ResolvedWorkspace,
     caller: Option<String>,
     action: Action,
-    confirmed: Option<std::os::unix::net::UnixStream>,
+    completed: Option<ControlResponse>,
     (json, list): (bool, bool),
     write: impl FnOnce(String) -> Result<(), String>,
 ) -> Result<i32, String> {
@@ -2309,7 +2345,7 @@ pub(crate) fn send_control(
         Action::Workspace(WorkspaceAction::CreateTab) | Action::LaunchTab { .. } => {
             Some(Creation::Tab)
         }
-        Action::CreatePane { .. } | Action::Edit { .. } => Some(Creation::Pane),
+        Action::CreatePane { .. } => Some(Creation::Pane),
         _ => None,
     };
     let explicit_inspection = matches!(
@@ -2318,29 +2354,13 @@ pub(crate) fn send_control(
     );
     let inspecting = !list
         && (explicit_inspection || matches!(action, Action::Workspace(WorkspaceAction::Inspect)));
-    // Opening or reusing Editor can stop a transient caller or outlive a tab switch.
-    // shortcut: a callerless switch can change the target until EONW returns the edited ID.
-    let edited_tab = if editing {
-        let before = match inspect(socket, caller.as_deref(), &resolved.label) {
-            Ok(snapshot) => snapshot,
-            Err(error) => return report_failure(&error, json),
-        };
-        let tab = match caller.as_deref().and_then(terminal_session) {
-            Some(session) => match find_caller(&before, Some(session)) {
-                Some((_, tab, _, _)) => tab.to_owned(),
-                None => {
-                    let msg = format!("terminal {session} is not in window {}", resolved.label);
-                    return report_failure(&failure("unknown-caller", msg), json);
-                }
-            },
-            None => before.active_tab,
-        };
-        Some((before.workspace, tab, before.tabs))
-    } else {
-        None
-    };
-    let response = match match confirmed {
-        Some(stream) => super::control::send_action_on(stream, caller.clone(), action),
+    let json_session = json
+        && matches!(
+            action,
+            Action::Workspace(WorkspaceAction::CloseWorkspace { .. })
+        );
+    let mut response = match match completed {
+        Some(reply) => Ok(reply),
         None => send_action_from(Ok(socket), caller.clone(), action),
     } {
         Ok(response) => response,
@@ -2351,33 +2371,50 @@ pub(crate) fn send_control(
             return report_failure(&unreachable_supervisor(error, &resolved.label), json);
         }
     };
+    if json_session && let ControlResponse::Workspace(Response::Confirm(scope)) = &response {
+        let mut grant = scope.consent().ok_or("empty session close scope")?;
+        grant.tab = None;
+        let id = grant.workspace.clone();
+        let request = Action::Workspace(WorkspaceAction::CloseWorkspace {
+            workspace: SessionTarget::LocalId(id.clone()),
+        });
+        response = match super::control::connect_control(socket).and_then(|stream| {
+            super::control::send_close_on(stream, caller.clone(), request, grant)
+        }) {
+            Ok(ControlResponse::Workspace(Response::Confirm(_))) => {
+                return report_failure(
+                    &failure(
+                        "close-changed",
+                        format!("close of session {id} changed; nothing was stopped; rerun"),
+                    ),
+                    true,
+                );
+            }
+            Ok(reply) => reply,
+            Err(error) => {
+                return report_failure(&unreachable_supervisor(error, &resolved.label), true);
+            }
+        };
+    }
     let window = resolved.window.as_deref();
+    let (response, edited) = match response {
+        ControlResponse::Workspace(Response::Edited { snapshot, target }) if editing => (
+            ControlResponse::Workspace(Response::Snapshot(snapshot)),
+            Some(target),
+        ),
+        ControlResponse::Workspace(Response::Snapshot(_)) if editing => {
+            let error = eon_workspace_protocol::current::Error::InvalidValue {
+                field: "edited target",
+            };
+            return report_failure(&failure("unrepresentable-state", error.to_string()), json);
+        }
+        other => (other, None),
+    };
     match response {
         ControlResponse::Workspace(Response::Snapshot(snapshot)) => {
-            // A pane edit clears the target tab's popup selection. Editor can stay covered.
-            let edited_popup = edited_tab.as_ref().and_then(|(ws, tab, before)| {
-                let target = if ws == &snapshot.workspace {
-                    tab
-                } else {
-                    &snapshot.active_tab
-                };
-                let tab = snapshot.tabs.iter().find(|t| &t.id == target)?;
-                let shown = tab.selected_popup.as_deref()?;
-                let editor = tab.popups.iter().find(|p| p.entry == "editor")?;
-                // A switch before dispatch can leave the old Editor covered as it was.
-                if caller.is_none() && target != &snapshot.active_tab && shown != editor.id {
-                    let old = before.iter().find(|t| &t.id == target)?;
-                    let active = snapshot.tabs.iter().find(|t| t.id == snapshot.active_tab)?;
-                    if old.selected_popup == tab.selected_popup
-                        && active.selected_popup.is_none()
-                        && let Some(id) = &active.selected_pane
-                        && !before.iter().flat_map(Tab::panes).any(|p| &p.id == id)
-                    {
-                        return None;
-                    }
-                }
-                Some((target, &editor.id, shown))
-            });
+            let edited_popup = edited
+                .as_ref()
+                .and_then(|target| super::workspace::target_ids(target).1);
             let member = snapshot
                 .workspaces
                 .iter()
@@ -2399,10 +2436,8 @@ pub(crate) fn send_control(
                     caller.as_deref().and_then(terminal_session),
                 )
             });
-            // The reply projects the caller's workspace, where a tab or pane
-            // creation acts. sN, tN and pN identities rise window-wide and are
-            // never reused, and the supervisor builds the reply in the same
-            // request step that creates one, so the highest is the new one.
+            // Only explicit creates use the newest ID in their same-turn reply.
+            // An edit can finish later and always carries its own target.
             fn terminal<'a>(tab: &'a Tab, pane: Option<&'a Pane>) -> impl Serialize {
                 object! { tab: &tab.id, pane: pane.map(|pane| &pane.id) }
             }
@@ -2415,7 +2450,8 @@ pub(crate) fn send_control(
                 Ok(id) => id,
                 Err(error) => return report_failure(&error, json),
             };
-            let (created_session, created_terminal, result_line) = match (creation, edited_popup) {
+            let (created_session, created_terminal, result_line) = match (creation, edited.as_ref())
+            {
                 (Some(Creation::Workspace), _) => match created_workspace.zip(created_id) {
                     Some((item, persistent_id)) => (
                         Some(&item.id),
@@ -2433,12 +2469,23 @@ pub(crate) fn send_control(
                         .map(|tab| terminal(tab, newest(tab.panes(), 'p', |pane| &pane.id))),
                     None,
                 ),
-                (Some(Creation::Pane), Some((tab, editor, shown))) => (
+                (_, Some(TargetId::Popup(editor))) => {
+                    let line = snapshot.tabs.iter().find_map(|tab| {
+                        let shown = tab.selected_popup.as_ref()?;
+                        (shown != editor && tab.popups.iter().any(|p| p.id == *editor)).then(|| {
+                            format!("Editor {editor} opened the requested file in tab {} behind popup {shown}.\n", tab.id)
+                        })
+                    });
+                    (None, None, line)
+                }
+                (_, Some(TargetId::Pane(id))) => (
                     None,
-                    None,
-                    (editor != shown).then(|| {
-                        format!("Editor {editor} opened the requested file in tab {tab} behind popup {shown}.\n")
+                    snapshot.tabs.iter().find_map(|tab| {
+                        tab.panes()
+                            .find(|p| p.id == *id)
+                            .map(|p| terminal(tab, Some(p)))
                     }),
+                    None,
                 ),
                 (Some(Creation::Pane), None) => (
                     None,
@@ -2453,7 +2500,7 @@ pub(crate) fn send_control(
                     .map(|(tab, pane)| terminal(tab, Some(pane))),
                     None,
                 ),
-                (None, _) => (None, None, None),
+                (None, None) => (None, None, None),
             };
             write(if json {
                 reply_json(
@@ -2472,7 +2519,7 @@ pub(crate) fn send_control(
                         #[serde(flatten)]
                         terminal_created: created_terminal.map(|created| object! { created }),
                         #[serde(flatten)]
-                        edit: edited_popup.map(|(_, edited_popup, _)| object! { edited_popup }),
+                        edit: edited_popup.map(|edited_popup| object! { edited_popup }),
                         #[serde(flatten)]
                         persistent_id: created_id.map(|id| object! { created_persistent_id: id }),
                         #[serde(flatten)] sessions: list.then(|| list_json(&snapshot)),
@@ -2565,12 +2612,12 @@ pub(crate) fn send_control(
             }
             Ok(0)
         }
-        // A second scope means consent no longer covers the current close.
+        // Every other close handles its own question, so this column's scope changed after consent.
         ControlResponse::Workspace(Response::Confirm(scope)) => {
             report_column_refusal(&scope, true, json)
         }
-        // Only `eon pane send` asks for this, through `send_terminal`.
-        ControlResponse::Workspace(Response::Sent(_)) => {
+        // A non-edit action cannot claim an edit, and pane send uses send_terminal.
+        ControlResponse::Workspace(Response::Edited { .. } | Response::Sent(_)) => {
             Err("Eon supervisor returned a terminal result for a session action".into())
         }
     }
@@ -2689,9 +2736,9 @@ fn send_terminal(inputs: &Inputs, send: PaneSend, target: WorkspaceTarget) -> Re
     }
     let action = |input, expected_terminal| Action::SendTerminal {
         target: if send.target == "focused" {
-            eon_workspace_protocol::v52::SendTarget::Focused { expected_terminal }
+            eon_workspace_protocol::current::SendTarget::Focused { expected_terminal }
         } else {
-            eon_workspace_protocol::v52::SendTarget::Id(send.target.clone())
+            eon_workspace_protocol::current::SendTarget::Id(send.target.clone())
         },
         input,
         force: send.force,
@@ -2915,6 +2962,23 @@ fn unreachable_supervisor(error: EndpointFailure, window: &str) -> Failure {
     failure(code, format!("Eon window {window}: {}{tail}", error.detail))
 }
 
+pub(super) fn close_answer(
+    scope: &CloseScope,
+    label: &str,
+    retry: &str,
+    already_approved: bool,
+) -> Result<CloseConsent, Failure> {
+    if already_approved {
+        return Err(failure(
+            "close-changed",
+            format!("close of {label} changed; nothing was stopped; {retry}"),
+        ));
+    }
+    scope
+        .consent()
+        .ok_or_else(|| failure("supervisor-unavailable", "empty close scope"))
+}
+
 /// How a question, cancel note or refusal names a tab or pane close's target,
 /// and `None` for any other action.
 fn close_target_label(action: &Action) -> Option<String> {
@@ -2925,50 +2989,22 @@ fn close_target_label(action: &Action) -> Option<String> {
     }
 }
 
-/// The question and cancel note a tab or pane close asks, from the latest
-/// inspection, or `None` when its terminals are known idle and no final
-/// warning applies. The snapshot can reject a missing target or a callerless
-/// close under a popup. Runtime checks admission after the question (EON-C10).
-fn close_question(
-    snapshot: &Snapshot,
+fn close_tab<'a>(
+    snapshot: &'a Snapshot,
     action: &Action,
     has_caller: bool,
-    warn_final: bool,
-) -> Result<Option<(String, String)>, Failure> {
-    let Some(target_label) = close_target_label(action) else {
-        return Ok(None);
-    };
-    let tab_terminals = |tab: &eon_workspace_protocol::v52::Tab| -> Vec<(String, String)> {
-        tab.panes()
-            .map(|pane| (pane.session.clone(), pane.label.clone()))
-            .chain(tab.popups.iter().map(|popup| {
-                let label = snapshot
-                    .entries
-                    .iter()
-                    .find(|entry| entry.id == popup.entry)
-                    .map_or_else(|| popup.entry.clone(), |entry| entry.label.clone());
-                (popup.session.clone(), label)
-            }))
-            .collect()
-    };
-    let (tab, affected, is_final) = match action {
-        Action::Workspace(WorkspaceAction::CloseTab { tab: id }) => {
+) -> Result<&'a str, Failure> {
+    let tab = match action {
+        Action::Workspace(WorkspaceAction::CloseTab { tab: id }) => snapshot
+            .tabs
+            .iter()
+            .find(|tab| tab.id == *id)
+            .ok_or_else(|| failure("unknown-tab", format!("tab {id} is not live")))?,
+        Action::ClosePane { pane: id } => {
             let tab = snapshot
                 .tabs
                 .iter()
-                .find(|tab| tab.id == *id)
-                .ok_or_else(|| failure("unknown-tab", format!("tab {id} is not live")))?;
-            (tab, tab_terminals(tab), snapshot.tabs.len() == 1)
-        }
-        Action::ClosePane { pane: id } => {
-            let (tab, pane) = snapshot
-                .tabs
-                .iter()
-                .find_map(|tab| {
-                    tab.panes()
-                        .find(|pane| pane.id == *id)
-                        .map(|pane| (tab, pane))
-                })
+                .find(|tab| tab.panes().any(|pane| pane.id == *id))
                 .ok_or_else(|| failure("unknown-pane", format!("pane {id} is not live")))?;
             if tab.selected_popup.is_some() && !has_caller {
                 return Err(failure(
@@ -2976,81 +3012,168 @@ fn close_question(
                     "close the popup before closing a pane",
                 ));
             }
-            let is_final = snapshot.tabs.len() == 1 && tab.panes().count() == 1;
-            (
-                tab,
-                vec![(pane.session.clone(), pane.label.clone())],
-                is_final,
-            )
+            tab
         }
-        _ => return Ok(None),
+        _ => unreachable!("only tab and pane closes have a target label"),
     };
-    // A missing or capped busy list cannot show the target idle.
-    let busy = match &snapshot.busy {
-        Some(busy) if busy.omitted == 0 => {
-            let running = busy
-                .terminals
-                .iter()
-                .filter(|item| {
-                    affected
-                        .iter()
-                        .any(|(session, _)| *session == item.target.terminal)
-                })
-                .map(|item| prompt_text(&item.name))
-                .collect::<Vec<_>>();
-            (!running.is_empty())
-                .then(|| format!("{} still running: {}", running.len(), running.join(", ")))
-        }
-        _ => Some(format!(
-            "busy state unknown: {}",
-            affected
-                .iter()
-                .map(|(_, label)| prompt_text(label))
-                .collect::<Vec<_>>()
-                .join(", ")
-        )),
+    Ok(&tab.id)
+}
+
+fn close_inspected(
+    inputs: &Inputs,
+    resolved: &super::generation::ResolvedWorkspace,
+    caller: Option<String>,
+    action: Action,
+    snapshot: &Snapshot,
+    (tab, target_label): (&str, String),
+    (json, yes): (bool, bool),
+) -> Result<i32, String> {
+    let socket = &resolved.socket;
+    let popup = matches!(action, Action::DismissPopup(_));
+    let check_busy = !popup;
+    let warn = !yes && !json && std::io::stdin().is_terminal();
+    // A popup hide outside a terminal asks only about runs in no tab, and takes no --yes.
+    let (retry, refusal) = if popup {
+        let refusal = format!(
+            "hiding {target_label} would also stop runs in no tab; nothing was stopped; use eon tab close {tab} --yes"
+        );
+        ("rerun", Some(refusal))
+    } else {
+        ("rerun with --yes", None)
     };
-    if is_final && (busy.is_some() || warn_final) {
-        let workspace = snapshot
-            .workspaces
-            .iter()
-            .find(|workspace| workspace.id == snapshot.workspace)
-            .filter(|_| snapshot.workspaces.len() >= 2)
-            .map(|workspace| workspace.name.as_deref().unwrap_or(&workspace.id));
-        if matches!(action, Action::ClosePane { .. }) && !tab.popups.is_empty() {
-            let ends = workspace.map_or_else(
-                || "quit the window".into(),
-                |name| format!("close session {}", prompt_text(name)),
-            );
-            let busy = busy.map_or_else(String::new, |busy| format!("; {busy}"));
-            return Ok(Some((
-                format!(
-                    "Close the last pane? This closes {target_label} and may {ends} if no popup stays open{busy}. [y/N] "
-                ),
-                format!("cancelled; {target_label} stays open\n"),
-            )));
+    let mut grant = CloseConsent {
+        generation: snapshot.generation.clone(),
+        workspace: snapshot.workspace.clone(),
+        tab: Some(tab.into()),
+        check_busy,
+        runs: vec![],
+        override_ids: vec![],
+        end: if warn {
+            CloseEnd::Target
+        } else {
+            CloseEnd::Window
+        },
+    };
+    loop {
+        let answered = !grant.runs.is_empty();
+        let reply = super::control::connect_control(socket).and_then(|stream| {
+            super::control::send_close_on(stream, caller.clone(), action.clone(), grant)
+        });
+        let scope = match reply {
+            Ok(ControlResponse::Workspace(Response::Confirm(scope))) => scope,
+            Ok(reply) => {
+                return send_control(
+                    resolved,
+                    caller,
+                    action,
+                    Some(reply),
+                    (json, false),
+                    write_stdout,
+                );
+            }
+            Err(error) => {
+                return report_failure(&unreachable_supervisor(error, &resolved.label), json);
+            }
+        };
+        if !yes && json {
+            let detail = refusal.unwrap_or_else(|| {
+                format!("close of {target_label} requires confirmation; rerun with --yes")
+            });
+            return report_failure(&failure("not-confirmed", detail), true);
         }
-        let terminals = tab
-            .panes()
-            .map(|pane| pane.label.clone())
-            .chain(tab.popups.iter().map(|popup| popup.entry.clone()))
-            .collect::<Vec<_>>();
-        return Ok(Some(final_close_prompt(
-            &terminals,
-            workspace,
-            busy.as_deref(),
-        )));
+        let approved = answered && (yes || popup && !warn);
+        grant = match close_answer(&scope, &target_label, retry, approved) {
+            Ok(grant) => grant,
+            Err(error) => {
+                if !json {
+                    eprintln!("{}", prompt_text(&close_names(&scope).join(", ")));
+                }
+                return report_failure(&error, json);
+            }
+        };
+        grant.check_busy = check_busy;
+        if yes {
+            continue;
+        }
+        if warn
+            && !answered
+            && scope.untracked.is_empty()
+            && (!check_busy || !scope.terminals.iter().any(|t| t.busy))
+        {
+            let parsed = managed_environment::ParsedConfig::read(&configuration_directory()?)?;
+            parsed.warn(None);
+            if !parsed.warning_close_last_tab(&inputs.defaults) {
+                grant.end = CloseEnd::Window;
+                grant.runs.clear();
+                continue;
+            }
+        }
+        let (question, cancelled) = close_warning(
+            &scope,
+            &target_label,
+            snapshot.busy.as_ref().is_none_or(|b| b.omitted > 0),
+        );
+        if let Some(status) = confirm(&question, &cancelled, refusal.as_deref())? {
+            return Ok(status);
+        }
     }
-    Ok(busy.map(|busy| {
-        let count = affected.len();
-        (
-            format!(
-                "Close {target_label}? This stops {count} terminal{}; {busy}. [y/N] ",
-                if count == 1 { "" } else { "s" }
-            ),
-            format!("cancelled; {target_label} stays open\n"),
+}
+
+fn close_names(scope: &CloseScope) -> Vec<String> {
+    let mut names = scope
+        .terminals
+        .iter()
+        .map(|t| t.name.clone())
+        .collect::<Vec<_>>();
+    names.extend(scope.untracked.iter().map(|u| prompt_text(&u.terminal)));
+    names
+}
+
+fn close_warning(scope: &CloseScope, target_label: &str, unknown: bool) -> (String, String) {
+    let names = close_names(scope);
+    let running = scope
+        .terminals
+        .iter()
+        .filter(|t| t.busy)
+        .map(|t| prompt_text(&t.name))
+        .chain(scope.untracked.iter().map(|u| prompt_text(&u.terminal)))
+        .collect::<Vec<_>>();
+    let busy = if running.is_empty() {
+        None
+    } else if unknown {
+        Some(format!(
+            "busy state unknown: {}",
+            prompt_text(&names.join(", "))
+        ))
+    } else {
+        Some(format!(
+            "{} still running: {}",
+            running.len(),
+            running.join(", ")
+        ))
+    };
+    let workspace = (scope.end == CloseEnd::Session).then_some(scope.session.as_str());
+    let is_final = scope.end != CloseEnd::Target;
+    if is_final && !scope.conditional {
+        return final_close_prompt(&names, workspace, busy.as_deref());
+    }
+    let busy = busy.map_or_else(String::new, |busy| format!("; {busy}"));
+    let question = if is_final {
+        let ends = workspace.map_or_else(
+            || "quit the window".into(),
+            |name| format!("close session {}", prompt_text(name)),
+        );
+        format!(
+            "Close the last pane? This closes {target_label} and may {ends} if no popup stays open{busy}. [y/N] "
         )
-    }))
+    } else {
+        let count = names.len();
+        format!(
+            "Close {target_label}? This stops {count} terminal{}{busy}. [y/N] ",
+            if count == 1 { "" } else { "s" }
+        )
+    };
+    (question, format!("cancelled; {target_label} stays open\n"))
 }
 
 /// Formats a user-visible label (such as a session name) for a single-line terminal prompt using
@@ -3185,10 +3308,13 @@ fn push_escaped_char(out: &mut String, ch: char) {
     }
 }
 
-/// The `eon session close` question and its cancel note, keeping decomposed session names
-/// readable while escaping characters that could spoof the prompt.
+/// Keep decomposed session names readable while escaping characters that could spoof the prompt.
+fn session_label(name: Option<&str>) -> String {
+    name.map_or_else(String::new, |name| format!(" ({})", prompt_text(name)))
+}
+
 fn session_close_prompt(id: &str, name: Option<&str>, quits_window: bool) -> (String, String) {
-    let label = name.map_or_else(String::new, |name| format!(" ({})", prompt_text(name)));
+    let label = session_label(name);
     let quits = if quits_window {
         "quits the window and "
     } else {
@@ -3302,9 +3428,17 @@ fn hide_popup(
     };
     let action = Action::DismissPopup(PopupTarget {
         tab: tab.id.clone(),
-        instance: popup,
+        instance: popup.clone(),
     });
-    send_control(&resolved, caller, action, None, (json, false), write_stdout)
+    close_inspected(
+        inputs,
+        &resolved,
+        caller,
+        action,
+        &snapshot,
+        (&tab.id, format!("popup {popup}")),
+        (json, false),
+    )
 }
 
 /// `eon sidebar`'s verb.
@@ -3433,16 +3567,7 @@ fn close_column(
                     caller,
                     Action::CloseColumn {
                         pane,
-                        consent: Some(CloseConsent {
-                            generation: scope.generation,
-                            runs: scope
-                                .terminals
-                                .into_iter()
-                                .map(|terminal| terminal.run)
-                                .chain(scope.untracked.into_iter().map(|run| run.run))
-                                .collect(),
-                            end: scope.end,
-                        }),
+                        consent: Some(scope.consent().ok_or("empty column close scope")?),
                     },
                     None,
                     (json, false),
@@ -3460,7 +3585,7 @@ fn close_column(
 fn column_close_human(scope: &CloseScope, changed: bool) -> String {
     let count = scope.terminals.len() + scope.untracked.len();
     let consequence = match scope.end {
-        CloseEnd::Column => "stop".into(),
+        CloseEnd::Target | CloseEnd::Column => "stop".into(),
         CloseEnd::Session => format!("close session {} and stop", prompt_text(&scope.session)),
         CloseEnd::Window => "quit the window and stop".into(),
     };
@@ -3471,7 +3596,7 @@ fn column_close_human(scope: &CloseScope, changed: bool) -> String {
         } else {
             ""
         },
-        scope.pane,
+        scope.pane.as_deref().unwrap_or_default(),
         if changed { "now " } else { "" },
         if count == 1 { "" } else { "s" }
     );
@@ -3515,12 +3640,12 @@ fn column_close_json(scope: &CloseScope, error: &Failure) -> serde_json::Value {
         .collect();
     json!({ "schema_version": 1, "error": { "code": error.code, "detail": error.detail }, "close": {
         "generation": scope.generation, "pane": scope.pane, "end": match scope.end {
-            CloseEnd::Column => "column", CloseEnd::Session => "session", CloseEnd::Window => "window"
+            CloseEnd::Target | CloseEnd::Column => "column", CloseEnd::Session => "session", CloseEnd::Window => "window"
         }, "session": scope.session, "terminals": terminals, "untracked": untracked } })
 }
 
 fn report_column_refusal(scope: &CloseScope, changed: bool, json: bool) -> Result<i32, String> {
-    let error = column_close_failure(&scope.pane, changed);
+    let error = column_close_failure(scope.pane.as_deref().unwrap_or_default(), changed);
     if json {
         write_stdout(format!("{}\n", column_close_json(scope, &error)))?;
         Ok(1)
@@ -3952,7 +4077,7 @@ fn parse_pane_rename_arguments(arguments: &[OsString]) -> Result<(Action, bool),
         ),
         _ => return Err(Error::usage(EON_USAGE)),
     };
-    eon_workspace_protocol::v52::validate_pane_rename(name, tag)
+    eon_workspace_protocol::current::validate_pane_rename(name, tag)
         .map_err(|error| Error::usage(error.to_string()))?;
     Ok((
         Action::RenamePane {
@@ -3987,7 +4112,7 @@ pub(super) fn parse_session_target(value: &str) -> Result<SessionTarget, Error> 
     } else if ids::persistent_session(value).is_some() {
         Ok(SessionTarget::PersistentId(value.into()))
     } else if let Some(name) = value.strip_prefix("name:")
-        && eon_workspace_protocol::v52::validate_workspace_name(name).is_ok()
+        && eon_workspace_protocol::current::validate_workspace_name(name).is_ok()
     {
         Ok(SessionTarget::Name(name.into()))
     } else {
@@ -4812,7 +4937,7 @@ mod tests {
     #[test]
     fn startup_notice_fails_closed_if_supervision_is_lost_while_waiting_for_peers() {
         use crate::workspace::{WorkspaceSet, tests};
-        use eon_workspace_protocol::v52::{RunningWindows, WindowEntry, WindowState};
+        use eon_workspace_protocol::current::{RunningWindows, WindowEntry, WindowState};
         let root = crate::test_support::TempDir::new();
         let workspace = WorkspaceSet::pending(
             root.join("runtime"),
@@ -5071,10 +5196,12 @@ mod tests {
 
     #[test]
     fn column_close_refusals_show_runtimes_scope() {
-        use eon_workspace_protocol::v52::{CloseTerminal, TerminalTarget, UntrackedRun};
+        use eon_workspace_protocol::current::{CloseTerminal, TerminalTarget, UntrackedRun};
         let mut scope = CloseScope {
+            conditional: false,
+            required_ids: Vec::new(),
             generation: "g1".into(),
-            pane: "p3".into(),
+            pane: Some("p3".into()),
             end: CloseEnd::Column,
             session: "work".into(),
             terminals: vec![CloseTerminal {
@@ -5124,7 +5251,7 @@ mod tests {
                 "what closing the column of pane p3 stops changed before it ran; nothing was closed; rerun",
             ),
         ] {
-            let error = column_close_failure(&scope.pane, changed);
+            let error = column_close_failure(scope.pane.as_deref().unwrap_or_default(), changed);
             let value = column_close_json(&scope, &error);
             assert_eq!(
                 value["error"],
@@ -5132,7 +5259,10 @@ mod tests {
             );
             assert_eq!(crate::control::failure_status(&error.code), 1);
         }
-        let value = column_close_json(&scope, &column_close_failure(&scope.pane, true));
+        let value = column_close_json(
+            &scope,
+            &column_close_failure(scope.pane.as_deref().unwrap_or_default(), true),
+        );
         assert_eq!(value["close"]["generation"], "g1");
         assert_eq!(value["close"]["terminals"][0]["run"], "run-a");
         assert_eq!(
@@ -5157,7 +5287,7 @@ mod tests {
                      \"pane\":null,\"popup\":\"u1\",\"run\":\"run-b\",\"session\":\"s1\",\"tab\":\"t1\",\"terminal\":\"terminal-2\"}],\
                      \"untracked\":[]},\"error\":";
         for changed in [false, true] {
-            let error = column_close_failure(&scope.pane, changed);
+            let error = column_close_failure(scope.pane.as_deref().unwrap_or_default(), changed);
             let value = column_close_json(&scope, &error);
             let end = if changed {
                 "{\"code\":\"close-changed\",\"detail\":\"what closing the column of pane p3 stops \
@@ -5334,7 +5464,7 @@ mod tests {
         );
         assert!(custom("compat").is_err(), "unprefixed custom popups load");
         let failed = crate::control::failure("stop-failed", "detail");
-        let target = eon_workspace_protocol::v52::TerminalTarget {
+        let target = eon_workspace_protocol::current::TerminalTarget {
             workspace: "s1".into(),
             tab: "t1".into(),
             id: TargetId::Pane("p1".into()),
@@ -6816,7 +6946,7 @@ mod tests {
     fn reveal_parser_refuses_ambiguous_or_unrepresentable_requests() {
         let long_path = format!(
             "/{}",
-            "x".repeat(eon_workspace_protocol::v52::MAX_DIRECTORY_BYTES)
+            "x".repeat(eon_workspace_protocol::current::MAX_DIRECTORY_BYTES)
         );
         for words in [
             &["files", "reveal"][..],
@@ -7090,8 +7220,8 @@ mod tests {
     }
 
     #[test]
-    fn close_question_is_target_scoped_and_conservative() {
-        use eon_workspace_protocol::v52::{
+    fn close_tab_checks_the_requested_place_and_popup_cover() {
+        use eon_workspace_protocol::current::{
             BusyTerminal, BusyTerminals, Column, Pane, Popup, PopupEntry, PopupGeometry, PopupKey,
             Sidebar, Tab, TargetId, TerminalTarget,
         };
@@ -7195,417 +7325,86 @@ mod tests {
         let close_t2 = Action::Workspace(WorkspaceAction::CloseTab { tab: "t2".into() });
         let close_p2 = Action::ClosePane { pane: "p2".into() };
 
-        // Known-idle background tab or pane (only t1's s1 is busy) returns Ok(None).
-        let snap = base_snapshot();
-        assert_eq!(close_question(&snap, &close_t2, true, true), Ok(None));
-        assert_eq!(close_question(&snap, &close_p2, false, true), Ok(None));
-
-        // Known-busy background tab or pane returns exact question and cancel note.
         let mut snap = base_snapshot();
-        snap.busy = Some(BusyTerminals {
-            terminals: vec![
-                busy_item("t2", TargetId::Pane("p2".into()), "s2", "p2"),
-                busy_item("t2", TargetId::Popup("u1".into()), "s4", "Git"),
-            ],
-            omitted: 0,
-        });
-        assert_eq!(
-            close_question(&snap, &close_t2, true, true),
-            Ok(Some((
-                "Close tab t2? This stops 3 terminals; 2 still running: p2, Git. [y/N] ".into(),
-                "cancelled; tab t2 stays open\n".into(),
-            )))
-        );
-        assert_eq!(
-            close_question(&snap, &close_p2, true, true),
-            Ok(Some((
-                "Close pane p2? This stops 1 terminal; 1 still running: p2. [y/N] ".into(),
-                "cancelled; pane p2 stays open\n".into(),
-            )))
-        );
-
-        snap.tabs[1].columns[0].panes[0].label = PANE_LABEL.into();
-        snap.entries[0].label = DISPLAY_NAME.into();
-        let busy = snap.busy.as_mut().unwrap();
-        busy.terminals[0].name = PANE_LABEL.into();
-        busy.terminals[1].name = DISPLAY_NAME.into();
-        let expected = "{\"focus\":null,\"created_build\":\"g1-00000000000000000000000000000001\",\"active_build\":\"g1-00000000000000000000000000000001\",\
-             \"active_tab\":\"t1\",\"input_locked\":false,\"geometry\":{\"side_margin\":0,\"vertical_margin\":0},\
-             \"entries\":[{\"id\":\"git\",\"label\":\"A\u{2028}\u{202e}\u{301}B\",\"keybinding\":null,\"overridden_by\":null,\"default_keybinding\":null}],\
-             \"tabs\":[{\"id\":\"t1\",\"directory\":\"/\",\"pending\":false,\"selected_pane\":\"p1\",\"selected_popup\":null,\"attention_rollup\":null,\
-             \"panes\":[{\"id\":\"p1\",\"column\":1,\"expanded\":true,\"terminal\":\"s1\",\"live\":true,\"label\":\"p1\",\
-             \"pinned_name\":null,\"tag\":null,\"attention\":null}],\"popups\":[]},{\"id\":\"t2\",\"directory\":\"/\",\"pending\":false,\
-             \"selected_pane\":\"p2\",\"selected_popup\":null,\"attention_rollup\":null,\"panes\":[{\"id\":\"p2\",\"column\":1,\"expanded\":true,\
-             \"terminal\":\"s2\",\"live\":true,\"label\":\"p2  A\u{2028}\u{301}B\",\"pinned_name\":null,\"tag\":null,\"attention\":null},\
-             {\"id\":\"p3\",\"column\":1,\"expanded\":false,\"terminal\":\"s3\",\"live\":true,\"label\":\"p3\",\"pinned_name\":null,\"tag\":null,\"attention\":null}],\
-             \"popups\":[{\"id\":\"u1\",\"entry\":\"git\",\"terminal\":\"s4\",\"chosen\":false,\"attention\":null}]}],\"sidebar\":\"off\",\
-             \"codex_quota\":null,\"claude_quota\":null,\"google_quota\":null,\"codex_quota_failure\":null,\"claude_quota_failure\":null,\
-             \"google_quota_failure\":null,\"attention_queue\":[],\"running\":null,\"busy\":{\"terminals\":[{\"session\":\"s1\",\"tab\":\"t2\",\
-             \"pane\":\"p2\",\"popup\":null,\"terminal\":\"s2\",\"name\":\"p2  A\u{2028}\u{301}B\"},{\"session\":\"s1\",\"tab\":\"t2\",\
-             \"pane\":null,\"popup\":\"u1\",\"terminal\":\"s4\",\"name\":\"A\u{2028}\u{202e}\u{301}B\"}],\"omitted\":0}}\n";
-        assert_eq!(json_line(&json_output(&snap)), expected);
-        let question = close_question(&snap, &close_t2, true, true);
-        let expected = format!(
-            "Close tab t2? This stops 3 terminals; 2 still running: {PANE_DISPLAY}, {ESCAPED_NAME}. [y/N] "
-        );
-        assert_eq!(question.unwrap().unwrap().0, expected);
-
-        // snapshot.busy == None -> busy state unknown.
-        let mut snap = base_snapshot();
-        snap.busy = None;
-        assert_eq!(
-            close_question(&snap, &close_t2, true, false),
-            Ok(Some((
-                "Close tab t2? This stops 3 terminals; busy state unknown: p2, p3, Git. [y/N] "
-                    .into(),
-                "cancelled; tab t2 stays open\n".into(),
-            )))
-        );
-
-        // A capped list (omitted > 0) is unknown for every target, even one it
-        // lists as busy, and names all of the target's terminals.
-        let mut snap = base_snapshot();
-        snap.busy = Some(BusyTerminals {
-            terminals: vec![busy_item("t2", TargetId::Pane("p2".into()), "s2", "p2")],
-            omitted: 1,
-        });
-        assert_eq!(
-            close_question(&snap, &close_t2, true, false),
-            Ok(Some((
-                "Close tab t2? This stops 3 terminals; busy state unknown: p2, p3, Git. [y/N] "
-                    .into(),
-                "cancelled; tab t2 stays open\n".into(),
-            )))
-        );
-        assert_eq!(
-            close_question(&snap, &close_p2, true, false),
-            Ok(Some((
-                "Close pane p2? This stops 1 terminal; busy state unknown: p2. [y/N] ".into(),
-                "cancelled; pane p2 stays open\n".into(),
-            )))
-        );
-        // Even a capped list that names only another tab's terminal.
-        snap.busy = Some(BusyTerminals {
-            terminals: vec![busy_item("t1", TargetId::Pane("p1".into()), "s1", "p1")],
-            omitted: 3,
-        });
-        assert_eq!(
-            close_question(
-                &snap,
-                &Action::ClosePane { pane: "p3".into() },
-                false,
-                false
-            ),
-            Ok(Some((
-                "Close pane p3? This stops 1 terminal; busy state unknown: p3. [y/N] ".into(),
-                "cancelled; pane p3 stays open\n".into(),
-            )))
-        );
-
-        // The target is found by ID whichever tab is active, and a caller's
-        // own busy pane counts when it is the target.
-        let mut snap = base_snapshot();
-        snap.active_tab = "t2".into();
-        assert_eq!(close_question(&snap, &close_t2, false, false), Ok(None));
-        assert_eq!(
-            close_question(&snap, &Action::ClosePane { pane: "p1".into() }, true, false),
-            Ok(Some((
-                "Close pane p1? This stops 1 terminal; 1 still running: p1. [y/N] ".into(),
-                "cancelled; pane p1 stays open\n".into(),
-            )))
-        );
-        // Other actions ask nothing here.
-        assert_eq!(
-            close_question(
-                &snap,
-                &Action::Workspace(WorkspaceAction::CreateTab),
-                true,
-                true
-            ),
-            Ok(None)
-        );
-
-        // A stale ID, or one in another workspace, which the inspection of
-        // the addressed workspace never lists, fails as Runtime does.
-        assert_eq!(
-            close_question(
-                &snap,
-                &Action::Workspace(WorkspaceAction::CloseTab { tab: "t9".into() }),
-                true,
-                false,
-            ),
-            Err(failure("unknown-tab", "tab t9 is not live"))
-        );
-        assert_eq!(
-            close_question(&snap, &Action::ClosePane { pane: "p9".into() }, true, false),
-            Err(failure("unknown-pane", "pane p9 is not live"))
-        );
-
-        // Only Runtime has the launch catalog to check a caller's cover.
-        let mut snap = base_snapshot();
-        snap.busy = None;
+        assert_eq!(close_tab(&snap, &close_t2, true), Ok("t2"));
+        assert_eq!(close_tab(&snap, &close_p2, false), Ok("t2"));
         snap.tabs[1].selected_popup = Some("u1".into());
         assert_eq!(
-            close_question(&snap, &close_p2, false, false),
-            Err(failure(
-                "unavailable",
-                "close the popup before closing a pane"
-            ))
+            close_tab(&snap, &close_p2, false).unwrap_err().code,
+            "unavailable"
+        );
+        assert_eq!(close_tab(&snap, &close_p2, true), Ok("t2"));
+        snap.tabs.pop();
+        assert_eq!(
+            close_tab(&snap, &close_p2, true).unwrap_err().code,
+            "unknown-pane"
         );
         assert_eq!(
-            close_question(&snap, &close_p2, true, false),
-            Ok(Some((
-                "Close pane p2? This stops 1 terminal; busy state unknown: p2. [y/N] ".into(),
-                "cancelled; pane p2 stays open\n".into(),
-            )))
+            close_tab(&snap, &close_t2, true).unwrap_err().code,
+            "unknown-tab"
         );
-        snap.tabs[1].columns[0].panes.truncate(1);
-        assert_eq!(
-            close_question(&snap, &close_p2, true, false),
-            Ok(Some((
-                "Close pane p2? This stops 1 terminal; busy state unknown: p2. [y/N] ".into(),
-                "cancelled; pane p2 stays open\n".into(),
-            )))
-        );
-        // A covered tab still closes by its ID.
-        assert!(matches!(
-            close_question(&snap, &close_t2, false, false),
-            Ok(Some(_))
-        ));
     }
 
     #[test]
-    fn close_question_combines_busy_and_final_warnings_once() {
-        use eon_workspace_protocol::v52::{
-            BusyTerminal, BusyTerminals, Column, Pane, Popup, PopupEntry, PopupGeometry, PopupKey,
-            Sidebar, Tab, TargetId, TerminalTarget,
-        };
-        let mut snap = Snapshot {
-            focus: None,
-            input_lock: crate::fixtures::input_lock(),
-            input_locked: false,
-            released_shortcuts: Default::default(),
-            generation: "g1-00000000000000000000000000000001".into(),
-            created_build: "g1-00000000000000000000000000000001".into(),
-            active_build: "g1-00000000000000000000000000000001".into(),
-            workspace: "s1".into(),
-            active_workspace: "s1".into(),
-            workspaces: vec![WorkspaceInfo {
-                id: "s1".into(),
-                persistent_id: Some("s1".into()),
-                registration_error: None,
-                name: None,
-                tab_count: 1,
-                attention: None,
-                recency: 0,
-            }],
-            active_tab: "t1".into(),
-            geometry: PopupGeometry {
-                side_margin: 0.0,
-                vertical_margin: 0.0,
-            },
-            entries: vec![PopupEntry {
-                id: "agent".into(),
-                label: "Agent".into(),
-                shortcut: PopupKey::Unbound,
-            }],
-            tabs: vec![Tab {
-                id: "t1".into(),
-                directory: b"/".to_vec(),
-                pending: false,
-                columns: vec![Column {
-                    panes: vec![Pane {
-                        id: "p1".into(),
-                        label: "p1".into(),
-                        pinned_name: None,
-                        tag: None,
-                        session: "s1".into(),
-                        endpoint: b"/runtime/orbit.sock".to_vec(),
-                        live: true,
-                        attention: None,
-                    }],
-                    expanded: "p1".into(),
-                }],
-                selected_pane: Some("p1".into()),
-                popups: Vec::new(),
-                selected_popup: None,
-                attention_rollup: None,
-            }],
-            codex_quota: None,
-            claude_quota: None,
-            google_quota: None,
-            google_quota_failure: None,
-            codex_quota_failure: None,
-            claude_quota_failure: None,
-            sidebar: Sidebar::Off,
-            attention_queue: Vec::new(),
-            running: None,
-            busy: Some(BusyTerminals {
-                terminals: Vec::new(),
-                omitted: 0,
-            }),
-        };
-        let close_t1 = Action::Workspace(WorkspaceAction::CloseTab { tab: "t1".into() });
-
-        let close_p1 = Action::ClosePane { pane: "p1".into() };
-
-        // An idle final close asks only with the warning, for the tab or its
-        // last pane, in the existing words.
-        let idle_final = Ok(Some((
-            "Close the last tab? This quits the window and stops 1 terminal [p1]. [y/N] ".into(),
-            "cancelled; the window stays open\n".into(),
-        )));
-        assert_eq!(close_question(&snap, &close_t1, true, true), idle_final);
-        assert_eq!(close_question(&snap, &close_p1, true, true), idle_final);
-        assert_eq!(close_question(&snap, &close_t1, true, false), Ok(None));
-        assert_eq!(close_question(&snap, &close_p1, false, false), Ok(None));
-
-        // A busy final close asks once whether or not the warning applies.
-        // The last-pane prompt names only the directly stopped pane.
-        snap.tabs[0].popups.push(Popup {
-            id: "u1".into(),
-            entry: "agent".into(),
-            session: "s2".into(),
-            endpoint: b"/runtime/orbit.sock".to_vec(),
-            attention: None,
-        });
-        snap.busy = Some(BusyTerminals {
-            terminals: vec![BusyTerminal {
+    fn close_warning_uses_the_current_end_and_busy_terminals() {
+        use eon_workspace_protocol::current::{CloseTerminal, TerminalTarget};
+        let mut scope = CloseScope {
+            conditional: false,
+            required_ids: Vec::new(),
+            generation: "g1".into(),
+            pane: Some("p3".into()),
+            end: CloseEnd::Column,
+            session: "work".into(),
+            terminals: vec![CloseTerminal {
                 target: TerminalTarget {
                     workspace: "s1".into(),
                     tab: "t1".into(),
-                    id: TargetId::Pane("p1".into()),
-                    terminal: "s1".into(),
+                    id: TargetId::Pane("p3".into()),
+                    terminal: "terminal-1".into(),
                 },
-                name: "p1".into(),
+                run: "run-a".into(),
+                name: "fish".into(),
+                busy: false,
             }],
-            omitted: 0,
-        });
-        let busy_final = Ok(Some((
-            "Close the last tab? This quits the window and stops 2 terminals [p1, agent]; \
-             1 still running: p1. [y/N] "
-                .into(),
-            "cancelled; the window stays open\n".into(),
-        )));
-        let busy_last_pane = Ok(Some((
-            "Close the last pane? This closes pane p1 and may quit the window if no popup stays open; \
-             1 still running: p1. [y/N] "
-                .into(),
-            "cancelled; pane p1 stays open\n".into(),
-        )));
-        for warn_final in [false, true] {
-            assert_eq!(
-                close_question(&snap, &close_t1, true, warn_final),
-                busy_final
-            );
-            assert_eq!(
-                close_question(&snap, &close_p1, true, warn_final),
-                busy_last_pane
-            );
-        }
-
-        // Unknown busy state, missing or capped, is a busy final close.
-        let unknown_final = Ok(Some((
-            "Close the last tab? This quits the window and stops 2 terminals [p1, agent]; \
-             busy state unknown: p1, Agent. [y/N] "
-                .into(),
-            "cancelled; the window stays open\n".into(),
-        )));
-        snap.busy = None;
-        assert_eq!(close_question(&snap, &close_t1, true, false), unknown_final);
-        snap.busy = Some(BusyTerminals {
-            terminals: Vec::new(),
-            omitted: 2,
-        });
+            untracked: Vec::new(),
+        };
+        let mut popup = scope.terminals[0].clone();
+        popup.target.id = TargetId::Popup("u1".into());
+        popup.target.terminal = "terminal-2".into();
+        popup.run = "run-b".into();
+        popup.name = "agent".into();
+        scope.terminals.push(popup);
+        scope.terminals[0].name = PANE_LABEL.into();
+        scope.terminals[0].busy = true;
+        let ask = |scope: &CloseScope, unknown| close_warning(scope, "pane p3", unknown).0;
+        scope.end = CloseEnd::Target;
         assert_eq!(
-            close_question(&snap, &close_p1, true, true),
-            Ok(Some((
-                "Close the last pane? This closes pane p1 and may quit the window if no popup stays open; \
-                 busy state unknown: p1. [y/N] "
-                    .into(),
-                "cancelled; pane p1 stays open\n".into(),
-            )))
+            ask(&scope, false),
+            format!(
+                "Close pane p3? This stops 2 terminals; 1 still running: {PANE_DISPLAY}. [y/N] "
+            )
         );
-
-        let mut unusual = snap.clone();
-        unusual.tabs[0].columns[0].panes[0].label = PANE_LABEL.into();
-        unusual.entries[0].label = DISPLAY_NAME.into();
-        for busy in [None, snap.busy.clone()] {
-            unusual.busy = busy;
-            let ask = |a| close_question(&unusual, a, true, false).unwrap().unwrap().0;
-            let expected = format!(
-                "Close the last tab? This quits the window and stops 2 terminals \
-                 [{PANE_DISPLAY}, agent]; busy state unknown: {PANE_DISPLAY}, {ESCAPED_NAME}. [y/N] "
-            );
-            assert_eq!(ask(&close_t1), expected);
-            let suffix = format!("busy state unknown: {PANE_DISPLAY}. [y/N] ");
-            assert!(ask(&close_p1).ends_with(&suffix));
-        }
-
-        // While other workspaces remain, the question names the workspace it
-        // closes, escaped, and its busy terminals.
-        snap.busy = Some(BusyTerminals {
-            terminals: vec![BusyTerminal {
-                target: TerminalTarget {
-                    workspace: "s1".into(),
-                    tab: "t1".into(),
-                    id: TargetId::Popup("u1".into()),
-                    terminal: "s2".into(),
-                },
-                name: "Agent".into(),
-            }],
-            omitted: 0,
-        });
-        snap.workspaces = vec![
-            WorkspaceInfo {
-                id: "s1".into(),
-                persistent_id: Some("s1".into()),
-                registration_error: None,
-                name: Some("my \"notes\"".into()),
-                tab_count: 1,
-                attention: None,
-                recency: 0,
-            },
-            WorkspaceInfo {
-                id: "s2".into(),
-                persistent_id: Some("s2".into()),
-                registration_error: None,
-                name: None,
-                tab_count: 1,
-                attention: None,
-                recency: 1,
-            },
-        ];
-        let workspace_final = Ok(Some((
-            "Close the last tab? This closes session my \\\"notes\\\" and stops 2 terminals \
-             [p1, agent]; 1 still running: Agent. [y/N] "
-                .into(),
-            "cancelled; session my \\\"notes\\\" stays open\n".into(),
-        )));
+        scope.end = CloseEnd::Window;
         assert_eq!(
-            close_question(&snap, &close_t1, true, false),
-            workspace_final
+            ask(&scope, true),
+            format!(
+                "Close the last tab? This quits the window and stops 2 terminals [{PANE_DISPLAY}, agent]; busy state unknown: {PANE_DISPLAY}, agent. [y/N] "
+            )
         );
+        scope.conditional = true;
+        scope.terminals[0].busy = false;
         assert_eq!(
-            close_question(&snap, &close_p1, true, true),
-            Ok(Some((
-                "Close the last pane? This closes pane p1 and may close session my \\\"notes\\\" \
-                 if no popup stays open. [y/N] "
-                    .into(),
-                "cancelled; pane p1 stays open\n".into(),
-            )))
+            ask(&scope, false),
+            "Close the last pane? This closes pane p3 and may quit the window if no popup stays open. [y/N] "
         );
-        assert_eq!(close_question(&snap, &close_p1, true, false), Ok(None));
-        // An unnamed workspace is named by its ID.
-        snap.workspaces[0].name = None;
+        scope.end = CloseEnd::Session;
+        scope.terminals[0].busy = true;
+        scope.session = DISPLAY_NAME.into();
         assert_eq!(
-            close_question(&snap, &close_t1, true, true),
-            Ok(Some((
-                "Close the last tab? This closes session s1 and stops 2 terminals \
-                 [p1, agent]; 1 still running: Agent. [y/N] "
-                    .into(),
-                "cancelled; session s1 stays open\n".into(),
-            )))
+            ask(&scope, false),
+            format!(
+                "Close the last pane? This closes pane p3 and may close session {ESCAPED_NAME} if no popup stays open; 1 still running: {PANE_DISPLAY}. [y/N] "
+            )
         );
     }
 
@@ -7688,7 +7487,7 @@ mod tests {
     /// key's spelling parses back to it.
     #[test]
     fn parse_terminal_key_grammar_and_spelling_round_trip() {
-        use eon_workspace_protocol::v52::{ALT, CTRL, SUPER};
+        use eon_workspace_protocol::current::{ALT, CTRL, SUPER};
         let key = |modifiers, key: &str| {
             Ok(TerminalKey {
                 modifiers,

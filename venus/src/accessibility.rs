@@ -1127,7 +1127,7 @@ fn test_snapshot(size: PhysicalSize<u32>) -> Snapshot {
 pub(crate) mod tests {
     #[test]
     fn window_menu_accessibility_preserves_targets_through_peer_refresh() {
-        use eon_workspace_protocol::v52::{RunningWindows, WindowEntry, WindowState};
+        use eon_workspace_protocol::current::{RunningWindows, WindowEntry, WindowState};
         let size = PhysicalSize::new(1200, 720);
         let metrics = CellMetrics::for_scale(1.0);
         let peer = |id: &str| WindowEntry {
@@ -1148,7 +1148,7 @@ pub(crate) mod tests {
             omitted: 0,
         };
         let mut data = crate::scene::tests::bar::one_pane_snapshot();
-        data.sidebar = eon_workspace_protocol::v52::Sidebar::Off;
+        data.sidebar = eon_workspace_protocol::current::Sidebar::Off;
         data.running = Some(running.clone());
         let scene = WorkspaceScene::from_snapshot_with_bar(
             &data,
@@ -1259,7 +1259,7 @@ pub(crate) mod tests {
     use crate::{
         Color, DrawCell, DrawRow, DrawStyle, EonBar, SceneGraphics, ShortcutGroup, ShortcutRow,
     };
-    use eon_workspace_protocol::v52::{
+    use eon_workspace_protocol::current::{
         ClaudeQuota, ClaudeQuotaState, CodexQuota, CodexQuotaState, CodexQuotaWindow, Pane, Popup,
         PopupEntry, PopupGeometry, PopupKey, Shortcut, Snapshot as WorkspaceSnapshot, Tab,
     };
@@ -1273,7 +1273,7 @@ pub(crate) mod tests {
             id: id.into(),
             directory: format!("/tmp/{id}").into_bytes(),
             selected_pane: Some(selected_pane.into()),
-            columns: vec![eon_workspace_protocol::v52::Column {
+            columns: vec![eon_workspace_protocol::current::Column {
                 panes: panes
                     .iter()
                     .map(|id| Pane {
@@ -1305,7 +1305,7 @@ pub(crate) mod tests {
                 active_build: "g1-00000000000000000000000000000001".into(),
                 workspace: "s1".into(),
                 active_workspace: "s1".into(),
-                workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+                workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                     id: "s1".into(),
                     persistent_id: Some(format!("ps-{:048x}", 1)),
                     registration_error: None,
@@ -1316,7 +1316,7 @@ pub(crate) mod tests {
                 }],
                 active_tab: active_tab.into(),
                 tabs,
-                geometry: eon_workspace_protocol::v52::PopupGeometry {
+                geometry: eon_workspace_protocol::current::PopupGeometry {
                     side_margin: 8.0,
                     vertical_margin: 4.0,
                 },
@@ -1329,7 +1329,7 @@ pub(crate) mod tests {
                 claude_quota_failure: None,
                 running: None,
                 busy: None,
-                sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+                sidebar: eon_workspace_protocol::current::Sidebar::Open,
                 attention_queue: Vec::new(),
             },
             PhysicalSize::new(800, 600),
@@ -1442,7 +1442,7 @@ pub(crate) mod tests {
                             active_build: "g1-00000000000000000000000000000001".into(),
                             workspace: "s1".into(),
                             active_workspace: "s1".into(),
-                            workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+                            workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                                 id: "s1".into(),
                                 persistent_id: Some(format!("ps-{:048x}", 1)),
                                 registration_error: None,
@@ -1480,7 +1480,7 @@ pub(crate) mod tests {
                                     scope: None,
                                 }],
                             }),
-                            sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+                            sidebar: eon_workspace_protocol::current::Sidebar::Open,
                             attention_queue: Vec::new(),
                             google_quota: None,
                             google_quota_failure: None,
@@ -1643,7 +1643,7 @@ pub(crate) mod tests {
                     active_build: "g1-00000000000000000000000000000001".into(),
                     workspace: "s1".into(),
                     active_workspace: "s1".into(),
-                    workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+                    workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                         id: "s1".into(),
                         persistent_id: Some(format!("ps-{:048x}", 1)),
                         registration_error: None,
@@ -1667,7 +1667,7 @@ pub(crate) mod tests {
                     claude_quota_failure: None,
                     running: None,
                     busy: None,
-                    sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+                    sidebar: eon_workspace_protocol::current::Sidebar::Open,
                     attention_queue: Vec::new(),
                 },
                 EonBar {
@@ -1727,7 +1727,7 @@ pub(crate) mod tests {
                             active_build: "g1-00000000000000000000000000000001".into(),
                             workspace: "s1".into(),
                             active_workspace: "s1".into(),
-                            workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+                            workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                                 id: "s1".into(),
                                 persistent_id: Some(format!("ps-{:048x}", 1)),
                                 registration_error: None,
@@ -1755,7 +1755,7 @@ pub(crate) mod tests {
                                 observed_at: 1,
                                 windows: window(),
                             }),
-                            sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+                            sidebar: eon_workspace_protocol::current::Sidebar::Open,
                             attention_queue: Vec::new(),
                             google_quota: None,
                             google_quota_failure: None,
@@ -1926,7 +1926,7 @@ pub(crate) mod tests {
             active_build: "g1-00000000000000000000000000000001".into(),
             workspace: "s1".into(),
             active_workspace: "s1".into(),
-            workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+            workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                 id: "s1".into(),
                 persistent_id: Some(format!("ps-{:048x}", 1)),
                 registration_error: None,
@@ -1959,7 +1959,7 @@ pub(crate) mod tests {
             claude_quota_failure: None,
             running: None,
             busy: None,
-            sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+            sidebar: eon_workspace_protocol::current::Sidebar::Open,
             attention_queue: Vec::new(),
         };
         let mut items = crate::BarItem::DEFAULT.to_vec();
@@ -2154,7 +2154,7 @@ pub(crate) mod tests {
             active_build: "g1-00000000000000000000000000000001".into(),
             workspace: "s1".into(),
             active_workspace: "s1".into(),
-            workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+            workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                 id: "s1".into(),
                 persistent_id: Some(format!("ps-{:048x}", 1)),
                 registration_error: None,
@@ -2180,7 +2180,7 @@ pub(crate) mod tests {
                 observed_at: 1,
                 windows: windows(),
             }),
-            sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+            sidebar: eon_workspace_protocol::current::Sidebar::Open,
             attention_queue: Vec::new(),
             google_quota: None,
             google_quota_failure: None,
@@ -2405,7 +2405,7 @@ pub(crate) mod tests {
                 active_build: "g1-00000000000000000000000000000001".into(),
                 workspace: "s1".into(),
                 active_workspace: "s1".into(),
-                workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+                workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                     id: "s1".into(),
                     persistent_id: Some(format!("ps-{:048x}", 1)),
                     registration_error: None,
@@ -2429,7 +2429,7 @@ pub(crate) mod tests {
                 claude_quota_failure: None,
                 running: None,
                 busy: None,
-                sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+                sidebar: eon_workspace_protocol::current::Sidebar::Open,
                 attention_queue: Vec::new(),
             };
             let metrics = CellMetrics::for_scale(1.0);
@@ -2603,7 +2603,7 @@ pub(crate) mod tests {
 
     #[test]
     fn two_provider_chips_share_layout_without_losing_identity_or_freshness() {
-        use eon_workspace_protocol::v52::{ClaudeQuota, ClaudeQuotaState};
+        use eon_workspace_protocol::current::{ClaudeQuota, ClaudeQuotaState};
         let five_hour = CodexQuotaWindow {
             duration_minutes: 300,
             remaining_percent: 98,
@@ -2655,7 +2655,7 @@ pub(crate) mod tests {
                             active_build: "g1-00000000000000000000000000000001".into(),
                             workspace: "s1".into(),
                             active_workspace: "s1".into(),
-                            workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+                            workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                                 id: "s1".into(),
                                 persistent_id: Some(format!("ps-{:048x}", 1)),
                                 registration_error: None,
@@ -2694,7 +2694,7 @@ pub(crate) mod tests {
                                 observed_at: 1000,
                                 windows: windows.clone(),
                             }),
-                            sidebar: eon_workspace_protocol::v52::Sidebar::Closed,
+                            sidebar: eon_workspace_protocol::current::Sidebar::Closed,
                             attention_queue: Vec::new(),
                             google_quota: None,
                             google_quota_failure: None,
@@ -2970,7 +2970,7 @@ pub(crate) mod tests {
     #[test]
     fn attention_inbox_names_filters_rows_and_highlight() {
         use crate::AttentionFilter;
-        use eon_workspace_protocol::v52::{
+        use eon_workspace_protocol::current::{
             Attention, AttentionRecord, AttentionState, QueueEntry, Sidebar, WorkspaceInfo,
         };
         let size = PhysicalSize::new(1400, 700);
@@ -3880,7 +3880,7 @@ pub(crate) mod tests {
             active_build: "g1-00000000000000000000000000000001".into(),
             workspace: "s1".into(),
             active_workspace: "s1".into(),
-            workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+            workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                 id: "s1".into(),
                 persistent_id: Some(format!("ps-{:048x}", 1)),
                 registration_error: None,
@@ -3899,7 +3899,7 @@ pub(crate) mod tests {
                 workspace_tab("t2", &["pane-7"], "pane-7"),
                 workspace_tab("t3", &["pane-8"], "pane-8"),
             ],
-            geometry: eon_workspace_protocol::v52::PopupGeometry {
+            geometry: eon_workspace_protocol::current::PopupGeometry {
                 side_margin: 8.0,
                 vertical_margin: 4.0,
             },
@@ -3912,7 +3912,7 @@ pub(crate) mod tests {
             claude_quota_failure: None,
             running: None,
             busy: None,
-            sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+            sidebar: eon_workspace_protocol::current::Sidebar::Open,
             attention_queue: Vec::new(),
         };
         for scale in [1.0, 1.25, 1.5, 2.0] {
@@ -4033,7 +4033,7 @@ pub(crate) mod tests {
 
     #[test]
     fn stack_close_buttons_are_accessible_targets() {
-        use eon_workspace_protocol::v52::CloseEnd;
+        use eon_workspace_protocol::current::CloseEnd;
 
         let size = PhysicalSize::new(800, 600);
         // The Stack close prompt is an alert dialog labelled by its title, described as the
@@ -4113,10 +4113,10 @@ pub(crate) mod tests {
 
     #[test]
     fn agent_sidebar_region_follows_the_header_and_names_its_empty_state() {
-        use eon_workspace_protocol::v52::{AttentionState, Sidebar};
+        use eon_workspace_protocol::current::{AttentionState, Sidebar};
 
         let mut workspace = WorkspaceSnapshot {
-            workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+            workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                 id: "s1".into(),
                 persistent_id: Some(format!("ps-{:048x}", 1)),
                 registration_error: None,
@@ -4164,9 +4164,9 @@ pub(crate) mod tests {
         // Attention replaces the empty state with each tab's heading and its rows, which are
         // named buttons that take focus and jump.
         workspace.tabs[0].columns[0].panes[0].attention =
-            Some(eon_workspace_protocol::v52::Attention {
+            Some(eon_workspace_protocol::current::Attention {
                 state: AttentionState::NeedsInput,
-                record: Some(eon_workspace_protocol::v52::AttentionRecord {
+                record: Some(eon_workspace_protocol::current::AttentionRecord {
                     kind: None,
                     progress: None,
                     app: "claude-code".into(),
@@ -4319,7 +4319,7 @@ pub(crate) mod tests {
             active_build: "g1-00000000000000000000000000000001".into(),
             workspace: "s1".into(),
             active_workspace: "s1".into(),
-            workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+            workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                 id: "s1".into(),
                 persistent_id: Some(format!("ps-{:048x}", 1)),
                 registration_error: None,
@@ -4343,7 +4343,7 @@ pub(crate) mod tests {
             claude_quota_failure: None,
             running: None,
             busy: None,
-            sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+            sidebar: eon_workspace_protocol::current::Sidebar::Open,
             attention_queue: Vec::new(),
         };
         let hint = |modifiers: &str, names: &str, key: &str, action: &str| crate::ShortcutHint {
@@ -4534,7 +4534,7 @@ pub(crate) mod tests {
                 active_build: "g1-00000000000000000000000000000001".into(),
                 workspace: "s1".into(),
                 active_workspace: "s1".into(),
-                workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+                workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                     id: "s1".into(),
                     persistent_id: Some(format!("ps-{:048x}", 1)),
                     registration_error: None,
@@ -4553,8 +4553,8 @@ pub(crate) mod tests {
                     id: "files".into(),
                     label: "Files".into(),
                     shortcut: PopupKey::Bound(Shortcut {
-                        modifiers: eon_workspace_protocol::v52::ALT
-                            | eon_workspace_protocol::v52::SHIFT,
+                        modifiers: eon_workspace_protocol::current::ALT
+                            | eon_workspace_protocol::current::SHIFT,
                         key: "KeyT".into(),
                     }),
                 }],
@@ -4566,7 +4566,7 @@ pub(crate) mod tests {
                 claude_quota_failure: None,
                 running: None,
                 busy: None,
-                sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+                sidebar: eon_workspace_protocol::current::Sidebar::Open,
                 attention_queue: Vec::new(),
             },
             PhysicalSize::new(800, 600),
@@ -4605,15 +4605,17 @@ pub(crate) mod tests {
             workspaces: names
                 .iter()
                 .enumerate()
-                .map(|(index, name)| eon_workspace_protocol::v52::WorkspaceInfo {
-                    id: format!("s{}", index + 1),
-                    persistent_id: Some(format!("s{}", index + 1)),
-                    registration_error: None,
-                    name: name.map(Into::into),
-                    tab_count: 1,
-                    attention: None,
-                    recency: 0,
-                })
+                .map(
+                    |(index, name)| eon_workspace_protocol::current::WorkspaceInfo {
+                        id: format!("s{}", index + 1),
+                        persistent_id: Some(format!("s{}", index + 1)),
+                        registration_error: None,
+                        name: name.map(Into::into),
+                        tab_count: 1,
+                        attention: None,
+                        recency: 0,
+                    },
+                )
                 .collect(),
             active_tab: "t1".into(),
             tabs: tabs.clone(),
@@ -4630,7 +4632,7 @@ pub(crate) mod tests {
             claude_quota_failure: None,
             running: None,
             busy: None,
-            sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+            sidebar: eon_workspace_protocol::current::Sidebar::Open,
             attention_queue: Vec::new(),
         };
         let picker = "Sessions — Alt+Shift+S";
@@ -4735,18 +4737,19 @@ pub(crate) mod tests {
         // Another workspace that needs input badges the label's corner, with the sidebar open,
         // and moves neither the label nor the tabs; the shown one's own attention badges nothing.
         let mut own = two.clone();
-        own.workspaces[1].attention = Some(eon_workspace_protocol::v52::AttentionState::NeedsInput);
+        own.workspaces[1].attention =
+            Some(eon_workspace_protocol::current::AttentionState::NeedsInput);
         assert_eq!(project(&own, 1200, Some(picker), 0.0), scene);
         let mut waiting = two.clone();
         waiting.workspaces[0].attention =
-            Some(eon_workspace_protocol::v52::AttentionState::NeedsInput);
+            Some(eon_workspace_protocol::current::AttentionState::NeedsInput);
         let badged = project(&waiting, 1200, Some(picker), 0.0);
         assert!(badged.sidebar().is_some());
         let badged_label = badged.workspace_label.as_ref().unwrap();
         let badge = badged_label.badge.unwrap();
         assert_eq!(
             badge.state,
-            eon_workspace_protocol::v52::AttentionState::NeedsInput
+            eon_workspace_protocol::current::AttentionState::NeedsInput
         );
         assert!(badge.rect.right() > badged_label.rect.right() - badge.rect.width);
         assert_eq!(badged_label.rect, label.rect);
@@ -4838,7 +4841,7 @@ pub(crate) mod tests {
                 active_build: "g1-00000000000000000000000000000001".into(),
                 workspace: "s1".into(),
                 active_workspace: "s1".into(),
-                workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+                workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                     id: "s1".into(),
                     persistent_id: Some(format!("ps-{:048x}", 1)),
                     registration_error: None,
@@ -4856,7 +4859,7 @@ pub(crate) mod tests {
                         id: "t1".into(),
                         directory: b"/tmp/eon".to_vec(),
                         selected_pane: Some("p2".into()),
-                        columns: vec![eon_workspace_protocol::v52::Column {
+                        columns: vec![eon_workspace_protocol::current::Column {
                             panes: vec![
                                 Pane {
                                     label: "p1  offline".into(),
@@ -4890,7 +4893,7 @@ pub(crate) mod tests {
                         id: "t2".into(),
                         directory: b"/tmp/nova".to_vec(),
                         selected_pane: Some("p3".into()),
-                        columns: vec![eon_workspace_protocol::v52::Column {
+                        columns: vec![eon_workspace_protocol::current::Column {
                             panes: vec![Pane {
                                 label: "p3".into(),
                                 pinned_name: None,
@@ -4899,29 +4902,32 @@ pub(crate) mod tests {
                                 session: "terminal-3".into(),
                                 endpoint: b"/run/eon/three.sock".to_vec(),
                                 live: false,
-                                attention: Some(eon_workspace_protocol::v52::Attention {
-                                    state: eon_workspace_protocol::v52::AttentionState::Finished,
-                                    record: Some(eon_workspace_protocol::v52::AttentionRecord {
-                                        kind: None,
-                                        progress: None,
-                                        app: "claude-code".into(),
-                                        name: String::new(),
-                                        title: String::new(),
-                                        message: String::new(),
-                                        changed_at: 1,
-                                        stale: false,
-                                        others: 0,
-                                    }),
+                                attention: Some(eon_workspace_protocol::current::Attention {
+                                    state:
+                                        eon_workspace_protocol::current::AttentionState::Finished,
+                                    record: Some(
+                                        eon_workspace_protocol::current::AttentionRecord {
+                                            kind: None,
+                                            progress: None,
+                                            app: "claude-code".into(),
+                                            name: String::new(),
+                                            title: String::new(),
+                                            message: String::new(),
+                                            changed_at: 1,
+                                            stale: false,
+                                            others: 0,
+                                        },
+                                    ),
                                 }),
                             }],
                             expanded: "p3".into(),
                         }],
                         attention_rollup: Some(
-                            eon_workspace_protocol::v52::AttentionState::Finished,
+                            eon_workspace_protocol::current::AttentionState::Finished,
                         ),
                     },
                 ],
-                geometry: eon_workspace_protocol::v52::PopupGeometry {
+                geometry: eon_workspace_protocol::current::PopupGeometry {
                     side_margin: 8.0,
                     vertical_margin: 4.0,
                 },
@@ -4934,7 +4940,7 @@ pub(crate) mod tests {
                 claude_quota_failure: None,
                 running: None,
                 busy: None,
-                sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+                sidebar: eon_workspace_protocol::current::Sidebar::Open,
                 attention_queue: Vec::new(),
             },
             EonBar::default(),
@@ -4997,7 +5003,7 @@ pub(crate) mod tests {
             active_build: "g1-00000000000000000000000000000001".into(),
             workspace: "s1".into(),
             active_workspace: "s1".into(),
-            workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+            workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                 id: "s1".into(),
                 persistent_id: Some(format!("ps-{:048x}", 1)),
                 registration_error: None,
@@ -5008,7 +5014,7 @@ pub(crate) mod tests {
             }],
             active_tab: "t1".into(),
             tabs: vec![tab],
-            geometry: eon_workspace_protocol::v52::PopupGeometry {
+            geometry: eon_workspace_protocol::current::PopupGeometry {
                 side_margin: 8.0,
                 vertical_margin: 4.0,
             },
@@ -5021,7 +5027,7 @@ pub(crate) mod tests {
             claude_quota_failure: None,
             running: None,
             busy: None,
-            sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+            sidebar: eon_workspace_protocol::current::Sidebar::Open,
             attention_queue: Vec::new(),
         };
         let project = |zoom| {
@@ -5081,7 +5087,7 @@ pub(crate) mod tests {
             active_build: "g1-00000000000000000000000000000001".into(),
             workspace: "s1".into(),
             active_workspace: "s1".into(),
-            workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+            workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                 id: "s1".into(),
                 persistent_id: Some(format!("ps-{:048x}", 1)),
                 registration_error: None,
@@ -5099,7 +5105,7 @@ pub(crate) mod tests {
                 id: "files".into(),
                 label: "Files".into(),
                 shortcut: PopupKey::Bound(Shortcut {
-                    modifiers: eon_workspace_protocol::v52::ALT,
+                    modifiers: eon_workspace_protocol::current::ALT,
                     key: "KeyY".into(),
                 }),
             }],
@@ -5127,7 +5133,7 @@ pub(crate) mod tests {
             claude_quota_failure: None,
             running: None,
             busy: None,
-            sidebar: eon_workspace_protocol::v52::Sidebar::Open,
+            sidebar: eon_workspace_protocol::current::Sidebar::Open,
             attention_queue: Vec::new(),
         }
     }
@@ -5475,7 +5481,7 @@ mod google_quota_tests {
             })
             .collect::<Vec<_>>();
         let project =
-            |snapshot: &eon_workspace_protocol::v52::Snapshot, items: &[BarItem], width| {
+            |snapshot: &eon_workspace_protocol::current::Snapshot, items: &[BarItem], width| {
                 WorkspaceScene::from_snapshot_with_bar(
                     snapshot,
                     EonBar {
@@ -5501,13 +5507,13 @@ mod google_quota_tests {
         let mut mixed = snapshot.clone();
         let mut window = mixed.google_quota.as_ref().unwrap().windows[0].clone();
         window.scope = None;
-        mixed.codex_quota = Some(eon_workspace_protocol::v52::CodexQuota {
-            state: eon_workspace_protocol::v52::CodexQuotaState::Fresh,
+        mixed.codex_quota = Some(eon_workspace_protocol::current::CodexQuota {
+            state: eon_workspace_protocol::current::CodexQuotaState::Fresh,
             observed_at: 1_000_000,
             windows: vec![window.clone()],
         });
-        mixed.claude_quota = Some(eon_workspace_protocol::v52::ClaudeQuota {
-            state: eon_workspace_protocol::v52::ClaudeQuotaState::Fresh,
+        mixed.claude_quota = Some(eon_workspace_protocol::current::ClaudeQuota {
+            state: eon_workspace_protocol::current::ClaudeQuotaState::Fresh,
             observed_at: 1_000_000,
             windows: vec![window],
         });

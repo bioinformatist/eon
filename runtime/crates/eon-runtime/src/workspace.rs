@@ -5,10 +5,7 @@ use super::managed_environment::{
 };
 use super::pair::RevealPath;
 use super::session_registry::{Completion, Operation, Registration, Registry};
-use eon_workspace_protocol::shortcuts::{
-    EffectiveBinding, EffectiveKeymap, EffectivePopup, ReservedChord,
-};
-use eon_workspace_protocol::v52::{
+use eon_workspace_protocol::current::{
     Action, Attention, AttentionKind, AttentionState, BusyTerminal, BusyTerminals, ClaudeQuota,
     ClaudeQuotaState, CloseEnd, CodexQuota, CodexQuotaState, Column as SnapshotColumn, Direction,
     Editing, FILES_ENTRY, Failure, GoogleQuotaState, InputLock, InvokeIntent, MAX_COLUMNS,
@@ -17,6 +14,9 @@ use eon_workspace_protocol::v52::{
     QuotaWindow, Screen, Sent, Side, Sidebar, Snapshot, Tab as SnapshotTab, TargetId,
     TerminalHistory, TerminalTarget, TerminalText, WorkspaceAction, WorkspaceTarget,
     check_popup_action,
+};
+use eon_workspace_protocol::shortcuts::{
+    EffectiveBinding, EffectiveKeymap, EffectivePopup, ReservedChord,
 };
 use serde::Serialize;
 use std::{
@@ -97,6 +97,12 @@ pub(crate) enum SessionOperation {
         session: String,
         pending: bool,
     },
+}
+
+#[derive(Debug)]
+pub(crate) enum EditOutcome {
+    Started(TargetId),
+    Reuse(EditReuse),
 }
 
 /// Prepared live-Editor reuse whose RPC runs off the supervisor loop thread.
@@ -450,7 +456,7 @@ impl WorkspaceSet {
     }
 
     fn pending_allowance(&self) -> Result<usize, Failure> {
-        if self.workspaces.len() >= eon_workspace_protocol::v52::MAX_WORKSPACES {
+        if self.workspaces.len() >= eon_workspace_protocol::current::MAX_WORKSPACES {
             return Err(action_error(
                 "session-limit",
                 "a window holds at most 32 sessions",
@@ -567,7 +573,7 @@ impl WorkspaceSet {
         match action {
             Action::Workspace(WorkspaceAction::NewWorkspace { name, .. }) => {
                 if let Some(name) = name {
-                    eon_workspace_protocol::v52::validate_workspace_name(name)
+                    eon_workspace_protocol::current::validate_workspace_name(name)
                         .map_err(|error| action_error("malformed-action", error.to_string()))?;
                 }
                 self.pending_allowance()?;
@@ -582,7 +588,7 @@ impl WorkspaceSet {
             }
             Action::Workspace(WorkspaceAction::RenameWorkspace { workspace, name }) => {
                 if !name.is_empty() {
-                    eon_workspace_protocol::v52::validate_workspace_name(name)
+                    eon_workspace_protocol::current::validate_workspace_name(name)
                         .map_err(|error| action_error("malformed-action", error.to_string()))?;
                 }
                 let target = workspace
@@ -733,7 +739,7 @@ impl WorkspaceSet {
         snapshot.workspaces = self
             .workspaces
             .iter()
-            .map(|workspace| eon_workspace_protocol::v52::WorkspaceInfo {
+            .map(|workspace| eon_workspace_protocol::current::WorkspaceInfo {
                 id: workspace.id.clone(),
                 persistent_id: workspace
                     .persistent_id
@@ -909,13 +915,13 @@ impl WorkspaceSet {
         });
         name.chars()
             .map(|character| {
-                if eon_workspace_protocol::v52::pane_label_character(character) {
+                if eon_workspace_protocol::current::pane_label_character(character) {
                     character
                 } else {
                     '\u{fffd}'
                 }
             })
-            .take(eon_workspace_protocol::v52::MAX_WINDOW_NAME_CHARS)
+            .take(eon_workspace_protocol::current::MAX_WINDOW_NAME_CHARS)
             .collect()
     }
 
@@ -1055,7 +1061,7 @@ impl WorkspaceSet {
             bool,
         ) -> Result<super::editor::EditCommand, Failure>,
         mut operate: impl FnMut(SessionOperation) -> Result<(), String>,
-    ) -> Result<Option<EditReuse>, Failure> {
+    ) -> Result<EditOutcome, Failure> {
         self.reject_duplicate(request_id)?;
         let index = self.caller_workspace(caller)?;
         let allowance = self.allowance(index);
@@ -1083,7 +1089,7 @@ impl WorkspaceSet {
                     action_error("editor-unavailable", "Editor is no longer live")
                 })?;
                 let key = workspace.definition("editor")?.shortcut.clone();
-                return Ok(Some(EditReuse {
+                return Ok(EditOutcome::Reuse(EditReuse {
                     request_id: request_id.to_owned(),
                     workspace: workspace.id.clone(),
                     tab: workspace.tabs[target].id.clone(),
@@ -1106,7 +1112,7 @@ impl WorkspaceSet {
                     false,
                 );
                 self.prune_empty();
-                return result.map(|()| None);
+                return result.map(|id| EditOutcome::Started(TargetId::Popup(id)));
             }
             super::editor::EditCommand::Pane(command) => command,
         };
@@ -1127,7 +1133,7 @@ impl WorkspaceSet {
             workspace.restore(previous);
         }
         self.prune_empty();
-        result.map(|()| None)
+        result.map(|id| EditOutcome::Started(TargetId::Pane(id)))
     }
 
     pub(crate) fn finish_edit_reuse(
@@ -1194,7 +1200,7 @@ impl WorkspaceSet {
             Action::RenamePane { pane, name, tag } => {
                 let name = name.as_deref().map(str::trim);
                 let tag = tag.as_deref().map(str::trim);
-                eon_workspace_protocol::v52::validate_pane_rename(name, tag)
+                eon_workspace_protocol::current::validate_pane_rename(name, tag)
                     .map_err(|error| action_error("malformed-action", error.to_string()))?;
                 let target = self.workspaces[index]
                     .tabs
@@ -1212,7 +1218,7 @@ impl WorkspaceSet {
             }
             Action::Workspace(WorkspaceAction::NewWorkspace { name, focus }) => {
                 if let Some(name) = &name {
-                    eon_workspace_protocol::v52::validate_workspace_name(name)
+                    eon_workspace_protocol::current::validate_workspace_name(name)
                         .map_err(|error| action_error("malformed-action", error.to_string()))?;
                 }
                 let saved = registration
@@ -1274,7 +1280,7 @@ impl WorkspaceSet {
             }
             Action::Workspace(WorkspaceAction::RenameWorkspace { workspace, name }) => {
                 if !name.is_empty() {
-                    eon_workspace_protocol::v52::validate_workspace_name(&name)
+                    eon_workspace_protocol::current::validate_workspace_name(&name)
                         .map_err(|error| action_error("malformed-action", error.to_string()))?;
                 }
                 let target = workspace
@@ -1447,32 +1453,42 @@ impl WorkspaceSet {
             })
     }
 
+    pub(super) fn last_popup(&self, id: &str) -> bool {
+        self.workspaces
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .any(|tab| tab.id == id && tab.popups.len() == 1)
+    }
+
     pub(super) fn paneless_dismissal(
         &self,
         caller: Option<&str>,
         action: &Action,
     ) -> Option<String> {
         let (tab, instance, toggled) = match action {
-            Action::DismissPopup(target) => (&target.tab, Some(&target.instance), None),
+            Action::DismissPopup(target) => (&target.tab, &target.instance, None),
             Action::InvokePopup {
                 tab,
                 entry,
                 intent: InvokeIntent::Toggle,
-                ..
-            } => (tab, None, Some(entry)),
+                expected_instance: Some(instance),
+            } => (tab, instance, Some(entry)),
             _ => return None,
         };
         let workspace = &self.workspaces[self.caller_workspace(caller).ok()?];
         let index = workspace.tab_index(tab).ok()?;
         let tab = &workspace.tabs[index];
-        let selected = tab.selected_popup.as_ref()?;
+        let selected = tab.selected_popup.as_ref().filter(|id| *id == instance)?;
         let popup = tab.popups.iter().find(|popup| &popup.id == selected)?;
         let definition = workspace.definition(&popup.entry).ok()?;
         (!tab.pending
             && tab.columns.is_empty()
             && !definition.keep_alive
-            && (instance == Some(selected)
-                || toggled == Some(&popup.entry) && !workspace.retargets(index, popup, definition)))
+            && toggled.is_none_or(|entry| {
+                index == workspace.active
+                    && entry == &popup.entry
+                    && !workspace.retargets(index, popup, definition)
+            }))
         .then(|| tab.id.clone())
     }
 
@@ -1843,7 +1859,7 @@ impl Workspace {
             active_build: String::new(),
             workspace: self.id.clone(),
             active_workspace: self.id.clone(),
-            workspaces: vec![eon_workspace_protocol::v52::WorkspaceInfo {
+            workspaces: vec![eon_workspace_protocol::current::WorkspaceInfo {
                 id: self.id.clone(),
                 persistent_id: self.persistent_id.as_ref().map(|id| format!("ps-{id}")),
                 registration_error: self.registration_error.clone(),
@@ -2046,7 +2062,7 @@ impl Workspace {
             }
             // The supervisor serves subscriptions on their own connection
             // (EON-C39), so none reaches the workspace owner.
-            Action::Subscribe { .. } => {
+            Action::Protect(_) | Action::Unprotect(_) | Action::Subscribe { .. } => {
                 return Err(action_error(
                     "unavailable",
                     "this supervisor does not serve event subscriptions",
@@ -2070,15 +2086,17 @@ impl Workspace {
                 self.reveal_files(ids, allowance, target, &path, &mut prepare, &mut operate)?;
             }
             // A tab without columns gains its first one exactly as a new pane would.
-            Action::CreateColumn if self.tabs[self.active].columns.is_empty() => self.create_pane(
-                ids,
-                allowance,
-                self.active,
-                false,
-                true,
-                LaunchCommand::Pane,
-                &mut operate,
-            )?,
+            Action::CreateColumn if self.tabs[self.active].columns.is_empty() => {
+                self.create_pane(
+                    ids,
+                    allowance,
+                    self.active,
+                    false,
+                    true,
+                    LaunchCommand::Pane,
+                    &mut operate,
+                )?;
+            }
             Action::CreateColumn => {
                 self.require_established(self.active)?;
                 if self.tabs[self.active].columns.len() >= MAX_COLUMNS {
@@ -2193,7 +2211,7 @@ impl Workspace {
         focus: bool,
         command: LaunchCommand,
         operate: &mut impl FnMut(SessionOperation) -> Result<(), String>,
-    ) -> Result<(), Failure> {
+    ) -> Result<String, Failure> {
         self.require_established(target)?;
         let keep_until_started = self.tabs[target].columns.is_empty()
             && self.tabs[target].selected_popup.is_some()
@@ -2210,7 +2228,8 @@ impl Workspace {
             .selected_column
             .filter(|_| !focus)
             .map(|column| (column, tab.columns[column].expanded));
-        self.start_pane_in(ids, allowance, target, &directory, false, command, operate)
+        let id = self
+            .start_pane_in(ids, allowance, target, &directory, false, command, operate)
             .map_err(|detail| action_error("terminal-start", detail))?;
         if focus {
             self.tabs[target].selected_popup = None;
@@ -2219,7 +2238,7 @@ impl Workspace {
         if let Some((column, expanded)) = kept {
             self.tabs[target].columns[column].expanded = expanded;
         }
-        Ok(())
+        Ok(id)
     }
 
     fn create_tab(
@@ -2471,6 +2490,7 @@ impl Workspace {
             return Ok(());
         }
         self.open_popup(ids, allowance, tab_index, entry, prepare, operate, false)
+            .map(drop)
     }
 
     fn reveal_files(
@@ -2523,7 +2543,7 @@ impl Workspace {
         prepare: &mut impl FnMut(&PopupCommand, &Path) -> Result<PreparedCommand, String>,
         operate: &mut impl FnMut(SessionOperation) -> Result<(), String>,
         pending: bool,
-    ) -> Result<(), Failure> {
+    ) -> Result<String, Failure> {
         // Project opens the pair on quick search, as a pending tab does.
         let quick = pending || entry == PROJECT_ENTRY;
         let entry = if entry == PROJECT_ENTRY {
@@ -2546,9 +2566,10 @@ impl Workspace {
             }
             return Err(error);
         }
+        let id = candidate.id.clone();
         self.commit_popup(ids, tab_index, candidate);
         self.tabs[tab_index].pending = pending;
-        Ok(())
+        Ok(id)
     }
 
     fn displaced_transient(
@@ -3029,6 +3050,7 @@ impl Workspace {
             LaunchCommand::Pane,
             operate,
         )
+        .map(drop)
     }
 
     fn start_pane_at(
@@ -3048,6 +3070,7 @@ impl Workspace {
             LaunchCommand::Pane,
             operate,
         )
+        .map(drop)
     }
 
     /// Starts a pane in the selected column, or in a new column right of it.
@@ -3061,7 +3084,7 @@ impl Workspace {
         new_column: bool,
         command: LaunchCommand,
         operate: &mut impl FnMut(SessionOperation) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<String, String> {
         self.check_session_capacity(allowance)?;
         ids.check_pane_identity().map_err(|error| error.detail)?;
         if ids.next_session == usize::MAX {
@@ -3089,6 +3112,7 @@ impl Workspace {
         })?;
         ids.next_pane += 1;
         ids.commit_pane_session(terminal_number, initial);
+        let id = pane.id.clone();
         let tab = &mut self.tabs[tab_index];
         match tab.selected_column {
             Some(selected) if !new_column => {
@@ -3108,7 +3132,7 @@ impl Workspace {
                 tab.selected_column = Some(index);
             }
         }
-        Ok(())
+        Ok(id)
     }
 
     fn finish_pending_tab(
@@ -4102,7 +4126,7 @@ pub(crate) fn tab_json(tab: &SnapshotTab) -> impl Serialize {
 }
 
 pub(crate) fn json_inventory(
-    hosts: &[eon_workspace_protocol::v52::TerminalInventory],
+    hosts: &[eon_workspace_protocol::current::TerminalInventory],
 ) -> serde_json::Value {
     serde_json::Value::Array(hosts.iter().map(|host| serde_json::json!({
         "terminal": host.terminal, "run": host.run, "origin_build": host.origin_build,
@@ -4169,8 +4193,8 @@ pub(crate) fn json(snapshot: &Snapshot) -> impl Serialize {
     }
 }
 
-fn window_state(state: eon_workspace_protocol::v52::WindowState) -> &'static str {
-    use eon_workspace_protocol::v52::WindowState;
+fn window_state(state: eon_workspace_protocol::current::WindowState) -> &'static str {
+    use eon_workspace_protocol::current::WindowState;
     match state {
         WindowState::Live => "live",
         WindowState::Incompatible => "incompatible",
@@ -4179,7 +4203,7 @@ fn window_state(state: eon_workspace_protocol::v52::WindowState) -> &'static str
 }
 
 fn window_json(
-    entry: &eon_workspace_protocol::v52::WindowEntry,
+    entry: &eon_workspace_protocol::current::WindowEntry,
     include_state: bool,
 ) -> impl Serialize {
     let window = super::windows::canonical_window_id(entry.window.as_deref(), &entry.generation);
@@ -4302,7 +4326,7 @@ pub(crate) fn list_human(snapshot: &Snapshot) -> String {
 
 /// One session object, shared by inspection and event output.
 pub(crate) fn workspace_json(
-    workspace: &eon_workspace_protocol::v52::WorkspaceInfo,
+    workspace: &eon_workspace_protocol::current::WorkspaceInfo,
     shown: bool,
 ) -> impl Serialize {
     object! {
@@ -4313,7 +4337,7 @@ pub(crate) fn workspace_json(
 }
 
 pub(crate) fn registration_json(
-    workspace: &eon_workspace_protocol::v52::WorkspaceInfo,
+    workspace: &eon_workspace_protocol::current::WorkspaceInfo,
 ) -> impl Serialize {
     object! {
         persistent_id: &workspace.persistent_id,
@@ -4509,7 +4533,9 @@ pub(crate) fn required_effects(
         // is refused first, and covering a keep-alive one is Arrange.
         Action::EditTerminalHistory { .. } => Required::governed(starts.with(Read)),
         Action::SendTerminal { .. } => Required::governed(of(Send)),
-        Action::Subscribe { .. } => Required::new(of(Inspect)),
+        Action::Protect(_) | Action::Unprotect(_) | Action::Subscribe { .. } => {
+            Required::new(of(Inspect))
+        }
     }
 }
 
@@ -4702,7 +4728,7 @@ pub(crate) fn resolve_target<'a>(
         WorkspaceTarget::LocalId(id) => local_id(id, "s"),
         WorkspaceTarget::PersistentId(id) => persistent_session(id).is_some(),
         WorkspaceTarget::Name(name) => {
-            eon_workspace_protocol::v52::validate_workspace_name(name).is_ok()
+            eon_workspace_protocol::current::validate_workspace_name(name).is_ok()
         }
     };
     if !valid {
@@ -4766,7 +4792,7 @@ pub(crate) fn generation_ending(saved: Option<(&str, &str)>) -> Failure {
     )
 }
 
-fn shortcut_text(shortcut: &eon_workspace_protocol::v52::Shortcut) -> String {
+fn shortcut_text(shortcut: &eon_workspace_protocol::current::Shortcut) -> String {
     eon_workspace_protocol::shortcuts::config_chord(shortcut.modifiers, &shortcut.key)
 }
 
@@ -5229,7 +5255,7 @@ pub(crate) mod tests {
             .unwrap_err();
         assert!(f.code == "terminal-start" && f.detail.contains("cannot inspect"));
     }
-    use eon_workspace_protocol::v52::{ALT, PopupGeometry, QuotaFailureReason, Shortcut};
+    use eon_workspace_protocol::current::{ALT, PopupGeometry, QuotaFailureReason, Shortcut};
 
     fn c38_set(root: &Path) -> (Registry, WorkspaceSet) {
         let registry = Registry::in_test_directory(root.join("sessions"));
@@ -5718,9 +5744,91 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn callerless_edit_reports_the_new_pane_after_a_tab_switch() {
+    fn a_tab_switch_before_edit_does_not_claim_an_old_pane() {
+        popup_edit_after_switch(false);
+    }
+
+    #[test]
+    fn a_late_editor_reply_does_not_claim_another_clients_pane() {
+        popup_edit_after_switch(true);
+    }
+
+    fn edited_json(snapshot: Snapshot, target: TargetId, file: Vec<u8>) -> serde_json::Value {
         use crate::generation::tests::{bind_private_socket, serve_replies};
-        use eon_workspace_protocol::v52::{Response, encode_response};
+        use eon_workspace_protocol::current::{Response, encode_response};
+        let frame = encode_response(&Response::Edited {
+            snapshot: wire_snapshot(snapshot),
+            target,
+        })
+        .unwrap();
+        let root = TempDir::private();
+        let socket = root.join("eon.sock");
+        let listener = bind_private_socket(&socket);
+        let peer = std::thread::spawn(move || serve_replies(listener, &[&frame]));
+        let j = edit_json(socket, Action::Edit { file });
+        peer.join().unwrap();
+        j
+    }
+
+    fn popup_edit_after_switch(reuse: bool) {
+        use crate::editor::{EditCommand, ListenerKind};
+        let mut set = one_terminal_set();
+        add_editor(&mut set);
+        let apply = |s: &mut WorkspaceSet, id, act| {
+            s.dispatch(id, None, act, prepared, |_| Ok(())).unwrap();
+        };
+        apply(
+            &mut set,
+            "tab",
+            Action::LaunchTab {
+                directory: b"/".to_vec(),
+                argv: vec![],
+                focus: false,
+            },
+        );
+        assert_eq!(set.snapshot().active_tab, "t1");
+        let focus = |id: &str| Action::Workspace(WorkspaceAction::FocusId(id.into()));
+        apply(&mut set, "switch", focus("t2"));
+        if reuse {
+            apply(&mut set, "editor", invoke("t2", "editor"));
+        }
+        let file = b"/notes".to_vec();
+        let pending = set
+            .edit(
+                "edit",
+                None,
+                file.clone(),
+                |_, _, live, _| {
+                    assert_eq!(live.is_some(), reuse);
+                    Ok(if reuse {
+                        EditCommand::Reuse(ListenerKind::Helix)
+                    } else {
+                        EditCommand::Popup(prepared(&PopupCommand::Editor, Path::new("/")).unwrap())
+                    })
+                },
+                |_| Ok(()),
+            )
+            .unwrap();
+        let target = match pending {
+            EditOutcome::Started(target) => target,
+            EditOutcome::Reuse(edit) => {
+                apply(&mut set, "back", focus("t1"));
+                apply(&mut set, "other-client", new_pane(true));
+                set.finish_edit_reuse(&edit, |_| panic!()).unwrap();
+                TargetId::Popup(edit.popup)
+            }
+        };
+        let snapshot = set.snapshot();
+        let editor = snapshot.tabs[1].selected_popup.clone().unwrap();
+        assert_eq!(snapshot.tabs[0].panes().count(), if reuse { 2 } else { 1 });
+        let j = edited_json(snapshot, target, file);
+        assert!(j.get("created").is_none(), "{j}");
+        assert_eq!(j["edited_popup"], editor);
+    }
+
+    #[test]
+    fn callerless_edit_reports_the_new_pane_after_a_tab_switch() {
+        use crate::editor::EditCommand;
         let mut set = one_terminal_set();
         add_editor(&mut set);
         let apply = |s: &mut WorkspaceSet, id, act| {
@@ -5734,18 +5842,23 @@ pub(crate) mod tests {
         apply(&mut set, "tab", launch);
         apply(&mut set, "editor", invoke("t1", "editor"));
         apply(&mut set, "files", invoke("t1", "files"));
-        let frame = |s| encode_response(&Response::Snapshot(wire_snapshot(s))).unwrap();
-        let before = frame(set.snapshot());
         let switch = Action::Workspace(WorkspaceAction::FocusId("t2".into()));
         apply(&mut set, "switch", switch);
-        apply(&mut set, "pane", new_pane(true));
-        let after = frame(set.snapshot());
-        let root = TempDir::private();
-        let socket = root.join("eon.sock");
-        let listener = bind_private_socket(&socket);
-        let peer = std::thread::spawn(move || serve_replies(listener, &[&before, &after]));
-        let j = edit_json(socket, Action::Edit { file: vec![b'/'] });
-        peer.join().unwrap();
+        let file = b"/notes".to_vec();
+        let command = prepared(&PopupCommand::Editor, Path::new("/")).unwrap();
+        let EditOutcome::Started(target) = set
+            .edit(
+                "pane",
+                None,
+                file.clone(),
+                |_, _, _, _| Ok(EditCommand::Pane(command.clone())),
+                |_| Ok(()),
+            )
+            .unwrap()
+        else {
+            panic!("expected a new pane")
+        };
+        let j = edited_json(set.snapshot(), target, file);
         assert_eq!(j["created"], serde_json::json!({"tab": "t2", "pane": "p3"}));
         assert!(j.get("edited_popup").is_none());
     }
@@ -5753,9 +5866,6 @@ pub(crate) mod tests {
     #[test]
     fn editor_reuse_only_displaces_the_original_popup() {
         use crate::editor::{EditCommand::Reuse, ListenerKind::Helix};
-        use crate::generation::tests::{bind_private_socket, serve_replies};
-        use eon_workspace_protocol::v52::{Response, encode_response};
-        let root = TempDir::private();
         let mut set = one_terminal_set();
         add_editor(&mut set);
         let open = |set: &mut WorkspaceSet, id| {
@@ -5763,9 +5873,6 @@ pub(crate) mod tests {
                 .unwrap();
         };
         open(&mut set, "editor");
-        let socket = root.join("eon.sock");
-        let mut listener = bind_private_socket(&socket);
-        let frame = |s| encode_response(&Response::Snapshot(wire_snapshot(s))).unwrap();
         for case in ["late", "hidden", "same", "editor"] {
             let mut set = set.clone();
             let late = matches!(case, "late" | "hidden");
@@ -5777,11 +5884,12 @@ pub(crate) mod tests {
             } else if !late {
                 open(&mut set, "commands");
             }
-            let before = frame(set.snapshot());
             let reuse = |_: &Path, _: &Path, _: Option<&Path>, _| Ok(Reuse(Helix));
             let file = b"/f".to_vec();
             let pending = set.edit("e", None, file.clone(), reuse, |_| panic!());
-            let edit = pending.unwrap().unwrap();
+            let EditOutcome::Reuse(edit) = pending.unwrap() else {
+                panic!("expected Editor reuse")
+            };
             if late {
                 open(&mut set, "commands");
             }
@@ -5799,10 +5907,7 @@ pub(crate) mod tests {
             .unwrap();
             assert!(stop.is_none());
             let shown = if late { &cmd.id } else { &edit.popup };
-            let after = frame(set.snapshot());
-            let peer = std::thread::spawn(move || serve_replies(listener, &[&before, &after]));
-            let j = edit_json(socket.clone(), Action::Edit { file });
-            listener = peer.join().unwrap();
+            let j = edited_json(set.snapshot(), TargetId::Popup(edit.popup.clone()), file);
             assert_eq!(j["edited_popup"], edit.popup);
             assert_eq!(j["tabs"][0]["selected_popup"], *shown);
             assert!(j.get("created").is_none());
@@ -5845,8 +5950,8 @@ pub(crate) mod tests {
             assert_eq!(failure.code, code);
             let snapshot = wire_snapshot(set.snapshot());
             let (shown, sessions) = (snapshot.workspace.clone(), snapshot.workspaces.len());
-            let response = eon_workspace_protocol::v52::Response::Snapshot(snapshot);
-            let encoded = eon_workspace_protocol::v52::encode_response(&response);
+            let response = eon_workspace_protocol::current::Response::Snapshot(snapshot);
+            let encoded = eon_workspace_protocol::current::encode_response(&response);
             outcomes.push((shown, sessions, encoded.err()));
         }
         assert_eq!(outcomes, vec![("s2".to_owned(), 1, None); 3]);
@@ -5896,6 +6001,38 @@ pub(crate) mod tests {
             assert_eq!(shown, Some(&failing.id), "{}", failing.entry);
             assert_eq!(tab.popups, left);
         }
+    }
+
+    #[test]
+    fn a_background_toggle_cannot_take_the_final_popup_close_path() {
+        let mut set = two_workspace_set(|_| Ok(()));
+        let popup = leave_commands_paneless(&mut set);
+        let toggle = Action::InvokePopup {
+            tab: "t1".into(),
+            entry: "commands".into(),
+            expected_instance: Some(popup.id),
+            intent: InvokeIntent::Toggle,
+        };
+        assert_eq!(set.paneless_dismissal(None, &toggle).as_deref(), Some("t1"));
+        set.dispatch(
+            "another",
+            None,
+            Action::LaunchTab {
+                directory: b"/".to_vec(),
+                argv: vec![],
+                focus: true,
+            },
+            prepared,
+            |_| Ok(()),
+        )
+        .unwrap();
+        assert_eq!(set.paneless_dismissal(None, &toggle), None);
+        assert_eq!(
+            set.dispatch("toggle", None, toggle, prepared, |_| panic!())
+                .unwrap_err()
+                .code,
+            "not-active"
+        );
     }
 
     /// Shows Commands in t1 and ends its last pane as the supervisor settles
@@ -6294,8 +6431,8 @@ pub(crate) mod tests {
             ("s1", "s3")
         );
         assert_eq!(caller_view.tabs, original);
-        eon_workspace_protocol::v52::encode_response(
-            &eon_workspace_protocol::v52::Response::Snapshot(wire_snapshot(caller_view)),
+        eon_workspace_protocol::current::encode_response(
+            &eon_workspace_protocol::current::Response::Snapshot(wire_snapshot(caller_view)),
         )
         .unwrap();
 
@@ -6305,7 +6442,9 @@ pub(crate) mod tests {
                 "ambiguous",
                 None,
                 Action::Workspace(WorkspaceAction::SwitchWorkspace {
-                    workspace: eon_workspace_protocol::v52::WorkspaceTarget::Name("work".into()),
+                    workspace: eon_workspace_protocol::current::WorkspaceTarget::Name(
+                        "work".into(),
+                    ),
                 }),
                 prepared,
                 |_| panic!("a switch starts nothing"),
@@ -6318,7 +6457,7 @@ pub(crate) mod tests {
             "same",
             None,
             Action::Workspace(WorkspaceAction::SwitchWorkspace {
-                workspace: eon_workspace_protocol::v52::WorkspaceTarget::LocalId("s3".into()),
+                workspace: eon_workspace_protocol::current::WorkspaceTarget::LocalId("s3".into()),
             }),
             prepared,
             |_| panic!("a switch starts nothing"),
@@ -6391,7 +6530,7 @@ pub(crate) mod tests {
             .code,
             "malformed-action"
         );
-        while set.workspaces.len() < eon_workspace_protocol::v52::MAX_WORKSPACES {
+        while set.workspaces.len() < eon_workspace_protocol::current::MAX_WORKSPACES {
             set.dispatch(
                 &format!("new-{}", set.workspaces.len()),
                 None,
@@ -6540,8 +6679,8 @@ pub(crate) mod tests {
         )
         .unwrap();
         let snapshot = set.snapshot();
-        eon_workspace_protocol::v52::encode_response(
-            &eon_workspace_protocol::v52::Response::Snapshot(wire_snapshot(snapshot.clone())),
+        eon_workspace_protocol::current::encode_response(
+            &eon_workspace_protocol::current::Response::Snapshot(wire_snapshot(snapshot.clone())),
         )
         .unwrap();
         assert_eq!(snapshot.workspaces.len(), 1);
@@ -6617,8 +6756,8 @@ pub(crate) mod tests {
         assert_eq!(error.code, "terminal-start");
         assert_eq!(error.detail, "start failed");
         let snapshot = set.snapshot();
-        eon_workspace_protocol::v52::encode_response(
-            &eon_workspace_protocol::v52::Response::Snapshot(wire_snapshot(snapshot.clone())),
+        eon_workspace_protocol::current::encode_response(
+            &eon_workspace_protocol::current::Response::Snapshot(wire_snapshot(snapshot.clone())),
         )
         .unwrap();
         assert_eq!(snapshot.workspace, "s1");
@@ -6684,7 +6823,9 @@ pub(crate) mod tests {
         );
         for (request, workspace) in [("third", "s3"), ("second", "s2")] {
             let switch = Action::Workspace(WorkspaceAction::SwitchWorkspace {
-                workspace: eon_workspace_protocol::v52::WorkspaceTarget::LocalId(workspace.into()),
+                workspace: eon_workspace_protocol::current::WorkspaceTarget::LocalId(
+                    workspace.into(),
+                ),
             });
             set.dispatch(request, None, switch, prepared, |_| Ok(()))
                 .unwrap();
@@ -6869,7 +7010,7 @@ pub(crate) mod tests {
             "switch",
             None,
             Action::Workspace(WorkspaceAction::SwitchWorkspace {
-                workspace: eon_workspace_protocol::v52::WorkspaceTarget::LocalId("s2".into()),
+                workspace: eon_workspace_protocol::current::WorkspaceTarget::LocalId("s2".into()),
             }),
             prepared,
             |_| Ok(()),
@@ -6889,7 +7030,7 @@ pub(crate) mod tests {
             "show-second",
             None,
             Action::Workspace(WorkspaceAction::SwitchWorkspace {
-                workspace: eon_workspace_protocol::v52::WorkspaceTarget::LocalId("s2".into()),
+                workspace: eon_workspace_protocol::current::WorkspaceTarget::LocalId("s2".into()),
             }),
             prepared,
             |_| Ok(()),
@@ -7282,7 +7423,7 @@ pub(crate) mod tests {
             focus: false,
         });
         let switch = Action::Workspace(WorkspaceAction::SwitchWorkspace {
-            workspace: eon_workspace_protocol::v52::WorkspaceTarget::LocalId("s2".into()),
+            workspace: eon_workspace_protocol::current::WorkspaceTarget::LocalId("s2".into()),
         });
         set.dispatch("create", None, create.clone(), prepared, |_| Ok(()))
             .unwrap();
@@ -7602,7 +7743,7 @@ pub(crate) mod tests {
 
     #[test]
     fn cli_json_carries_running_windows() {
-        use eon_workspace_protocol::v52::{RunningWindows, WindowEntry, WindowState};
+        use eon_workspace_protocol::current::{RunningWindows, WindowEntry, WindowState};
         let mut snapshot = one_terminal_set().snapshot();
         let this = WindowEntry {
             created_build: Some("g1-00000000000000000000000000000001".into()),
@@ -7664,7 +7805,7 @@ pub(crate) mod tests {
 
     #[test]
     fn cli_json_pins_session_list_failure_and_busy_bytes() {
-        use eon_workspace_protocol::v52::{BusyTerminal, BusyTerminals, Focus};
+        use eon_workspace_protocol::current::{BusyTerminal, BusyTerminals, Focus};
         let target = |id| TerminalTarget {
             workspace: "s1".into(),
             tab: "t1".into(),
@@ -7748,7 +7889,7 @@ pub(crate) mod tests {
 
     #[test]
     fn cli_json_carries_the_full_attention_record_and_quotas_but_human_output_does_not() {
-        use eon_workspace_protocol::v52::{
+        use eon_workspace_protocol::current::{
             AttentionKind, AttentionRecord, ClaudeQuota, ClaudeQuotaState, CodexQuota,
             CodexQuotaState, GoogleQuota, QuotaWindow,
         };
@@ -7875,7 +8016,7 @@ pub(crate) mod tests {
             reason: QuotaFailureReason::Start,
         });
         snapshot.attention_queue = vec![
-            eon_workspace_protocol::v52::QueueEntry {
+            eon_workspace_protocol::current::QueueEntry {
                 workspace: "s1".into(),
                 tab: "t1".into(),
                 target: "p1".into(),
@@ -7884,7 +8025,7 @@ pub(crate) mod tests {
                     .clone()
                     .unwrap(),
             },
-            eon_workspace_protocol::v52::QueueEntry {
+            eon_workspace_protocol::current::QueueEntry {
                 workspace: "s2".into(),
                 tab: "t\"2".into(),
                 target: "p\\2".into(),
@@ -8554,6 +8695,8 @@ pub(crate) mod tests {
             Action::Subscribe { .. } => 35,
             Action::InputLock(_) => 36,
             Action::RevealFiles { .. } => 37,
+            Action::Protect(_) => 38,
+            Action::Unprotect(_) => 39,
         }
     }
 
@@ -9354,11 +9497,25 @@ pub(crate) mod tests {
                 &plain,
                 None,
                 Action::SendTerminal {
-                    target: eon_workspace_protocol::v52::SendTarget::Id(p.clone()),
-                    input: eon_workspace_protocol::v52::TerminalInput::Enter,
+                    target: eon_workspace_protocol::current::SendTarget::Id(p.clone()),
+                    input: eon_workspace_protocol::current::TerminalInput::Enter,
                     force: false,
                 },
                 governed(&[Send]),
+                false,
+            ),
+            (
+                &plain,
+                None,
+                Action::Protect(eon_workspace_protocol::current::TargetId::Pane(p.clone())),
+                new(&[Inspect]),
+                false,
+            ),
+            (
+                &plain,
+                None,
+                Action::Unprotect(eon_workspace_protocol::current::TargetId::Pane(p.clone())),
+                new(&[Inspect]),
                 false,
             ),
             (
@@ -9373,7 +9530,7 @@ pub(crate) mod tests {
             ),
         ];
 
-        let mut covered = [false; 38];
+        let mut covered = [false; 40];
         for (state, caller, action, expected, apply) in &cases {
             covered[action_index(action)] = true;
             assert_eq!(
@@ -9461,8 +9618,8 @@ pub(crate) mod tests {
                         |_, _, _, _| Ok(command()),
                         &mut rec,
                     )
-                    .and_then(|reuse| match reuse {
-                        Some(reuse) => {
+                    .and_then(|outcome| match outcome {
+                        EditOutcome::Reuse(reuse) => {
                             reused = true;
                             assert_eq!(
                                 plain
@@ -9474,7 +9631,7 @@ pub(crate) mod tests {
                             );
                             set.finish_edit_reuse(&reuse, &mut rec)
                         }
-                        None => Ok(()),
+                        EditOutcome::Started(_) => Ok(()),
                     });
                 applied += usize::from(result.is_ok());
                 // Opening a file in Eon's own running Editor is the same act
@@ -9487,7 +9644,7 @@ pub(crate) mod tests {
             }
         }
         assert!(applied >= 7, "the edit routes ran: {applied}");
-        assert_eq!(covered, [true; 38], "every action has a case");
+        assert_eq!(covered, [true; 40], "every action has a case");
         // Without a workspace owner or a routable caller, only the
         // unconditional effects apply.
         assert_eq!(
@@ -9911,8 +10068,8 @@ pub(crate) mod tests {
         let after = workspace.snapshot();
         assert_eq!(after.tabs.len(), 1);
         assert_eq!(after.tabs[0].columns.len(), MAX_COLUMNS);
-        eon_workspace_protocol::v52::encode_response(
-            &eon_workspace_protocol::v52::Response::Snapshot(wire_snapshot(after)),
+        eon_workspace_protocol::current::encode_response(
+            &eon_workspace_protocol::current::Response::Snapshot(wire_snapshot(after)),
         )
         .unwrap();
     }
@@ -10079,7 +10236,7 @@ pub(crate) mod tests {
         assert_eq!(before.tabs[1].selected_pane.as_deref(), Some("p4"));
         let popup = before.tabs[1].selected_popup.clone();
         assert!(popup.is_some());
-        let ids = |tab: &eon_workspace_protocol::v52::Tab, column: usize| {
+        let ids = |tab: &eon_workspace_protocol::current::Tab, column: usize| {
             tab.columns[column]
                 .panes
                 .iter()
@@ -10145,7 +10302,7 @@ pub(crate) mod tests {
     #[test]
     fn outside_pane_creation_refuses_a_pending_survivor_before_dismissal() {
         use crate::editor::EditCommand;
-        use eon_workspace_protocol::v52::{Response, encode_response};
+        use eon_workspace_protocol::current::{Response, encode_response};
 
         let mut set = one_terminal_set();
         set.workspaces[0].home = Some("/".into());
@@ -10212,14 +10369,9 @@ pub(crate) mod tests {
             catalog(),
         )
         .unwrap();
-        let transient = Action::InvokePopup {
-            tab: "t1".into(),
-            entry: "commands".into(),
-            expected_instance: None,
-            intent: InvokeIntent::Toggle,
-        };
+        let transient = invoke("t1", "commands");
         workspace
-            .dispatch("open", None, transient, prepared, ok)
+            .dispatch("open", None, transient.clone(), prepared, ok)
             .unwrap();
         workspace
             .session_ended("terminal-1", SessionEnd::Exited, ok)
@@ -10228,6 +10380,8 @@ pub(crate) mod tests {
         assert_eq!(before.tabs.len(), 1);
         assert_eq!(before.tabs[0].panes().count(), 0);
         assert!(before.tabs[0].selected_popup.is_some());
+        // The old toggle still expects no instance and must go through stale-popup refusal.
+        assert_eq!(workspace.paneless_dismissal(None, &transient), None);
         assert_eq!(
             workspace
                 .dispatch("named", None, pane_in("t1", true), prepared, |_| panic!(
@@ -11941,7 +12095,9 @@ pub(crate) mod tests {
         };
         let switch = |workspace: &str| {
             Action::Workspace(WorkspaceAction::SwitchWorkspace {
-                workspace: eon_workspace_protocol::v52::WorkspaceTarget::LocalId(workspace.into()),
+                workspace: eon_workspace_protocol::current::WorkspaceTarget::LocalId(
+                    workspace.into(),
+                ),
             })
         };
         // Opens the picker over the shown terminal and returns its terminal.
@@ -12318,7 +12474,7 @@ pub(crate) mod tests {
     /// recovery would then adopt it instead of stopping it (eon-0nn1p.4).
     #[test]
     fn a_pair_that_survives_a_failed_dismissal_keeps_its_mark() {
-        use eon_workspace_protocol::v52::{Response, encode_response};
+        use eon_workspace_protocol::current::{Response, encode_response};
 
         let mut workspace = WorkspaceSet::pending(
             "/runtime".into(),
@@ -12989,8 +13145,10 @@ pub(crate) mod tests {
             .unwrap_err();
         assert_eq!(error.code, "terminal-start");
         assert_eq!(workspace.snapshot(), initial);
-        eon_workspace_protocol::v52::encode_response(
-            &eon_workspace_protocol::v52::Response::Snapshot(wire_snapshot(workspace.snapshot())),
+        eon_workspace_protocol::current::encode_response(
+            &eon_workspace_protocol::current::Response::Snapshot(wire_snapshot(
+                workspace.snapshot(),
+            )),
         )
         .unwrap();
 
@@ -13052,8 +13210,8 @@ pub(crate) mod tests {
             assert!(json(&state).contains(
                 r#"{"id":"agent","label":"Agent","keybinding":"Alt+A","overridden_by":null,"default_keybinding":null}"#
             ));
-            eon_workspace_protocol::v52::encode_response(
-                &eon_workspace_protocol::v52::Response::Snapshot(wire_snapshot(state)),
+            eon_workspace_protocol::current::encode_response(
+                &eon_workspace_protocol::current::Response::Snapshot(wire_snapshot(state)),
             )
             .unwrap();
         }
@@ -14106,7 +14264,7 @@ pub(crate) mod tests {
                 label: "Agent".into(),
                 shortcut: PopupKey::Overridden {
                     default: Shortcut {
-                        modifiers: ALT | eon_workspace_protocol::v52::SHIFT,
+                        modifiers: ALT | eon_workspace_protocol::current::SHIFT,
                         key: "KeyL".into(),
                     },
                     by: "pane-maker".into(),

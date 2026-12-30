@@ -9,8 +9,8 @@ use crate::{
     render::CellMetrics,
 };
 #[cfg(test)]
-use eon_workspace_protocol::v52::{ALT, SHIFT};
-use eon_workspace_protocol::v52::{
+use eon_workspace_protocol::current::{ALT, SHIFT};
+use eon_workspace_protocol::current::{
     Attention, AttentionKind, AttentionState, BusyTerminals, ClaudeQuotaState, CloseEnd,
     CloseScope, CodexQuotaState, GoogleQuotaState, MAX_COLUMNS, MAX_QUOTA_WINDOWS, PopupEntry,
     QuotaWindow, Sidebar, Snapshot, Tab, TargetId,
@@ -847,7 +847,7 @@ pub enum WindowMenuAction {
 
 impl WindowMenuAction {
     #[must_use]
-    pub fn peer(window: &eon_workspace_protocol::v52::WindowEntry) -> Self {
+    pub fn peer(window: &eon_workspace_protocol::current::WindowEntry) -> Self {
         Self::QuitOther {
             id: window.id(),
             generation: window.generation.clone(),
@@ -855,7 +855,7 @@ impl WindowMenuAction {
     }
 }
 
-fn window_display_id(window: &eon_workspace_protocol::v52::WindowEntry) -> String {
+fn window_display_id(window: &eon_workspace_protocol::current::WindowEntry) -> String {
     window.window.clone().unwrap_or_else(|| {
         format!(
             "w-{}",
@@ -865,8 +865,8 @@ fn window_display_id(window: &eon_workspace_protocol::v52::WindowEntry) -> Strin
 }
 
 #[must_use]
-pub fn window_summary(window: &eon_workspace_protocol::v52::WindowEntry) -> String {
-    use eon_workspace_protocol::v52::WindowState;
+pub fn window_summary(window: &eon_workspace_protocol::current::WindowEntry) -> String {
+    use eon_workspace_protocol::current::WindowState;
     let id = window_display_id(window);
     let name = window.name.as_deref().unwrap_or(&id);
     let count = window.live_terminals.map_or_else(
@@ -1351,6 +1351,11 @@ pub enum DialogKind {
         detach: Option<String>,
         workspace: Option<String>,
     },
+    CloseChanged {
+        target: &'static str,
+        terminals: usize,
+        running: usize,
+    },
     /// Closing the last pane may leave a popup running.
     CloseLastPane {
         detach: Option<String>,
@@ -1387,6 +1392,7 @@ impl DialogKind {
             Self::AttentionInbox => "Attention inbox".into(),
             Self::WindowMenu => WorkspaceHeaderControl::WindowMenu.label(&[], false).into(),
             Self::QuitOtherWindow { .. } => "Quit this other window?".into(),
+            Self::CloseChanged { target, .. } => format!("Close this {target}?").into(),
             Self::CloseLastTab { .. } => "Close the last tab?".into(),
             Self::CloseLastPane { .. } => "Close the last pane?".into(),
             Self::QuitWindow { .. } => "Quit this window?".into(),
@@ -1414,6 +1420,20 @@ impl DialogKind {
             Self::AttentionInbox => "Agents needing your attention".into(),
             Self::WindowMenu => "Running Eon windows".into(),
             Self::QuitOtherWindow { name } => name.clone().into(),
+            Self::CloseChanged {
+                target,
+                terminals,
+                running,
+            } => format!(
+                "This {target} changed. This stops {terminals} terminal{}{}.",
+                if *terminals == 1 { "" } else { "s" },
+                if *running == 0 {
+                    String::new()
+                } else {
+                    format!("; {running} still running")
+                },
+            )
+            .into(),
             Self::CloseLastTab {
                 terminals,
                 workspace,
@@ -1460,7 +1480,7 @@ impl DialogKind {
                 "{}This {} {terminals} terminal{}{}.",
                 if *changed { "This Stack changed. " } else { "" },
                 match end {
-                    CloseEnd::Column => "stops".into(),
+                    CloseEnd::Target | CloseEnd::Column => "stops".into(),
                     CloseEnd::Session => format!("closes session {session} and stops"),
                     CloseEnd::Window => "quits the window and stops".into(),
                 },
@@ -1479,12 +1499,13 @@ impl DialogKind {
         matches!(
             self,
             Self::CloseLastPane { .. }
+                | Self::CloseChanged { .. }
                 | Self::CloseLastTab {
                     workspace: Some(_),
                     ..
                 }
                 | Self::CloseStack {
-                    end: CloseEnd::Column | CloseEnd::Session,
+                    end: CloseEnd::Target | CloseEnd::Column | CloseEnd::Session,
                     ..
                 }
         )
@@ -1510,6 +1531,7 @@ impl DialogKind {
                     .collect::<Vec<_>>()
                     .join(" · "),
             ],
+            Self::CloseChanged { .. } => vec!["Enter Close · Esc Cancel".into()],
             Self::CloseLastTab { detach, .. }
             | Self::CloseLastPane { detach, .. }
             | Self::QuitWindow { detach, .. }
@@ -1639,6 +1661,7 @@ impl DialogScene {
             }
             AttentionInbox | WindowMenu => (false, None, ""),
             QuitOtherWindow { .. } => (true, None, "quit"),
+            CloseChanged { .. } => (true, None, "close it"),
             CloseLastTab { detach, .. }
             | CloseLastPane { detach, .. }
             | QuitWindow { detach, .. }
@@ -1685,7 +1708,7 @@ impl DialogScene {
 
     #[must_use]
     pub fn quit_other_window(
-        window: &eon_workspace_protocol::v52::WindowEntry,
+        window: &eon_workspace_protocol::current::WindowEntry,
         size: PhysicalSize<u32>,
         metrics: CellMetrics,
         scroll: f32,
@@ -1715,7 +1738,7 @@ impl DialogScene {
     }
     #[must_use]
     pub fn window_menu(
-        running: &eon_workspace_protocol::v52::RunningWindows,
+        running: &eon_workspace_protocol::current::RunningWindows,
         entries: &[PopupEntry],
         highlighted: Option<&WindowMenuAction>,
         size: PhysicalSize<u32>,
@@ -2391,6 +2414,7 @@ impl DialogScene {
     #[must_use]
     #[expect(clippy::too_many_arguments, reason = "scope effects to closing tab")]
     pub fn close_last_tab(
+        late: Option<(&CloseScope, &'static str)>,
         tab: &Tab,
         pane: Option<&str>,
         entries: &[PopupEntry],
@@ -2401,7 +2425,42 @@ impl DialogScene {
         scroll: f32,
         measure: &dyn DialogText,
     ) -> Self {
-        let (kind, rows) = if let Some(pane) = pane
+        let (kind, rows) = if let Some((scope, target)) = late {
+            let conditional =
+                scope.conditional && scope.untracked.is_empty() && scope.end != CloseEnd::Target;
+            let workspace = (scope.end == CloseEnd::Session).then(|| scope.session.clone());
+            let rows = scope
+                .terminals
+                .iter()
+                .filter_map(|t| {
+                    let label = match t.target.id {
+                        eon_workspace_protocol::current::TargetId::Pane(_) => "Pane",
+                        _ if conditional => return None,
+                        _ => "Popup",
+                    };
+                    Some(ShortcutRow::new(label, t.name.clone()))
+                })
+                .chain(scope.untracked.iter().map(|run| {
+                    ShortcutRow::new("Terminal", format!("{} · in no tab", run.terminal))
+                }))
+                .collect::<Vec<_>>();
+            let kind = if scope.end == CloseEnd::Target {
+                DialogKind::CloseChanged {
+                    target,
+                    terminals: rows.len(),
+                    running: scope.terminals.iter().filter(|t| t.busy).count(),
+                }
+            } else if conditional {
+                DialogKind::CloseLastPane { detach, workspace }
+            } else {
+                DialogKind::CloseLastTab {
+                    terminals: rows.len(),
+                    detach,
+                    workspace,
+                }
+            };
+            (kind, rows)
+        } else if let Some(pane) = pane
             .filter(|_| !tab.popups.is_empty())
             .and_then(|id| tab.panes().find(|pane| pane.id == id))
         {

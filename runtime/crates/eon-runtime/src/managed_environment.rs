@@ -20,15 +20,15 @@ use std::{
     time::{Duration, Instant},
 };
 
+use eon_workspace_protocol::current::{
+    ALT, CTRL, MAX_ENTER_DELAY_MS, MAX_ENTRIES, MAX_ENTRY_ID_BYTES, MAX_LABEL_BYTES,
+    MAX_QUOTA_SCOPE_BYTES, PopupGeometry, PopupKey, SHIFT, SUPER, Shortcut,
+};
 pub use eon_workspace_protocol::launch::BarLoad;
 use eon_workspace_protocol::launch::{self, BAR_WIDGETS, CHIPS, GOOGLE_QUOTA_PERIODS, LEVELS};
 use eon_workspace_protocol::shortcuts::{
     PopupPolicy, RELEASE_CHOICES, ReleasedShortcuts, config_chord, popup_policy,
     validate_input_lock,
-};
-use eon_workspace_protocol::v52::{
-    ALT, CTRL, MAX_ENTER_DELAY_MS, MAX_ENTRIES, MAX_ENTRY_ID_BYTES, MAX_LABEL_BYTES,
-    MAX_QUOTA_SCOPE_BYTES, PopupGeometry, PopupKey, SHIFT, SUPER, Shortcut,
 };
 
 pub(super) fn nonempty_environment_path(name: &str) -> Option<PathBuf> {
@@ -1578,9 +1578,9 @@ pub(crate) fn prepare_edit(
     live: Option<&Path>,
     available: bool,
     log: Option<&DiagnosticLog>,
-) -> Result<super::editor::EditCommand, eon_workspace_protocol::v52::Failure> {
+) -> Result<super::editor::EditCommand, eon_workspace_protocol::current::Failure> {
     use super::editor::{self, EditCommand, ListenerKind};
-    let command_error = |detail| eon_workspace_protocol::v52::Failure {
+    let command_error = |detail| eon_workspace_protocol::current::Failure {
         code: "edit-command".into(),
         detail,
     };
