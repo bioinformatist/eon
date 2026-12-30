@@ -45,7 +45,7 @@ use std::{
     path::PathBuf,
     process::{Child, Command, Stdio},
     rc::Rc,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -1851,6 +1851,27 @@ const ANCHOR_SIDEBAR: u8 = 2 | LAYOUT_WORKSPACE;
 const REVEAL_SELECTION: u8 = 4 | ANCHOR_SIDEBAR;
 const RESIZE_WORKSPACE: u8 = 8;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InputWait {
+    Answer(u64),
+    Snapshot,
+    Attachment,
+}
+
+const BLOCKED_INPUT: &str = "Some input was blocked while switching panes.";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SwitchNotice {
+    Pending,
+    Painted,
+}
+
+type Releases = (
+    u64,
+    mpsc::SyncSender<ClientMessage>,
+    VecDeque<ClientMessage>,
+);
+
 struct Application {
     workspace_socket: Option<PathBuf>,
     new_window_executable: Option<WindowCommand>,
@@ -1958,6 +1979,9 @@ struct Application {
     pending_pane: Option<PendingPaneAction>,
     // Refusal or loss of the latest selection cancels the close even if a later action succeeds.
     selection_ticket: Option<u64>,
+    input_wait: Option<InputWait>,
+    switch_notice: Option<SwitchNotice>,
+    releases: Vec<Releases>,
     // A suppressed answer must wait for a worker snapshot, never a local popup patch.
     close_barrier: Option<u64>,
     close_refresh: bool,
@@ -2136,6 +2160,9 @@ impl Application {
             attention_jump: None,
             pending_pane: None,
             selection_ticket: None,
+            input_wait: None,
+            switch_notice: None,
+            releases: Vec::new(),
             close_barrier: None,
             close_refresh: false,
             held_close: None,
@@ -3000,6 +3027,7 @@ impl Application {
         let is_terminal_focused = self.terminal_has_focus();
         if !is_terminal_focused {
             self.paste_target = None;
+            self.finish_presses();
         }
         let message = self.input.terminal_focus(is_terminal_focused);
         if was_terminal_focused != is_terminal_focused {
@@ -3858,6 +3886,7 @@ impl Application {
             if !is_focused {
                 self.paste_target = None;
                 self.cancel_pointer_sequence();
+                self.finish_presses();
             }
             let message = self.input.terminal_focus(is_focused);
             self.send(message);
@@ -4058,6 +4087,8 @@ impl Application {
         {
             self.send(ClientMessage::Selection(SelectionAction::Cancel));
         }
+        // A late selection snapshot can replace a live pane after its request timed out.
+        self.finish_presses();
         if let Some(message) = self.reset_terminal_interaction() {
             self.send(message);
         }
@@ -4482,6 +4513,7 @@ impl Application {
 
     /// Advance before sleep, then wait until the returned deadline or indefinitely on None.
     fn advance_deadlines(&mut self, now: Instant) -> Option<Instant> {
+        self.retry_releases();
         let deferred = std::mem::replace(&mut self.defer_refresh, true);
         if let Some(result) = self
             .link_opener
@@ -4650,6 +4682,7 @@ impl Application {
         self.defer_refresh = deferred;
         self.settle_client_view();
         [
+            (!self.releases.is_empty()).then(|| now + ANIMATION_FRAME_INTERVAL),
             self.next_blink,
             self.next_spinner,
             self.next_clock,
@@ -4709,6 +4742,7 @@ impl Application {
     }
 
     fn cancel_close_wait(&mut self) {
+        self.input_wait = None;
         self.selection_ticket = None;
         self.close_barrier = None;
         self.close_refresh = false;
@@ -4737,6 +4771,12 @@ impl Application {
             WorkspaceEvent::Response(WorkspaceResponse::Snapshot(_))
         );
         self.apply_workspace_event(event, now, snapshot);
+        if snapshot && let Some(InputWait::Snapshot | InputWait::Attachment) = self.input_wait {
+            self.wait_for_attachment();
+            if self.input_wait.is_none() {
+                self.refresh_client_view();
+            }
+        }
         if snapshot && std::mem::take(&mut self.close_refresh) && self.close_barrier.is_none() {
             self.send_held_close();
         }
@@ -4832,6 +4872,9 @@ impl Application {
             self.retire_close_prompt();
         }
         if let WorkspaceEvent::AnswersLostThrough(through) = event {
+            if matches!(self.input_wait, Some(InputWait::Answer(t)) if t <= through) {
+                self.input_wait = None;
+            }
             self.fail_popup_close(|ticket| ticket.is_none_or(|t| t <= through));
             self.pending_picker
                 .take_if(|p| p.ticket.is_some_and(|t| t <= through));
@@ -4881,6 +4924,16 @@ impl Application {
                 self.close_refresh = true;
             }
             let selection = self.selection_ticket.take_if(|t| *t == ticket).is_some();
+            if self.input_wait == Some(InputWait::Answer(ticket)) {
+                if !accepted {
+                    self.input_wait = None;
+                } else if delivered {
+                    self.wait_for_attachment();
+                } else {
+                    self.input_wait = Some(InputWait::Snapshot);
+                }
+                self.refresh_client_view();
+            }
             if selection || last {
                 if !accepted {
                     // A lost reply leaves the switch outcome unknown even after its ticket settles.
@@ -5022,6 +5075,9 @@ impl Application {
                 self.workspace_model.apply(WorkspaceResponse::Snapshot(s))
             }
             WorkspaceEvent::Unavailable { notice, detail } => {
+                if self.input_wait == Some(InputWait::Snapshot) {
+                    self.input_wait = None;
+                }
                 let changed = self.workspace_model.mark_unavailable(notice, false);
                 // Operating-system text goes to the diagnostics, once per new notice.
                 if changed && let Some(detail) = detail {
@@ -5340,6 +5396,11 @@ impl Application {
                     | A::PreviousAttention
             )
         );
+        let switches = selects
+            || matches!(
+                &action,
+                Outgoing::Action(A::InvokePopup { .. } | A::DismissPopup(_))
+            );
         let active = self.workspace_model.snapshot().and_then(active_popup);
         let closing = active.is_some_and(|p| match &action {
             Outgoing::Action(WorkspaceAction::DismissPopup(target)) => target.instance == p.id,
@@ -5366,6 +5427,14 @@ impl Application {
         }
         if closing {
             self.closing_popup.get_or_insert_default().ticket = Some(ticket);
+        }
+        if switches {
+            self.input_wait = Some(InputWait::Answer(ticket));
+            self.paste_target = None;
+            self.cancel_terminal_scroll();
+            self.cancel_pointer_sequence();
+            self.finish_presses();
+            self.refresh_client_view();
         }
         Some(ticket)
     }
@@ -6354,6 +6423,9 @@ impl Application {
             self.sweep_images();
         }
         if column.is_none() {
+            if self.input_wait == Some(InputWait::Attachment) {
+                self.wait_for_attachment();
+            }
             self.refresh_client_view();
         } else if self.window.is_some() {
             self.native_requests.redraw = true;
@@ -6732,7 +6804,7 @@ impl Application {
         }
         self.retain_link_targets(available && candidate.revision.is_some());
         let scrollback_rect = self.scrollback_rect(workspace.as_deref());
-        let ime_allowed = self.terminal_ime_allowed();
+        let ime_allowed = self.input_wait.is_none() && self.terminal_ime_allowed();
         if !ime_allowed || self.input_locked() || self.window.is_none() {
             self.paste_target = None;
         }
@@ -6803,6 +6875,10 @@ impl Application {
     }
 
     fn dismiss_window_notices(&mut self) {
+        if self.switch_notice == Some(SwitchNotice::Painted) {
+            self.switch_notice = None;
+            self.refresh_client_view();
+        }
         if self.new_window_failure.take().is_some() || self.software_notice {
             self.software_notice = false;
             self.refresh_client_view();
@@ -7065,6 +7141,51 @@ impl Application {
         self.presentation.presented_revision()
     }
 
+    fn wait_for_attachment(&mut self) {
+        let connecting = self.terminal.transport.is_some() && !self.terminal.model.is_attached();
+        self.input_wait = (connecting || self.terminal.orbit_retry.deadline.is_some())
+            .then_some(InputWait::Attachment);
+    }
+
+    fn finish_presses(&mut self) {
+        let releases = self.input.finish_presses();
+        if !releases.is_empty()
+            && let Some(transport) = &self.terminal.transport
+            && let Some(id) = self.terminal.model.image_attachment()
+        {
+            self.releases
+                .push((id, transport.release_sender(), releases.into()));
+            self.retry_releases();
+        }
+    }
+
+    fn retry_releases(&mut self) {
+        self.releases.retain_mut(|(_, writer, pending)| {
+            while let Some(up) = pending.pop_front() {
+                if let Err(mpsc::TrySendError::Full(up)) = writer.try_send(up) {
+                    pending.push_front(up);
+                    return true;
+                }
+            }
+            false
+        });
+    }
+
+    fn block_switch_input(&mut self, notify: impl FnOnce() -> bool) -> bool {
+        let pending = self
+            .releases
+            .iter()
+            .any(|&(id, ..)| self.terminal.model.image_attachment() == Some(id));
+        if self.input_wait.is_none() && !pending {
+            return false;
+        }
+        if notify() && self.switch_notice != Some(SwitchNotice::Pending) {
+            self.switch_notice = Some(SwitchNotice::Pending);
+            self.refresh_client_view();
+        }
+        true
+    }
+
     fn handle_native_key(
         &mut self,
         mut key: ShortcutKey,
@@ -7094,12 +7215,23 @@ impl Application {
         }
         let presentation_current = self.presentation.has_presented_geometry();
         if !self.handle_keyboard_shortcut(&key, presentation_current, Self::paste_clipboard)
-            && let Some(message) = self
+            && !self.block_switch_input(|| {
+                key.state == ElementState::Pressed && !modifier_key(resolved)
+            })
+            && let Some(ClientMessage::Key(event)) = self
                 .input
                 .key_event(resolved, logical, key.state, key.repeat, text, unmodified)
-            && (self.send(message) || key.state == ElementState::Released)
         {
-            self.input.commit_key(resolved, key.state);
+            let release = session::KeyEvent {
+                action: session::KeyAction::Release,
+                text: None,
+                ..event
+            };
+            if (self.send(ClientMessage::Key(event)) || key.state == ElementState::Released)
+                && !key.repeat
+            {
+                self.input.commit_transition(resolved, key.state, release);
+            }
             if key.state == ElementState::Released {
                 let held = self.input.held_keys();
                 bench_trace("key_released", format_args!("held={held}"));
@@ -7161,6 +7293,14 @@ impl Application {
 
     fn begin_paste(&mut self) -> bool {
         if !self.terminal_text_allowed() {
+            return false;
+        }
+        if self.window.is_some()
+            && self.terminal_has_focus()
+            && !self.input_locked()
+            && !self.terminal.model.is_terminal()
+            && self.block_switch_input(|| true)
+        {
             return false;
         }
         let reason = match self.paste_target() {
@@ -7253,10 +7393,31 @@ impl Application {
         (*serial > competing).then_some((*serial, text))
     }
 
+    fn switch_warning(&self) -> Option<&'static str> {
+        (self.switch_notice.is_some()
+            && !self.workspace_model.unavailable()
+            && !self.terminal.model.is_terminal())
+        .then_some(BLOCKED_INPUT)
+    }
+
     fn status_for(&self, unshifted: bool, identity: PresentationIdentity) -> String {
         if let Some(notice) = &self.render_notice {
             return notice.clone();
         }
+        let status = self.ordinary_status(unshifted, identity);
+        // The blocked-input warning never hides a window notice, which the next key clears.
+        let window_notice = self.software_notice && status == SOFTWARE_FALLBACK
+            || self
+                .new_window_failure
+                .as_ref()
+                .is_some_and(|(_, text)| *text == status);
+        match self.switch_warning() {
+            Some(warning) if !window_notice => warning.to_owned(),
+            _ => status,
+        }
+    }
+
+    fn ordinary_status(&self, unshifted: bool, identity: PresentationIdentity) -> String {
         let links_available =
             self.terminal.model.is_attached() && !self.terminal.model.awaiting_current_frame();
         let link = self.visible_link(unshifted, identity);
@@ -7404,7 +7565,9 @@ impl Application {
 
     fn return_to_live(&mut self) {
         self.cancel_terminal_scroll();
-        self.send(ClientMessage::ReturnToLive);
+        if self.input_wait.is_none() {
+            self.send(ClientMessage::ReturnToLive);
+        }
     }
 
     fn stop_covered_motion(&mut self) {
@@ -7748,6 +7911,12 @@ impl Application {
                 event.key_without_modifiers(),
             ),
             WindowEvent::Ime(event) => {
+                if self.input_wait.is_some() && matches!(event, Ime::Preedit(..) | Ime::Commit(_)) {
+                    self.block_switch_input(
+                        || matches!(&event, Ime::Commit(text) if !text.is_empty()),
+                    );
+                    return;
+                }
                 // An earlier view's `Enabled` can arrive late. Another follows for this one.
                 if state.native.ime_caret.get() {
                     match event {
@@ -7790,6 +7959,7 @@ impl Application {
                     self.paste_target = None;
                     self.links.focus = None;
                     self.cancel_pointer_sequence();
+                    self.finish_presses();
                 }
                 let message = self.input.native_focus(focused, self.terminal_has_focus());
                 self.send(message);
@@ -7901,6 +8071,7 @@ impl Application {
                             Some(WorkspaceHit::Terminal)
                         )
                     })
+                    && self.input_wait.is_none()
                     && let Some(message) = motion
                 {
                     self.send(message);
@@ -8182,7 +8353,8 @@ impl Application {
                     }
                     return;
                 }
-                if presented_revision.is_none() && !self.input.is_selecting()
+                if self.input_wait.is_some()
+                    || presented_revision.is_none() && !self.input.is_selecting()
                     || button_state == ElementState::Pressed && !terminal_pointer
                 {
                     if button_state == ElementState::Released {
@@ -8284,7 +8456,10 @@ impl Application {
                 if workspace.is_some() && !matches!(hit, Some(WorkspaceHit::Terminal)) {
                     return;
                 }
-                if presented_revision.is_none() || !state.native.terminal_pointer(self.cursor) {
+                if self.input_wait.is_some()
+                    || presented_revision.is_none()
+                    || !state.native.terminal_pointer(self.cursor)
+                {
                     return;
                 }
                 let _ = move_terminal_pointer(&mut self.input, self.cursor, workspace.as_deref());

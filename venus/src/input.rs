@@ -22,7 +22,7 @@ enum ShortcutOwner {
 pub struct InputState {
     modifiers: Modifiers,
     focus_event: Option<FocusEvent>,
-    pressed_keys: Vec<WinitPhysicalKey>,
+    pressed_keys: Vec<(WinitPhysicalKey, KeyEvent)>,
     retired_keys: Vec<WinitPhysicalKey>,
     composing: bool,
     preedit: String,
@@ -89,10 +89,29 @@ impl InputState {
         ClientMessage::Focus(event)
     }
 
+    /// End admitted presses on their owner before a switch can retire their native ups.
+    pub(crate) fn finish_presses(&mut self) -> Vec<ClientMessage> {
+        let up = ElementState::Released;
+        let mut releases: Vec<_> = self
+            .pressed_keys
+            .iter()
+            .map(|(_, event)| ClientMessage::Key(event.clone()))
+            .collect();
+        releases.extend(
+            self.pressed_buttons
+                .iter()
+                .filter_map(|&b| self.mouse_button(up, b, false)),
+        );
+        let shortcuts = std::mem::take(&mut self.captured_shortcuts);
+        self.retire_orbit_generation();
+        self.captured_shortcuts = shortcuts;
+        releases
+    }
+
     /// Retire state that can only be paired within one Orbit attachment.
     /// The returned loss retires an attached endpoint without changing the focus replay state.
     pub fn retire_orbit_generation(&mut self) -> Option<ClientMessage> {
-        let mut retired = std::mem::take(&mut self.pressed_keys);
+        let mut retired: Vec<_> = self.pressed_keys.drain(..).map(|(key, _)| key).collect();
         retired.extend(self.captured_shortcuts.drain(..).map(|(key, _)| key));
         for (_, key, live) in &mut self.resolved_keys {
             *live &= !retired.contains(key);
@@ -256,14 +275,30 @@ impl InputState {
     }
 
     fn key_is_current(&self, key: WinitPhysicalKey, state: ElementState, repeat: bool) -> bool {
-        self.pressed_keys.contains(&key) || (state == ElementState::Pressed && !repeat)
+        (state == ElementState::Pressed && !repeat)
+            || self.pressed_keys.iter().any(|(held, _)| *held == key)
     }
 
-    /// Record an admitted pressed state or forget an observed release.
-    pub fn commit_key(&mut self, key: WinitPhysicalKey, state: ElementState) {
-        self.pressed_keys.retain(|pressed| *pressed != key);
+    /// Keep the admitted layout for a possible synthetic release, never the text.
+    pub(crate) fn commit_transition(
+        &mut self,
+        key: WinitPhysicalKey,
+        state: ElementState,
+        release: KeyEvent,
+    ) {
+        self.pressed_keys.retain(|(pressed, _)| *pressed != key);
         if state == ElementState::Pressed {
-            self.pressed_keys.push(key);
+            self.pressed_keys.push((key, release));
+        }
+    }
+
+    #[cfg(test)]
+    pub fn commit_key(&mut self, key: WinitPhysicalKey, state: ElementState) {
+        let unknown = Key::Unidentified(winit::keyboard::NativeKey::Unidentified);
+        let event = self.key_event(key, &unknown, state, false, None, unknown.clone());
+        if let Some(ClientMessage::Key(mut release)) = event {
+            release.action = KeyAction::Release;
+            self.commit_transition(key, state, release);
         }
     }
 
@@ -557,7 +592,7 @@ impl InputState {
                 self.captured_shortcuts.swap_remove(index);
                 // Another native key on the same resolved key (VEN-C2) still
                 // holds it in the terminal, and this is that key's one release.
-                return !self.pressed_keys.contains(&key);
+                return !self.pressed_keys.iter().any(|(held, _)| *held == key);
             }
             return true;
         }

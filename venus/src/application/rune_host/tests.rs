@@ -8953,6 +8953,652 @@ fn close_rig() -> (HeadingRig, mpsc::Receiver<crate::transport::WorkerItem>) {
     (rig, queued)
 }
 
+fn switch_key(app: &mut Application, state: ElementState, repeat: bool) {
+    let logical = Key::Character("x".into());
+    app.handle_native_key(
+        ShortcutKey {
+            physical_key: PhysicalKey::Code(KeyCode::KeyX),
+            state,
+            repeat,
+        },
+        &logical,
+        KeyLocation::Standard,
+        (state == ElementState::Pressed).then_some("x"),
+        logical.clone(),
+    );
+}
+
+fn switch_keys(sent: &mpsc::Receiver<ClientMessage>) -> Vec<session::KeyAction> {
+    sent.try_iter()
+        .filter_map(|message| match message {
+            ClientMessage::Key(key) => Some(key.action),
+            ClientMessage::Focus(_) | ClientMessage::Resize(_) => None,
+            other => panic!("unexpected terminal input {other:?}"),
+        })
+        .collect()
+}
+
+type SwitchRig = (
+    HeadingRig,
+    mpsc::Receiver<crate::transport::WorkerItem>,
+    mpsc::Receiver<ClientMessage>,
+);
+
+fn switch_rig() -> SwitchRig {
+    let (mut rig, queued) = close_rig();
+    let old = Transport::capture_next();
+    rig.rt
+        .state
+        .app
+        .handle_workspace(snapshot_event(heading_snapshot(1, 2, false, false)));
+    let app = &mut rig.rt.state.app;
+    app.prepare_workspace();
+    let metrics = app.window.as_ref().unwrap().renderer.metrics();
+    let grid = surface_size(app.terminal_size().unwrap(), metrics).unwrap();
+    deliver(&mut rig.rt.state, grid_fixture(0, grid));
+    rig.frames(4);
+    old.try_iter().for_each(drop);
+    (rig, queued, old)
+}
+
+#[test]
+fn a_delayed_pane_choice_never_routes_new_input_to_the_previous_terminal() {
+    use ElementState::{Pressed, Released};
+    use session::KeyAction::{Press, Release};
+
+    let (mut rig, queued, old) = switch_rig();
+    rig.rt.state.window_event(WindowEvent::Ime(Ime::Enabled));
+    rig.rt
+        .state
+        .window_event(WindowEvent::Ime(Ime::Commit("before".into())));
+    assert_eq!(switch_keys(&old), [Press]);
+    let app = &mut rig.rt.state.app;
+    switch_key(app, Pressed, false);
+    assert_eq!(switch_keys(&old), [Press]);
+    assert!(app.begin_paste());
+    let target = HeadingTarget::Pane("p2".into());
+    let (x, y) = centre(control(&rig.bound(), &target).rect);
+    let host = &mut rig.rt.state;
+    host.app.cursor = PhysicalPosition::new(x.into(), y.into());
+    left(host, Pressed);
+    left(host, Released);
+    let (action, ticket, _) = queued.try_recv().unwrap();
+    assert_eq!(
+        action,
+        Outgoing::Action(WorkspaceAction::Workspace(CommonAction::FocusId(
+            "p2".into()
+        )))
+    );
+    let ticket = ticket.unwrap();
+    assert!(!host.app.status().contains("blocked"));
+    switch_key(&mut host.app, Pressed, true);
+    switch_key(&mut host.app, Released, false);
+    switch_key(&mut host.app, Pressed, false);
+    assert_eq!(switch_keys(&old), [Release]);
+    assert!(
+        host.app
+            .status()
+            .contains("Some input was blocked while switching panes.")
+    );
+    host.app
+        .finish_paste(Ok(ClientMessage::Paste(b"late".to_vec())));
+    assert!(!host.app.begin_paste());
+    host.window_event(WindowEvent::Ime(Ime::Preedit("preview".into(), None)));
+    assert!(host.app.input.preedit().is_empty());
+    host.window_event(WindowEvent::Ime(Ime::Commit("commit".into())));
+    move_to_terminal(host);
+    wheel(host);
+    host.app.return_to_live();
+    left(host, Pressed);
+    left(host, Released);
+    assert!(!host.app.input.is_selecting());
+    assert!(switch_keys(&old).is_empty());
+
+    let mut reply = host.app.workspace_model.snapshot().unwrap().clone();
+    reply.tabs[0].selected_pane = Some("p2".into());
+    reply.tabs[0].columns[0].expanded = "p2".into();
+    let new = Transport::capture_next();
+    host.app.handle_workspace(snapshot_event(reply));
+    host.app
+        .handle_transport(TransportEvent::Server(ServerMessage::Attached));
+    let app = &mut host.app;
+    switch_key(app, Released, false);
+    switch_key(app, Pressed, false);
+    app.handle_workspace(WorkspaceEvent::answered(ticket, true, true));
+    switch_key(app, Pressed, true);
+    switch_key(app, Released, false);
+    assert!(switch_keys(&new).is_empty());
+    switch_key(app, Pressed, false);
+    switch_key(app, Released, false);
+    assert_eq!(switch_keys(&new), [Press, Release]);
+    assert!(switch_keys(&old).is_empty());
+}
+
+#[test]
+fn only_the_last_selection_answer_can_restore_terminal_input() {
+    use ElementState::{Pressed, Released};
+    use session::KeyAction::{Press, Release};
+
+    for case in [
+        "refused",
+        "timeout",
+        "silent timeout",
+        "lost",
+        "suppressed",
+        "popup",
+        "blur",
+    ] {
+        let (mut rig, queued, old) = switch_rig();
+        let app = &mut rig.rt.state.app;
+        let snapshot = app.workspace_model.snapshot().unwrap().clone();
+        if case == "popup" {
+            assert!(app.queue_workspace(WorkspaceAction::InvokePopup {
+                tab: snapshot.active_tab.clone(),
+                entry: shortcuts::WORKSPACES_ENTRY.into(),
+                expected_instance: None,
+                intent: InvokeIntent::Toggle,
+            }));
+        } else {
+            app.input.set_modifiers(ModifiersState::ALT);
+            press_key(app, KeyCode::KeyJ);
+            app.input.set_modifiers(ModifiersState::empty());
+        }
+        let mut ticket = queued.try_recv().unwrap().1.unwrap();
+        if case == "refused" {
+            app.input.set_modifiers(ModifiersState::ALT);
+            press_key(app, KeyCode::KeyJ);
+            app.input.set_modifiers(ModifiersState::empty());
+            app.handle_workspace(WorkspaceEvent::answered(ticket, false, false));
+            ticket = queued.try_recv().unwrap().1.unwrap();
+        }
+        let type_x = |app: &mut Application| {
+            switch_key(app, Pressed, false);
+            switch_key(app, Released, false);
+        };
+        if case != "silent timeout" {
+            type_x(app);
+            assert!(switch_keys(&old).is_empty(), "{case}");
+        }
+        match case {
+            "timeout" | "silent timeout" => {
+                app.handle_workspace(WorkspaceEvent::Unavailable {
+                    notice: "Eon is not answering.".into(),
+                    detail: None,
+                });
+                app.handle_workspace(WorkspaceEvent::answered(ticket, false, false));
+                assert!(app.status().contains("Eon is not answering."));
+                app.handle_workspace(snapshot_event(snapshot));
+                assert!(!app.status().contains("Eon is not answering."));
+                assert_eq!(app.status().contains("blocked"), case == "timeout");
+            }
+            "suppressed" => {
+                app.handle_workspace(WorkspaceEvent::answered(ticket, true, false));
+                type_x(app);
+                assert!(switch_keys(&old).is_empty());
+                app.handle_workspace(snapshot_event(snapshot));
+            }
+            "lost" => app.handle_workspace(WorkspaceEvent::AnswersLostThrough(ticket)),
+            "blur" => {
+                app.handle_window_event(WindowEvent::Focused(false));
+                app.handle_window_event(WindowEvent::Focused(true));
+                type_x(app);
+                assert!(switch_keys(&old).is_empty());
+                app.handle_workspace(WorkspaceEvent::answered(ticket, false, false));
+            }
+            _ => {
+                app.handle_workspace(WorkspaceEvent::Response(Response::Failure(
+                    eon_workspace_protocol::current::Failure {
+                        code: "denied".into(),
+                        detail: "refused".into(),
+                    },
+                )));
+                app.handle_workspace(WorkspaceEvent::answered(ticket, false, false));
+            }
+        }
+        type_x(app);
+        assert_eq!(switch_keys(&old), [Press, Release], "{case}");
+    }
+}
+
+#[test]
+fn a_switch_releases_the_admitted_layout_key_even_after_timeout() {
+    use ElementState::{Pressed, Released};
+    let mut failures = Vec::new();
+    for late in [false, true] {
+        let (mut rig, queued, old) = switch_rig();
+        let app = &mut rig.rt.state.app;
+        let choose = |app: &mut Application| {
+            assert!(
+                app.queue_workspace(WorkspaceAction::Workspace(CommonAction::FocusId(
+                    "p2".into()
+                )))
+            );
+            queued.try_recv().unwrap().1.unwrap()
+        };
+        if late {
+            let ticket = choose(app);
+            app.handle_workspace(link_down());
+            app.handle_workspace(WorkspaceEvent::answered(ticket, false, false));
+        }
+        app.input.set_modifiers(ModifiersState::SHIFT);
+        app.handle_native_key(
+            ShortcutKey {
+                physical_key: PhysicalKey::Code(KeyCode::KeyX),
+                state: Pressed,
+                repeat: false,
+            },
+            &Key::Character("É".into()),
+            KeyLocation::Standard,
+            Some("É"),
+            Key::Character("é".into()),
+        );
+        let Ok(ClientMessage::Key(mut expected)) = old.try_recv() else {
+            panic!("no admitted press");
+        };
+        assert_eq!(expected.unshifted_codepoint, Some('é'));
+        assert_eq!(expected.consumed_modifiers, session::Modifiers::SHIFT);
+        expected.action = session::KeyAction::Release;
+        expected.text = None;
+        app.input.set_modifiers(ModifiersState::empty());
+        if !late {
+            choose(app);
+        }
+        let mut reply = app.workspace_model.snapshot().unwrap().clone();
+        reply.tabs[0].selected_pane = Some("p2".into());
+        reply.tabs[0].columns[0].expanded = "p2".into();
+        let new = Transport::capture_next();
+        app.handle_workspace(snapshot_event(reply));
+        app.handle_transport(TransportEvent::Server(ServerMessage::Attached));
+        switch_key(app, Released, false);
+        let release = old.try_recv().ok();
+        if release != Some(ClientMessage::Key(expected)) {
+            failures.push((late, release));
+        }
+        assert!(switch_keys(&old).is_empty() && switch_keys(&new).is_empty());
+    }
+    assert!(failures.is_empty(), "(late, release) {failures:?}");
+}
+
+#[test]
+fn blocked_input_waits_for_a_painted_warning_and_yields_to_connection_failures() {
+    let warning = "Some input was blocked while switching panes.";
+    let type_x = |app: &mut Application| {
+        switch_key(app, ElementState::Pressed, false);
+        switch_key(app, ElementState::Released, false);
+    };
+    let mut failures = Vec::new();
+    for case in ["quiet", "before paint", "timeout", "offline", "lost"] {
+        let (mut rig, queued, _old) = switch_rig();
+        let app = &mut rig.rt.state.app;
+        let mut reply = app.workspace_model.snapshot().unwrap().clone();
+        assert!(
+            app.queue_workspace(WorkspaceAction::Workspace(CommonAction::FocusId(
+                "p2".into()
+            )))
+        );
+        let ticket = queued.try_recv().unwrap().1.unwrap();
+        if case != "quiet" {
+            type_x(app);
+        }
+        if case == "timeout" {
+            app.handle_workspace(link_down());
+            app.handle_workspace(WorkspaceEvent::answered(ticket, false, false));
+        }
+        if case == "offline" {
+            reply.tabs[0].columns[0].panes[1].live = false;
+            reply.tabs[0].columns[0].expanded = "p2".into();
+            reply.tabs[0].selected_pane = Some("p2".into());
+        }
+        app.handle_workspace(snapshot_event(reply));
+        if case != "timeout" {
+            app.handle_workspace(WorkspaceEvent::answered(ticket, true, true));
+        }
+        if case == "lost" {
+            app.handle_transport(TransportEvent::Lost("drop".into()));
+        }
+        let expected = match case {
+            "quiet" => "",
+            "offline" => "Orbit connection lost: The selected Eon pane is offline",
+            "lost" => "Orbit connection lost: drop",
+            _ => warning,
+        };
+        if expected == warning {
+            rig.poll();
+            rig.draw(Some(FrameSkip::Timeout), false);
+            type_x(&mut rig.rt.state.app);
+        }
+        rig.frames(4);
+        let painted = rig.rt.state.frames.painted.borrow();
+        let shown = painted.as_ref().unwrap().status.clone();
+        if shown != expected {
+            failures.push((case, shown));
+        }
+        if expected == warning {
+            let app = &mut rig.rt.state.app;
+            type_x(app);
+            assert_ne!(app.status(), warning);
+        }
+    }
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn a_second_refusal_needs_its_own_painted_warning() {
+    use session::KeyAction::{Press, Release};
+    let type_x = |app: &mut Application| {
+        switch_key(app, ElementState::Pressed, false);
+        switch_key(app, ElementState::Released, false);
+    };
+    for again in [false, true] {
+        let (mut rig, queued, old) = switch_rig();
+        let app = &mut rig.rt.state.app;
+        let reply = app.workspace_model.snapshot().unwrap().clone();
+        for pane in ["p2", "p1"] {
+            let focus = CommonAction::FocusId(pane.into());
+            assert!(app.queue_workspace(WorkspaceAction::Workspace(focus)));
+        }
+        let first = queued.try_recv().unwrap().1.unwrap();
+        let second = queued.try_recv().unwrap().1.unwrap();
+        type_x(app);
+        rig.frames(4);
+        let app = &mut rig.rt.state.app;
+        assert!(app.switch_notice == Some(SwitchNotice::Painted));
+        app.handle_workspace(link_down());
+        app.handle_workspace(WorkspaceEvent::answered(first, false, false));
+        rig.frames(4);
+        let app = &mut rig.rt.state.app;
+        assert_eq!(app.status(), "gone");
+        if again {
+            type_x(app);
+        }
+        assert!(switch_keys(&old).is_empty());
+        app.handle_workspace(snapshot_event(reply));
+        app.handle_workspace(WorkspaceEvent::answered(second, true, true));
+        type_x(app);
+        assert_eq!(switch_keys(&old), [Press, Release]);
+        rig.frames(4);
+        let painted = rig.rt.state.frames.painted.borrow();
+        assert_eq!(painted.as_ref().unwrap().status == BLOCKED_INPUT, again);
+    }
+}
+
+#[test]
+fn the_blocked_warning_never_hides_a_window_notice() {
+    use session::KeyAction::{Press, Release};
+    let failure = "Cannot open a new Eon window";
+    let type_x = |app: &mut Application| {
+        switch_key(app, ElementState::Pressed, false);
+        switch_key(app, ElementState::Released, false);
+    };
+    let painted = |rig: &mut HeadingRig| {
+        rig.frames(4);
+        let painted = rig.rt.state.frames.painted.borrow();
+        painted.as_ref().unwrap().status.clone()
+    };
+    let mut wrong = Vec::new();
+    for notice in [failure, SOFTWARE_FALLBACK] {
+        for (drawn, again) in [(false, false), (true, false), (true, true)] {
+            let mut check = |step: &str, shown: String, wanted: &str| {
+                if shown != wanted {
+                    wrong.push((notice, drawn, again, step.to_owned(), shown));
+                }
+            };
+            let (mut rig, queued, old) = switch_rig();
+            let app = &mut rig.rt.state.app;
+            let reply = app.workspace_model.snapshot().unwrap().clone();
+            let focus = CommonAction::FocusId("p2".into());
+            assert!(app.queue_workspace(WorkspaceAction::Workspace(focus)));
+            let ticket = queued.try_recv().unwrap().1.unwrap();
+            type_x(app);
+            if drawn {
+                check("warning", painted(&mut rig), BLOCKED_INPUT);
+            }
+            let app = &mut rig.rt.state.app;
+            if notice == failure {
+                app.new_window_failed(failure);
+            } else {
+                app.software_notice = true;
+            }
+            check("arrival", painted(&mut rig), notice);
+            if again {
+                type_x(&mut rig.rt.state.app);
+                check("refused key", painted(&mut rig), notice);
+            }
+            let app = &mut rig.rt.state.app;
+            app.handle_workspace(snapshot_event(reply));
+            app.handle_workspace(WorkspaceEvent::answered(ticket, true, true));
+            assert!(switch_keys(&old).is_empty());
+            type_x(app);
+            assert_eq!(switch_keys(&old), [Press, Release]);
+            let next = if drawn && !again { "" } else { BLOCKED_INPUT };
+            check("first key", painted(&mut rig), next);
+            type_x(&mut rig.rt.state.app);
+            check("second key", painted(&mut rig), "");
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn a_key_clears_a_window_notice_in_every_state_of_the_blocked_warning() {
+    use session::KeyAction::{Press, Release};
+    let failure = "Cannot open a new Eon window";
+    let zoom = "Nothing to zoom: this tab has one pane.";
+    let type_x = |app: &mut Application| {
+        switch_key(app, ElementState::Pressed, false);
+        switch_key(app, ElementState::Released, false);
+    };
+    let mut wrong = Vec::new();
+    for offline in [false, true] {
+        for drawn in [false, true] {
+            let (mut rig, queued, old) = switch_rig();
+            let app = &mut rig.rt.state.app;
+            let reply = app.workspace_model.snapshot().unwrap().clone();
+            let focus = CommonAction::FocusId("p2".into());
+            assert!(app.queue_workspace(WorkspaceAction::Workspace(focus)));
+            let ticket = queued.try_recv().unwrap().1.unwrap();
+            type_x(app);
+            if drawn {
+                rig.frames(4);
+            }
+            let app = &mut rig.rt.state.app;
+            if offline {
+                // The refusal replaces the text, and Eon stays unavailable.
+                app.handle_workspace(link_down());
+                app.handle_workspace(WorkspaceEvent::answered(ticket, false, false));
+                app.workspace_model.reject_action(zoom);
+                assert!(app.workspace_model.unavailable());
+                app.new_window_failed(failure);
+                assert_eq!(app.status(), failure);
+            } else {
+                app.new_window_failed(failure);
+                app.handle_workspace(snapshot_event(reply.clone()));
+                app.handle_workspace(WorkspaceEvent::answered(ticket, true, true));
+                app.workspace_model.reject_action(zoom);
+                assert_eq!(app.status(), BLOCKED_INPUT);
+            }
+            assert!(switch_keys(&old).is_empty());
+            type_x(app);
+            assert_eq!(switch_keys(&old), [Press, Release]);
+            let left = app.new_window_failure.is_some();
+            let wanted = if drawn || offline {
+                zoom
+            } else {
+                BLOCKED_INPUT
+            };
+            let shown = app.status();
+            app.handle_workspace(snapshot_event(reply));
+            let kept = app.switch_notice.is_some();
+            if left || shown != wanted || kept == drawn {
+                wrong.push((offline, drawn, left, shown, kept));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[test]
+fn a_selection_answer_alone_does_not_admit_input_before_attachment() {
+    use ElementState::{Pressed, Released};
+    use session::KeyAction::{Press, Release};
+
+    let (mut rig, queued, old) = switch_rig();
+    let app = &mut rig.rt.state.app;
+    app.input.set_modifiers(ModifiersState::ALT);
+    press_key(app, KeyCode::KeyJ);
+    app.input.set_modifiers(ModifiersState::empty());
+    let ticket = queued.try_recv().unwrap().1.unwrap();
+    let mut reply = app.workspace_model.snapshot().unwrap().clone();
+    reply.tabs[0].selected_pane = Some("p2".into());
+    reply.tabs[0].columns[0].expanded = "p2".into();
+    let new = Transport::capture_next();
+    app.handle_workspace(snapshot_event(reply));
+    app.handle_workspace(WorkspaceEvent::answered(ticket, true, true));
+    assert!(!app.status().contains("blocked"));
+    switch_key(app, Pressed, false);
+    assert!(app.status().contains("blocked"));
+    app.handle_transport(TransportEvent::Server(ServerMessage::Attached));
+    switch_key(app, Released, false);
+    assert!(switch_keys(&new).is_empty());
+    switch_key(app, Pressed, false);
+    app.handle_window_event(WindowEvent::Focused(false));
+    switch_key(app, Released, false);
+    assert_eq!(switch_keys(&new), [Press, Release]);
+    assert!(switch_keys(&old).is_empty());
+}
+
+fn select_pane_snapshot(app: &mut Application, index: usize, live: bool) -> u64 {
+    let mut reply = app.workspace_model.snapshot().unwrap().clone();
+    let tab = &mut reply.tabs[0];
+    let column = &mut tab.columns[0];
+    column.panes[index].live = live;
+    let id = column.panes[index].id.clone();
+    column.expanded = id.clone();
+    tab.selected_pane = Some(id.clone());
+    let action = WorkspaceAction::Workspace(CommonAction::FocusId(id));
+    let ticket = app.queue_workspace_ticket(action).unwrap();
+    app.handle_workspace(snapshot_event(reply));
+    ticket
+}
+
+#[test]
+fn offline_selection_does_not_warn_on_return() {
+    let (mut rig, _queued, old) = switch_rig();
+    let app = &mut rig.rt.state.app;
+    let ticket = select_pane_snapshot(app, 1, false);
+    app.handle_workspace(WorkspaceEvent::answered(ticket, true, true));
+    switch_key(app, ElementState::Pressed, false);
+    switch_key(app, ElementState::Released, false);
+    assert!(!app.begin_paste());
+    assert!(app.status().contains("offline"));
+    let new = Transport::capture_next();
+    let ticket = select_pane_snapshot(app, 0, true);
+    app.handle_workspace(WorkspaceEvent::answered(ticket, true, true));
+    app.handle_transport(TransportEvent::Server(ServerMessage::Attached));
+    assert!(app.terminal.model.is_attached());
+    assert!(!app.status().contains("blocked"));
+    assert!(switch_keys(&old).is_empty() && switch_keys(&new).is_empty());
+}
+
+#[test]
+fn idle_offline_selection_does_not_redraw() {
+    let (mut rig, _queued, _old) = switch_rig();
+    let app = &mut rig.rt.state.app;
+    let ticket = select_pane_snapshot(app, 1, false);
+    app.handle_workspace(WorkspaceEvent::answered(ticket, true, true));
+    let unchanged = app.workspace_model.snapshot().unwrap().clone();
+    app.native_requests.redraw = false;
+    app.handle_workspace(snapshot_event(unchanged));
+    assert!(!app.native_requests.redraw);
+}
+
+#[test]
+fn attachment_wait_ends_only_when_retries_end() {
+    let (mut rig, _queued, _old) = switch_rig();
+    let app = &mut rig.rt.state.app;
+    let _new = Transport::capture_next();
+    let ticket = select_pane_snapshot(app, 1, true);
+    app.handle_workspace(WorkspaceEvent::answered(ticket, true, true));
+    app.handle_transport(TransportEvent::RetryableLoss("retry".into()));
+    let due = app.terminal.orbit_retry.deadline.unwrap();
+    let unchanged = app.workspace_model.snapshot().unwrap().clone();
+    app.native_requests.redraw = false;
+    app.handle_workspace(snapshot_event(unchanged));
+    let redrew = app.native_requests.redraw;
+    assert!(app.input_wait == Some(InputWait::Attachment));
+    let _retry = Transport::capture_next();
+    app.retry_orbit(due);
+    app.handle_transport(TransportEvent::Lost("permanent".into()));
+    assert!(app.input_wait.is_none());
+    assert!(!redrew);
+}
+
+#[test]
+fn paste_while_connecting_survives_attachment_as_a_warning() {
+    for answered in [true, false] {
+        let (mut rig, _queued, old) = switch_rig();
+        let app = &mut rig.rt.state.app;
+        let new = Transport::capture_next();
+        let ticket = select_pane_snapshot(app, 1, true);
+        if answered {
+            app.handle_workspace(WorkspaceEvent::answered(ticket, true, true));
+        }
+        assert!(!app.begin_paste());
+        if !answered {
+            app.handle_workspace(WorkspaceEvent::answered(ticket, true, true));
+        }
+        app.handle_transport(TransportEvent::Server(ServerMessage::Attached));
+        assert!(switch_keys(&old).is_empty() && switch_keys(&new).is_empty());
+        assert!(app.status().contains("blocked"), "answered={answered}");
+    }
+}
+
+#[test]
+fn moving_focus_cancels_the_server_drag_before_retiring_its_press() {
+    let (mut host, sent) = captured_host();
+    left(&mut host, ElementState::Pressed);
+    assert!(host.app.input.is_selecting());
+    host.app.set_workspace_focus(WorkspaceFocus::Tabs);
+    assert!(
+        sent.try_iter()
+            .any(|message| message == ClientMessage::Selection(SelectionAction::Cancel))
+    );
+}
+
+#[test]
+fn a_full_terminal_queue_cannot_strand_a_key_across_a_switch() {
+    use ElementState::{Pressed, Released};
+    use session::KeyAction::{Press, Release};
+    let (mut rig, queued, old) = switch_rig();
+    let app = &mut rig.rt.state.app;
+    switch_key(app, Pressed, false);
+    let transport = app.terminal.transport.as_ref().unwrap();
+    while transport
+        .send(ClientMessage::Focus(session::FocusEvent::Gained))
+        .is_ok()
+    {}
+    assert!(
+        app.queue_workspace(WorkspaceAction::Workspace(CommonAction::FocusId(
+            "p2".into()
+        )))
+    );
+    let ticket = queued.try_recv().unwrap().1.unwrap();
+    let mut reply = app.workspace_model.snapshot().unwrap().clone();
+    reply.tabs[0].selected_pane = Some("p2".into());
+    reply.tabs[0].columns[0].expanded = "p2".into();
+    let new = Transport::capture_next();
+    app.handle_workspace(snapshot_event(reply));
+    app.handle_workspace(WorkspaceEvent::answered(ticket, true, true));
+    app.handle_transport(TransportEvent::Server(ServerMessage::Attached));
+    switch_key(app, Released, false);
+    switch_key(app, Pressed, false);
+    switch_key(app, Released, false);
+    assert_eq!(switch_keys(&new), [Press, Release]);
+    assert_eq!(switch_keys(&old), [Press]);
+    let _ = app.advance_deadlines(Instant::now() + Duration::from_secs(1));
+    assert_eq!(switch_keys(&old), [Release]);
+}
+
 #[test]
 fn close_waits_for_the_snapshot_after_hidden_popups_overflow() {
     use ModifiersState as M;

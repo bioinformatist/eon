@@ -384,6 +384,8 @@ automated proof. Later proof records retain their own exact scope.
   pending re-proof in this repository.
   Amended on 2026-12-22 (approved by eon-desk) by `eon-u86b7`:
   input-method text refused after a change of terminal.
+  Amended on 2026-12-28 (approved by eon-desk) by `eon-2h3x9` to prevent
+  private input from reaching the previous terminal during a selection.
 - **Consumer:** One focused Venus terminal surface.
 - **Trigger:** Native key, mouse, focus, paste, input-method, or resize activity.
 - **Result:** Venus maps native activity to canonical Orbit semantic input and
@@ -418,6 +420,12 @@ automated proof. Later proof records retain their own exact scope.
   call, the events it can cause on Wayland and AppKit, and what ends each loop.
 - **Important failures:** Invalid, stale, unsettled, or non-presented geometry
   cannot reach Orbit; capture and focus transitions withdraw obsolete input.
+  From admission of a workspace selection until its result and the chosen
+  terminal attachment agree, Venus refuses new terminal input with a visible
+  indication, clears composition and outstanding paste targets, pairs previously
+  admitted presses with releases only on their original live attachment, and
+  never replays refused input, resuming fresh input on the shown live terminal
+  after refusal or timeout.
   On the Rune host, pointer and viewport input reach Orbit only once a frame
   is drawn at the applied window geometry whose Orbit grid matches the grid
   requested for that geometry.

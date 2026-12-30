@@ -1274,6 +1274,11 @@ impl Transport {
             })
     }
 
+    /// A pending release must stay on this writer even if its view is replaced.
+    pub(crate) fn release_sender(&self) -> mpsc::SyncSender<ClientMessage> {
+        self.messages.clone()
+    }
+
     /// Drain ordered server events, with consecutive complete frames reduced to the latest one.
     pub fn drain_events(&self) -> Vec<TransportEvent> {
         self.events.drain()

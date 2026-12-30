@@ -10,6 +10,8 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Eon blocks typing while it switches panes, tabs or popups and says so when it
+  blocked something, so your text cannot reach the previous pane (eon-2h3x9).
 - The Linux installer now refuses to install or roll back under a path with a colon, even when a symbolic link hides it, so Eon can open terminals (eon-cci0u).
 - `eon agent launch --pane` reports recorded startup holds (75) and refusals (69) with reasons for direct launches and warns about duplicate agents when a failed or incomplete create reply leaves a wrapped launch uncertain (eon-k4zy1).
 - Both checks of `eon agent launch --pane` now resolve relative paths in

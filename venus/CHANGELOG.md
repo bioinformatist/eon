@@ -3,6 +3,8 @@
 ## Unreleased
 
 - VEN-C8: an idle Quit waits for its own or a later Inspect (eon-9wrk2).
+- Venus blocks typing during a pane switch and tells you when you need to
+  type again so private text cannot reach the previous pane (eon-2h3x9).
 
 - VEN-C8: after automatic dismissal of the final-close prompt, Venus consumes
   Enter for 400 ms and through release (eon-6wcyj, approved by eon-desk 2026-12-26).

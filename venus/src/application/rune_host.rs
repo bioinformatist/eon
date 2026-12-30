@@ -918,6 +918,12 @@ impl Host {
                     self.app.send(focus);
                 }
                 if let Some(mut painted) = self.frames.view.take() {
+                    if drawn & (1 << OVERLAY) != 0
+                        && painted.status == BLOCKED_INPUT
+                        && let Some(notice) = &mut self.app.switch_notice
+                    {
+                        *notice = SwitchNotice::Painted;
+                    }
                     self.app.links.unshifted = painted.unshifted && drawn & (1 << SELECTED) != 0;
                     self.app.links.shown =
                         painted.shown.take().filter(|_| self.app.links.unshifted);
