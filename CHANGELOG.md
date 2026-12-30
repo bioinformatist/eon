@@ -10,6 +10,9 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- Both checks of `eon agent launch --pane` now resolve relative paths in
+  `[backends.cap.env]` from the caller's folder, even when the target tab
+  uses a different folder (eon-mfg5h).
 - A direct update stops if you remove Eon or roll back to another version before the installer locks the installation (eon-q2lfe).
 - `eon agent status`, `eon agent launch` and the help of `eon agent` no longer crash when the program that reads their output closes early, and a launch goes on (eon-py5re).
 - When `eon agent` refuses a launch because the last look at the running agents found no free place or failed, the message and the decision log give that reason (eon-zcrdo).

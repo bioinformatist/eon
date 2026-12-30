@@ -405,6 +405,8 @@ pub struct Cap {
     pub script: Option<PathBuf>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub env_base: PathBuf,
     #[serde(default)]
     pub exclude_args: Vec<String>,
 }
@@ -748,6 +750,9 @@ impl Config {
             paths.extend(&mut backend.trusted_settings);
             paths.extend(&mut backend.required_files);
             paths.extend(&mut backend.excluded_roots);
+            if let Some(cap) = &mut backend.cap {
+                cap.env_base = base.to_path_buf();
+            }
         }
         // Joining an empty path would name `base` itself.
         for path in paths.into_iter().filter(|p| !p.as_os_str().is_empty()) {

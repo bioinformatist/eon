@@ -358,6 +358,7 @@ fn process_cap_follows_account_directory_and_executable_symlinks() {
         runtime_executables: vec![],
         script: None,
         env: BTreeMap::from([("ROTA_TEST_ACCOUNT".into(), account.to_str().unwrap().into())]),
+        env_base: PathBuf::new(),
         exclude_args: vec![],
     };
     let executable_alias = dir.join("worker-alias");
@@ -429,6 +430,7 @@ fn refresh_rechecks_cap_after_a_slow_failed_probe() {
         runtime_executables: vec![],
         script: None,
         env: [("ROTA_TEST_REFRESH".into(), dir.to_str().unwrap().into())].into(),
+        env_base: PathBuf::new(),
         exclude_args: vec![],
     });
     let reader = backend.quota.as_mut().unwrap();
@@ -523,6 +525,7 @@ fn wrapped_alias_uses_configured_runtime_identity() {
         runtime_executables: vec![native.clone()],
         script: None,
         env: BTreeMap::from([("ROTA_TEST_WRAPPED".into(), dir.to_str().unwrap().into())]),
+        env_base: PathBuf::new(),
         exclude_args: vec![],
     };
     let mut child = Command::new(alias)
@@ -562,6 +565,7 @@ fn interpreted_cli_cap_distinguishes_other_scripts() {
         runtime_executables: vec![],
         script: Some(script.clone()),
         env: BTreeMap::from([("ROTA_TEST_SCRIPT".into(), dir.to_str().unwrap().into())]),
+        env_base: PathBuf::new(),
         exclude_args: vec![],
     };
     let spawn = |path: &str| {

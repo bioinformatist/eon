@@ -156,8 +156,14 @@ fn matches_filters(cap: &Cap, argv: &[String], env: &BTreeMap<String, String>, c
     }) && !argv.iter().any(|arg| cap.exclude_args.contains(arg))
         && cap.env.iter().all(|(key, value)| {
             env.get(key).is_some_and(|v| {
+                let seen = cwd.join(v);
                 v == value
-                    || (!v.is_empty() && !value.is_empty() && canonical_equal(cwd.join(v), value))
+                    || (!v.is_empty()
+                        && !value.is_empty()
+                        && (seen == Path::new(value)
+                            || fs::canonicalize(seen).is_ok_and(|seen| {
+                                fs::canonicalize(cap.env_base.join(value)).is_ok_and(|v| seen == v)
+                            })))
             })
         })
 }
@@ -1673,6 +1679,7 @@ mod tests {
             runtime_executables: vec![],
             script: None,
             env: BTreeMap::new(),
+            env_base: PathBuf::new(),
             exclude_args: vec!["/usage".into()],
         };
         let args = vec!["/bin/fake-agent".into(), "review anything".into()];
@@ -1702,6 +1709,40 @@ mod tests {
     fn canonical_account_directory_aliases_match() {
         assert!(canonical_equal("src/../src", "src"));
         assert!(!canonical_equal("absent-one", "absent-two"));
+    }
+    #[test]
+    fn pane_cap_env_uses_caller_and_preserves_literals() {
+        let root = tempfile::tempdir().unwrap();
+        let proc = root.path();
+        let uid = fs::metadata(proc).unwrap().uid();
+        let agent = fake_process(proc, "100", "fake-agent");
+        let caller = proc.join("caller");
+        fs::create_dir(&caller).unwrap();
+        let target = std::env::current_dir().unwrap();
+        let a = caller.to_str().unwrap();
+        let b = target.to_str().unwrap();
+        let count = |configured: &str, observed: &str, pane: bool| {
+            let mut config = Config::parse(include_str!("../config.example.toml"), "rota").unwrap();
+            let mut cap = scan_cap();
+            cap.env.insert("AGENT_HOME".into(), configured.into());
+            config.backends[0].cap = Some(cap);
+            if pane {
+                config.anchor_relative_paths(&caller);
+            }
+            fs::write(agent.join("environ"), format!("AGENT_HOME={observed}\0")).unwrap();
+            running_in(proc, uid, config.backends[0].cap.as_ref().unwrap())
+        };
+        assert_eq!((count(".", a, true), count(".", b, true)), (Ok(1), Ok(0)));
+        assert_eq!(count("1", "1", true), Ok(1));
+        let folder = caller.join("1");
+        let folder = folder.to_str().unwrap();
+        assert_eq!(count("1", folder, true), Ok(0), "no such folder");
+        fs::create_dir(folder).unwrap();
+        assert_eq!(count("1", folder, true), Ok(1));
+        assert_eq!(count(a, "caller", true), Ok(1));
+        assert_eq!(count("", "", true), Ok(1));
+        assert_eq!(count("", a, true), Ok(0));
+        assert_eq!(count(".", b, false), Ok(1));
     }
     #[test]
     fn empty_account_is_not_the_working_directory() {
@@ -1770,6 +1811,7 @@ mod tests {
             runtime_executables: vec![],
             script: None,
             env: BTreeMap::from([("AGENT_HOME".into(), "/fictional/account".into())]),
+            env_base: PathBuf::new(),
             exclude_args: vec![],
         }
     }

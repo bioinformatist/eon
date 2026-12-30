@@ -5,6 +5,9 @@ see.
 
 ## Unreleased
 
+- Both checks of `eon agent launch --pane` now resolve relative paths in
+  `[backends.cap.env]` from the caller's folder, even when the target tab
+  uses a different folder (eon-mfg5h).
 - When a backend fills up or its process count becomes unreadable during
   preparation, `rota launch` and `rota run` report the final reason in both
   the terminal and the decision log (eon-zcrdo).

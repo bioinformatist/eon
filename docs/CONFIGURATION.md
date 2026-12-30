@@ -279,9 +279,12 @@ with exit 1). Builds before it reject the file.
 
 With `launch --pane`, a relative `state_file`, `log_file`, `trusted_settings`,
 `required_files` or `excluded_roots` path means the folder you launch from, in
-whichever tab the pane opens. An empty path stays empty. A relative `wrapper`
-program is looked up from the new pane's folder instead, so give it an absolute
-path or a bare name on `PATH`.
+whichever tab the pane opens. An empty path stays empty.
+Both checks compare `[backends.cap.env]` values as text first. If nonempty
+values differ, a relative path in the filter starts in your launch folder.
+A relative path in a running process's environment starts in its working
+directory. A relative `wrapper` program is looked up from the new pane's
+folder instead, so give it an absolute path or a bare name on `PATH`.
 
 Each backend may set `account = "NAME"`, the subscription account it draws
 on; it defaults to the backend's `name`. Backends that use one account under

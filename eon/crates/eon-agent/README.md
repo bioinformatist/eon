@@ -423,7 +423,8 @@ Custom popup and headless argv remain your explicit command choices too.
   first non-pending tab of `--project` or a single-pane unfocused project tab,
   else in the caller's tab. It resolves relative `state_file`, `log_file`,
   `trusted_settings`, `required_files` and `excluded_roots` paths against the
-  caller's folder, pins `--name` (`<= 24` chars) and
+  caller's folder. Both checks use that folder for relative paths in
+  `[backends.cap.env]` filters. The launch pins `--name` (`<= 24` chars) and
   optional `--bead` tag, closes and confirms gone any pane whose inner
   admission holds or refuses (`75`/`69`, or exit `1` `pane-close-failed` if
   unconfirmed), polls for `working` attention within `check_seconds`, and
@@ -548,7 +549,9 @@ Custom popup and headless argv remain your explicit command choices too.
   An unsuccessful configured reader always refuses. The example disables OpenCode
   until a model and guard are chosen.
 - `cap` scans Linux `/proc` for an executable basename and optional environment
-  values; account-directory aliases are canonicalized. `exclude_args` omits usage
+  values. Filters compare text first. If nonempty values differ, rota
+  compares canonical paths, resolving relative environment values from the
+  running process's working directory. `exclude_args` omits usage
   probes. Counts include only the matching processes of the user running rota,
   regardless of role; a process that exits or changes owner mid-scan is
   skipped, and a live matching process whose environment or working directory

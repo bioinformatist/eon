@@ -59,10 +59,11 @@ No `eon rota`, rota aliases, old configuration import, or new daemon is added.
   tab, `--project` alone picks the project's tab or a new one, and with neither
   the pane opens in the caller's tab. It canonicalizes the
   selected config before reading it, validates the anchored private state
-  directory before precheck touches admission state, forwards canonical config
+  directory before precheck touches admission state and forwards canonical config
   and caller-base paths into the inner pane so relative `state_file`,
   `log_file`, `trusted_settings`, `required_files` and `excluded_roots` resolve
-  identically across tab directories, and uses an owner-only
+  identically across tab directories. The same rule applies to paths in
+  `[backends.cap.env]` filters. The launch uses an owner-only
   `0o700` no-clobber outcome handback (re-checked before returning any
   post-create failure) so an inner hold or refusal closes the pane and confirms
   it is gone before exiting 75 or 69 (or exits 1 `pane-close-failed` when
@@ -300,7 +301,7 @@ equivalence, arbitrary wrapper behavior, sign-out or switches at the same path.
 | `...cap.executable` | Required executable basename | Matched with resolved executable identity. |
 | `...cap.runtime_executables` | Absolute path array; `[]` | Explicit wrapper/native identities when argv[0] changes. Do not ship private store paths. |
 | `...cap.script` | Optional absolute path; absent | Distinguishes an interpreted CLI from other interpreter work. |
-| `...cap.env` | String map; `{}` | Account filters, canonical directory aliases equal; not emitted in output. |
+| `...cap.env` | String map; `{}` | Account filters match text first, then canonical paths for nonempty values. Values stay out of output. |
 | `...cap.exclude_args` | Exact-argument array; `[]` | Exclude configured quota probes, not arbitrary substrings. |
 | `...run` | Optional table; absent | No built-in headless command until configured/proved for a provider version. |
 | `...run.commands.implement`, `...run.commands.review` | Optional argv; at least one required if run present | Headless mode eligibility independent of interactive roles. |
@@ -314,7 +315,9 @@ inside arguments in one left-to-right pass, never rescanning substituted data;
 `{add_dirs}` must be a whole argument, never argv[0]. No general templating.
 Config paths are absolute and literal, except that `launch --pane` resolves a
 relative `state_file`, `log_file`, `trusted_settings`, `required_files` or
-`excluded_roots` against the caller's folder; cwd/brief CLI paths may be
+`excluded_roots` against the caller's folder. Both pane checks resolve relative
+paths in `cap.env` from that folder for configured values and from each
+process's working directory for its environment values. CLI cwd/brief paths may be
 relative and are canonicalized. A placeholder needing UTF-8 refuses an unrepresentable path
 rather than lossy conversion; opaque registry/target paths keep EON-C10 bytes.
 

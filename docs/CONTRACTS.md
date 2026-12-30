@@ -9055,7 +9055,11 @@ A missing or nonexecutable agy is `start`; an invalid reset timestamp is
      the anchored private state directory before touching admission state.
      Relative `state_file`, `log_file`, `trusted_settings`, `required_files` and
      `excluded_roots` paths resolve against the caller's directory in both
-     processes. An empty path is left as it is. The brief and `--cwd` are
+     processes. An empty path is left as it is. For `[backends.cap.env]`,
+     both checks compare literal strings first. When comparing nonempty
+     values as paths, relative configured values resolve against the caller's
+     directory and relative process values against that process's working
+     directory. The brief and `--cwd` are
      canonicalized against the caller's directory before pane creation, a
      resolution failure precedes it, and `--pane` with `--dry-run` is invalid
      before creating anything. It then pre-checks admission before creating any
@@ -9416,6 +9420,11 @@ A missing or nonexecutable agy is `start`; an invalid reset timestamp is
   brief that is empty or only white space too, in place of starting an agent
   without a task. The checks are `run::tests` and `tests/run.rs` in
   `eon/crates/eon-agent`, and that bead's commit is their revision.
+
+  Amended on 2026-12-29 (approved by eon-desk) by `eon-mfg5h`: clause 9
+  resolves relative `[backends.cap.env]` paths from the caller's directory.
+  The checks are `readings::tests` and `tests/launch.rs` in
+  `eon/crates/eon-agent`.
 - **Consumer:** A person or local agent choosing and starting a coding-agent
   CLI, inspecting availability or tracking an attempt, with workspace effects
   governed by C10.
