@@ -13,7 +13,10 @@ The CLI's rule for reporting a durable clear follows
 [Lucca's decision on concurrent cleanup](https://github.com/Yazelix/eon/pull/14#issuecomment-7210230809)
 and [follow-up on CLI death](https://github.com/Yazelix/eon/pull/14#issuecomment-7283230536).
 The implementation on [PR #13](https://github.com/Yazelix/eon/pull/13)
-uses the corrected Stop lock order below.
+uses the corrected Stop lock order below. The
+[December 29 rereview](https://github.com/eonterm/eon/pull/13#issuecomment-8203128560)
+distinguishes safely readable corrupt checkpoint contents from unsafe records
+at hostless recovery, and known publication outcomes from unknown ones at Stop.
 The acceptance matrix defines the observations required for this slice.
 The routine `eon-test` suite runs all of R9. The one case that uses the
 historical CLI from upstream `8dde993e5953468ee19fc57fb907ed228acc5959`
@@ -287,9 +290,12 @@ Recovery promises the last committed selection, not the last visible click.
    archives. Once the absence of live runs and safe release are established,
    continue the same bare launch with a fresh lifetime and window. An exact
    attach to the retired lifetime reports that it ended, rather than redirecting
-   to a different window. Damaged, unsafe or uncertain records still refuse
-   rather than treating uncertainty as absence. If release
-   is blocked, report the path of the retained generation and blocking residue.
+   to a different window. A safely readable corrupt checkpoint of the matching
+   build is archived without replaying its contents. Unsafe or uncertain
+   records, unknown versions or required sections, build mismatches and invalid
+   private identities still refuse rather than treating uncertainty as absence.
+   If release is blocked, report the path of the retained generation and
+   blocking residue.
 7. A sibling natural exit prunes its own live target but preserves recovered
    stopped siblings. The **last live exit still ends the local window under
    C8**; no placeholder-only window or persistence-retry owner remains.
@@ -446,8 +452,12 @@ as part of normal cleanup. An unexpected lock or validation error is not
 proof of release. An unlocked valid record does not otherwise block reuse.
 
 Under the lifecycle lock, finish stopping the processes, close the writer to
-new work and drain its completions. Unlink `recovery.checkpoint` (already
-absent is acceptable) and sync the generation directory. If either operation
+new work, drain its completions and wait for the writer to exit. A pending
+mutation reports a completed save's actual result if received; otherwise
+it reports uncertain durability, not a definite failure. An admitted Stop
+supersedes a saved Start intent before any new terminal is spawned.
+Unlink `recovery.checkpoint` (already absent is acceptable) and sync the
+generation directory. If either operation
 fails, keep `identity` through supervisor exit. The exit cleanup may remove
 dead sockets but must preserve this evidence while the reservation is live.
 After the clear and sync succeed, the stopping supervisor checks all entries

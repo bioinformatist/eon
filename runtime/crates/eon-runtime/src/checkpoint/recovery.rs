@@ -223,6 +223,7 @@ enum Work {
 
 /// One serial publisher with bounded requests and completions.
 pub(crate) struct Worker {
+    thread: Option<thread::JoinHandle<()>>,
     sender: Option<SyncSender<Work>>,
     receiver: Receiver<Completion>,
     cancelled: Arc<AtomicBool>,
@@ -274,7 +275,7 @@ impl Worker {
         let (results, receiver) = mpsc::sync_channel(MAX_PENDING);
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("eon-recovery-checkpoint".into())
             .spawn(move || {
                 while let Ok(work) = operations.recv() {
@@ -339,6 +340,7 @@ impl Worker {
             })
             .map_err(|error| Error::Io(format!("cannot start checkpoint worker: {error}")))?;
         Ok(Self {
+            thread: Some(thread),
             sender: Some(sender),
             receiver,
             cancelled,
@@ -422,6 +424,13 @@ impl Worker {
     /// Draining completions acknowledges that no further rename can occur.
     pub(crate) fn is_fenced(&self) -> bool {
         self.sender.is_none() && self.pending == 0
+    }
+
+    pub(crate) fn join(mut self) {
+        debug_assert!(self.is_fenced());
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -546,7 +555,10 @@ impl Source {
             .and_then(Option::as_ref)
             .map(|(bytes, _)| super::Header::decode(&mut super::Decoder::new(bytes)));
         if let Some(Err(e @ super::Error::UnsupportedVersion(_))) = &observed {
-            return Err(format!("checkpoint-unavailable: {}: {e}", file.display()));
+            return Err(format!(
+                "checkpoint-unavailable: {}: {e}; move the checkpoint aside before retrying Start if you intend to discard its saved layout",
+                file.display()
+            ));
         }
         let recorded = observed.and_then(Result::ok);
         if header.active_build != reader
@@ -577,7 +589,12 @@ impl Source {
                     Err(
                         e @ (super::Error::UnknownRequiredSection(_)
                         | super::Error::UnsupportedVersion(_)),
-                    ) => return Err(format!("checkpoint-unavailable: {}: {e}", file.display())),
+                    ) => {
+                        return Err(format!(
+                            "checkpoint-unavailable: {}: {e}; move the checkpoint aside before retrying Start if you intend to discard its saved layout",
+                            file.display()
+                        ));
+                    }
                     Err(e) => source.damage = Some(Damage::Invalid(e.to_string())),
                 }
             }
@@ -602,11 +619,11 @@ impl Source {
     }
 
     /// No terminal survived: move the original into the archive so the lifetime can be released.
-    pub(crate) fn retire(&self, runtime: &Path) -> Result<(), String> {
+    pub(crate) fn retire(&self, runtime: &Path) -> Result<Option<PathBuf>, String> {
         let directory = private_file::Directory::open(runtime)?;
         private_file::revalidate_directory(runtime, self.parent)?;
         private_file::settle_temp(&directory, &runtime.join(".recovery.checkpoint.tmp"))?;
-        self.archive(runtime, false, &mut None).map(|_| ())
+        self.archive(runtime, false, &mut None)
     }
 
     /// A valid layout stays at its canonical name until its replacement is ready.

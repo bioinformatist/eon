@@ -667,7 +667,14 @@ fn serve_while_publishing(rollback: bool) {
             terminals: vec!["terminal-1".into(), "terminal-2".into()]
         }
     );
-    let _ = rename.join().unwrap();
+    let rename_reply = rename.join().unwrap().unwrap();
+    assert!(
+        matches!(rename_reply, Workspace(Response::Failure(ref f))
+        if f.code == "checkpoint-failed" && f.checkpoint.as_ref().is_some_and(
+            |effect| effect.durability == eon_workspace_protocol::v53::Durability::Uncertain
+        )),
+        "{rename_reply:?}"
+    );
     fixture.wait();
     assert!(!fixture.path("recovery.checkpoint").exists());
 }

@@ -1471,7 +1471,6 @@ impl<'a> GenerationCleanup<'a> {
             )
             .is_ok_and(|(runs, pending)| runs.is_empty() && pending == 0)
         {
-            pump.fence_checkpoint();
             self.complete_stop(control, update);
         }
     }
@@ -1610,14 +1609,16 @@ fn supervise(
         let source = loaded
             .as_ref()
             .expect("retained workspace identity has a recovery source");
-        if let Some(damage) = &source.damage {
+        if let Some(damage) = &source.damage
+            && !matches!(damage, crate::checkpoint::recovery::Damage::Invalid(_))
+        {
             return Err(format!(
-                "{detail}; {} retained: {}",
-                runtime.display(),
+                "{detail}; {} retained: {}; move the checkpoint aside before retrying Start if it cannot be made safe",
+                runtime.join("recovery.checkpoint").display(),
                 damage.detail()
             ));
         }
-        if lifecycle_created && source.checkpoint.is_none() {
+        if lifecycle_created && source.checkpoint.is_none() && source.damage.is_none() {
             // A provisioned identity with its first-ever lifecycle lock is
             // not a retired supervisor. A completed Stop necessarily had
             // that lock already, even when its CLI died before cleanup.
@@ -1625,7 +1626,18 @@ fn supervise(
         } else {
             Snapshots::retire(runtime)
                 .and_then(|()| source.retire(runtime))
-                .and_then(|()| cleanup_metadata(runtime))
+                .and_then(|archive| {
+                    if let Some(path) = archive
+                        && let Some(crate::checkpoint::recovery::Damage::Invalid(reason)) =
+                            &source.damage
+                    {
+                        log.note(&format!(
+                            "preserved corrupt checkpoint {}: {reason}",
+                            path.display()
+                        ));
+                    }
+                    cleanup_metadata(runtime)
+                })
                 .map_err(|error| format!("{detail}; {} retained: {error}", runtime.display()))?;
             return Ok(None);
         }
@@ -1741,7 +1753,8 @@ fn supervise(
     } else {
         None
     };
-    if let (Some(operation), Some(worker)) = (initial_registration, &mut registry_worker)
+    if !start_pump.checkpoint_stop_requested()
+        && let (Some(operation), Some(worker)) = (initial_registration, &mut registry_worker)
         && let Err(error) = worker.submit(operation)
     {
         registry_setup_error = Some(error);
@@ -1782,6 +1795,7 @@ fn supervise(
             &starting,
         )?;
         let Some(registration) = registration else {
+            start_pump.fence_checkpoint();
             metadata_cleanup.complete_stop(&control_listener, update_listener.as_ref());
             ShutdownReply::finish(
                 (start_pump, update_listener, control_listener),
@@ -1835,7 +1849,9 @@ fn supervise(
     let looking = Instant::now();
     managed_environment::settle_session_path(&inputs.managed);
     let admission = PRESENTATION_ADMISSION_TIMEOUT.saturating_sub(looking.elapsed());
-    let admitted = {
+    let admitted = if start_pump.checkpoint_stop_requested() {
+        None
+    } else {
         let snapshot = if mode == LaunchMode::Workspace {
             let workspaces = if let Some(set) = &restored {
                 set.clone()
@@ -1886,15 +1902,17 @@ fn supervise(
         };
         // Every run already here was recovered. If Venus cannot start, dropping
         // the leases leaves those runs available to the next supervisor.
-        PresentationProcess::start(
-            initial_venus(),
-            true,
-            snapshot,
-            admission,
-            &mut sessions,
-            log,
+        Some(
+            PresentationProcess::start(
+                initial_venus(),
+                true,
+                snapshot,
+                admission,
+                &mut sessions,
+                log,
+            )
+            .map_err(&startup_error)?,
         )
-        .map_err(&startup_error)?
     };
     let mut initial_child = if sessions.is_empty() {
         InitialPane::pending(child.to_vec())
@@ -1969,7 +1987,10 @@ fn supervise(
                             &mut editor_sockets,
                             operation,
                             PairStart::Fresh(startup_animation),
-                            admitted.name,
+                            admitted
+                                .as_ref()
+                                .expect("fresh start has a presentation")
+                                .name,
                             None,
                         )
                     },
@@ -2006,7 +2027,8 @@ fn supervise(
         Err(error) => {
             let error = boot_failure.unwrap_or(error);
             failed_starts.reap(log);
-            if !failed_starts.running() {
+            if !failed_starts.running() && !start_pump.checkpoint_stop_requested() {
+                start_pump.fence_checkpoint();
                 if !recovering && sessions.is_empty() {
                     metadata_cleanup.complete_startup_rollback(
                         &mut start_pump,
@@ -2021,8 +2043,9 @@ fn supervise(
             (None, true)
         }
     };
-    let registration_pending =
-        (list_saved && registry_worker.is_some()).then_some(RegistryPending::List);
+    let stop_requested = start_pump.checkpoint_stop_requested();
+    let registration_pending = (!stop_requested && list_saved && registry_worker.is_some())
+        .then_some(RegistryPending::List);
     let mut state = SupervisorState::assemble(
         Carried {
             registry_worker,
@@ -2040,8 +2063,12 @@ fn supervise(
             failed_starts,
             start_pump,
             initial_child,
-            initial_status: (startup_failed || checkpoint_failed).then_some(1),
-            stopping: startup_failed.then_some(StopReason::BootstrapFailure),
+            initial_status: (!stop_requested && (startup_failed || checkpoint_failed)).then_some(1),
+            stopping: if stop_requested {
+                Some(StopReason::StopRequired)
+            } else {
+                startup_failed.then_some(StopReason::BootstrapFailure)
+            },
             attention,
             scrollback,
             editor_sockets,
@@ -2052,7 +2079,7 @@ fn supervise(
         inputs,
         false,
     );
-    state.venus = (!startup_failed).then_some(admitted);
+    state.venus = if startup_failed { None } else { admitted };
     // Terminals started after an admitted Venus spawned.
     state.name_presentation(true, None);
     if recovering && let Some(dir) = directory {
@@ -2296,6 +2323,7 @@ fn service(
         state.stopping.get_or_insert(StopReason::StopRequired);
         thread::sleep(Duration::from_millis(25));
     };
+    state.start_pump.fence_checkpoint();
     // Held clients read EOF with the listener, before shutdown replies, edits, preflight, Venus and notices close.
     state.start_pump = StartPump::default();
     let ControlListener(listener, pending) = control_listener;
@@ -2784,6 +2812,12 @@ enum RegistryPending {
 }
 
 impl SupervisorState {
+    fn mark_checkpoint_stop(&mut self) {
+        if self.start_pump.checkpoint_stop_requested() {
+            self.stopping = Some(StopReason::StopRequired);
+        }
+    }
+
     fn may_exit(&mut self) -> bool {
         self.terminals_finished() && self.stopping != Some(StopReason::StopRequired)
     }
@@ -2970,10 +3004,14 @@ impl SupervisorState {
                 if let Some(workspaces) = &mut self.workspaces {
                     workspaces.release_registration(&request.id);
                 }
-                let reply = match result.map(|mut records| records.pop()) {
+                let result = result.map(|mut records| records.pop());
+                // A completion is a turn of its own. Reconciliation can
+                // admit Stop while saving an observed terminal exit.
+                if self.stopping.is_none() && matches!(result, Ok(Some(_))) {
+                    reconcile(self, inputs, config);
+                }
+                let reply = match result {
                     Ok(Some(registration)) if self.stopping.is_none() => {
-                        // A completion is a turn of its own.
-                        reconcile(self, inputs, config);
                         let capture = capture_reads(self, inputs, Some(generation));
                         self.start_pump.arm(capture);
                         let reply = structural::dispatch(
@@ -5273,10 +5311,28 @@ fn dispatch_expected(
     if let Err(error) = state.confirm_before_change(inputs, config, &request, required.effects) {
         return Dispatched::Reply(refused(&request.action, error), false);
     }
+    if state.start_pump.checkpoint_stop_requested() {
+        return Dispatched::Reply(
+            refused(
+                &request.action,
+                failure("stop-incomplete", "window is stopping"),
+            ),
+            false,
+        );
+    }
     if required.effects.contains(admission::Effect::Run)
         && let Err(error) = state.repair_before_start(inputs, config)
     {
         return Dispatched::Reply(refused(&request.action, error), false);
+    }
+    if state.start_pump.checkpoint_stop_requested() {
+        return Dispatched::Reply(
+            refused(
+                &request.action,
+                failure("stop-incomplete", "window is stopping"),
+            ),
+            false,
+        );
     }
     // Check again after publication waits, which can serve independent
     // navigation before the ordinary request takes its effect.

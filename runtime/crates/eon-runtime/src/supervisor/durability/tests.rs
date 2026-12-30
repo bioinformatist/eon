@@ -133,6 +133,155 @@ fn header(root: &std::path::Path) -> Header {
 }
 
 #[test]
+fn focus_removing_a_stopped_popup_waits_for_its_own_publication() {
+    use crate::{
+        checkpoint::{Popup, RunKind},
+        control::{ControlListener, ControlResponse, send_action_from_until},
+        supervisor::{dispatch, dispatch_control_request, tests::leased_window},
+    };
+    use eon_workspace_protocol::v53::{
+        Action, Request, Response, WorkspaceAction, decode_response, encode_request,
+    };
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+    };
+
+    let root = TempDir::private();
+    let runtime = crate::generation::generation_directory(&root, LIFE);
+    prepare_runtime(&runtime).unwrap();
+    let (mut state, _lease, pane) = leased_window(&runtime);
+    let mut saved = state
+        .workspaces
+        .as_ref()
+        .unwrap()
+        .recovery_core(1, &|id| live_run(&state.sessions, id))
+        .unwrap();
+    saved.terminal_id_high_water = 2;
+    let tab = &mut saved.sessions[0].tabs[0];
+    tab.popups.push(Popup {
+        id: "u1".into(),
+        entry: "agent".into(),
+        label: "Agent".into(),
+        launch_directory: root.as_os_str().as_encoded_bytes().to_vec(),
+        run: Run {
+            kind: RunKind::Confirmed,
+            terminal_id: "terminal-2".into(),
+            run_id: "old-run".into(),
+        },
+    });
+    tab.selected_popup = Some("u1".into());
+    state.workspaces = Some(
+        WorkspaceSet::restore_crashed(
+            &saved,
+            &state.sessions,
+            IdAllocator::new(runtime.clone(), 1).unwrap(),
+            None,
+            None,
+            &root,
+            crate::workspace::tests::catalog(),
+        )
+        .unwrap()
+        .0,
+    );
+    let socket = runtime.join("eon.sock");
+    let control = ControlListener::bind(&socket).unwrap();
+    state.start_pump = control.start_pump(state.log.clone());
+    let header = header(&root);
+    let (pause, paused) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let timeout = Duration::from_secs(10);
+    let mut saves = 0;
+    state.start_pump.durability.worker = Some(
+        Worker::start_with(header.clone(), move |stage| {
+            if stage == Stage::Rename {
+                saves += 1;
+                if saves == 2 {
+                    pause.send(()).unwrap();
+                    released.recv_timeout(timeout).unwrap();
+                }
+            }
+            Ok(())
+        })
+        .unwrap(),
+    );
+    state.start_pump.durability.header = Some(header.clone());
+    let inputs = crate::fixtures::inputs();
+    state
+        .publish_topology(&inputs, Some(&root), false, None)
+        .unwrap();
+    let disk = || {
+        Checkpoint::decode(
+            &fs::read(runtime.join("recovery.checkpoint")).unwrap(),
+            &header,
+            &[],
+        )
+        .unwrap()
+        .core
+    };
+    assert_eq!(disk().sessions[0].tabs[0].popups.len(), 1);
+    let focus = Request {
+        id: "focus-stopped-popup".into(),
+        caller: None,
+        action: Action::Workspace(WorkspaceAction::FocusId(pane.clone())),
+    };
+    let rename = Request {
+        id: "rename-during-focus".into(),
+        caller: None,
+        action: Action::RenamePane {
+            pane,
+            name: Some("saved".into()),
+            tag: None,
+        },
+    };
+    let (mut stream, inspection) = thread::scope(|scope| {
+        let observer = scope.spawn(move || {
+            paused.recv_timeout(timeout).unwrap();
+            let mut stream = UnixStream::connect(&socket).unwrap();
+            stream.write_all(&encode_request(&focus).unwrap()).unwrap();
+            let inspection = send_action_from_until(
+                &socket,
+                None,
+                Action::Workspace(WorkspaceAction::Inspect),
+                Instant::now() + timeout,
+            );
+            release.send(()).unwrap();
+            (stream, inspection.unwrap())
+        });
+        let reply = dispatch_control_request(rename, &mut state, &inputs, &root, &runtime, LIFE).0;
+        assert!(
+            matches!(reply, ControlResponse::Workspace(Response::Snapshot(_))),
+            "{reply:?}"
+        );
+        observer.join().unwrap()
+    });
+    let ControlResponse::Workspace(Response::Snapshot(inspection)) = inspection else {
+        panic!("{inspection:?}")
+    };
+    assert_eq!(
+        inspection.tabs[0].popups.len(),
+        1,
+        "focus removed a popup before its own save"
+    );
+    assert_eq!(disk().sessions[0].tabs[0].popups.len(), 1);
+    let deferred = state
+        .start_pump
+        .next_held()
+        .expect("focus should await publication");
+    control.serve_client(deferred, |incoming, peer| {
+        dispatch(incoming, &mut state, &inputs, &root, &runtime, LIFE, peer)
+    });
+    stream.set_read_timeout(Some(timeout)).unwrap();
+    let mut reply = vec![];
+    stream.read_to_end(&mut reply).unwrap();
+    let Response::Snapshot(snapshot) = decode_response(&reply).unwrap() else {
+        panic!("focus did not return a snapshot");
+    };
+    assert!(snapshot.tabs[0].popups.is_empty());
+    assert!(disk().sessions[0].tabs[0].popups.is_empty());
+}
+
+#[test]
 fn saturated_terminal_send_has_no_effect_during_checkpoint_publication() {
     use crate::control::{ControlListener, ControlResponse, send_action_from_until};
     use crate::supervisor::tests::{lease_untouched, leased_window};
@@ -263,6 +412,146 @@ fn a_stop_received_during_start_pump_publication_precedes_queued_changes() {
     assert!(cancelled);
     assert!(matches!(first, Some(Incoming::Stop(ref generation)) if generation == LIFE));
     assert!(matches!(next, Some(Incoming::Request(ref request)) if request.id == "new-tab"));
+}
+
+#[test]
+fn stop_keeps_a_checkpoint_result_already_delivered_by_the_worker() {
+    let root = TempDir::private();
+    let runtime = crate::generation::generation_directory(&root, LIFE);
+    prepare_runtime(&runtime).unwrap();
+    let header = header(&root);
+    let (pause, paused) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let (worker_lifetime, terminated) = mpsc::channel::<()>();
+    let mut pump = StartPump::default();
+    let timeout = Duration::from_secs(5);
+    pump.durability.worker = Some(
+        Worker::start_with(header.clone(), move |stage| {
+            // The sender drops only when the worker has sent its completion and exited.
+            let _ = &worker_lifetime;
+            if stage == Stage::DirectorySync {
+                pause.send(()).unwrap();
+                released.recv_timeout(timeout).unwrap();
+            }
+            Ok(())
+        })
+        .unwrap(),
+    );
+    pump.durability.header = Some(header.clone());
+    let mut core = Core {
+        revision: 1,
+        terminal_id_high_water: 0,
+        shown_session: None,
+        sessions: vec![],
+    };
+    pump.begin_checkpoint(&mut core, None).unwrap();
+    paused.recv_timeout(timeout).unwrap();
+    assert!(pump.observe_stop_while_writing(LIFE));
+    release.send(()).unwrap();
+    assert_eq!(
+        terminated.recv_timeout(timeout),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+    assert_eq!(pump.poll_checkpoint_completion(&core), Some(Ok(())));
+    assert_eq!(pump.committed_checkpoint().unwrap().core, core);
+    assert_eq!(
+        Checkpoint::decode(
+            &fs::read(runtime.join("recovery.checkpoint")).unwrap(),
+            &header,
+            &[]
+        )
+        .unwrap()
+        .core,
+        core
+    );
+    pump.fence_checkpoint();
+}
+
+#[test]
+fn stop_during_the_first_save_replies_and_fences_before_cleanup() {
+    use crate::test_support::{ChildGuard, wait_for};
+    use eon_workspace_protocol::stop;
+    use std::{
+        env,
+        io::{Read, Write},
+        os::unix::net::{UnixListener, UnixStream},
+        process::Command,
+    };
+    let root = TempDir::private();
+    sessions::tests::script(&root.join("venus"), super::super::tests::ADMITTED_VENUS);
+    sessions::tests::script(
+        &root.join("orbit-wrapper"),
+        &format!(
+            "#!/bin/sh\necho start >> '{}'\nexec \"$ORBIT_BIN\" \"$@\"\n",
+            root.join("starts").display(),
+        ),
+    );
+    fs::write(
+        root.join("config.toml"),
+        "[terminal]\nfont_fallbacks = []\n[anima]\nenabled = false\n",
+    )
+    .unwrap();
+    let gate = UnixListener::bind(root.join("worker.sock")).unwrap();
+    gate.set_nonblocking(true).unwrap();
+    let child = Command::new(env::current_exe().unwrap())
+        .args(["--exact", "supervisor::durability::tests::crash_across_start_publication_never_replays_a_missing_or_live_run", "--nocapture"])
+        .env("EON_TEST_START_REPLACEMENT", &root)
+        .env("EON_TEST_HOSTLESS", &root)
+        .env("EON_TEST_STOP_WRITER_GATE", root.join("worker.sock"))
+        .env("EON_RUNTIME_DIR", &root)
+        .env_remove("EON_WINDOW_RUNTIME_DIR")
+        .env("EON_CONFIG_HOME", &root)
+        .env("HOME", &root)
+        .env("XDG_STATE_HOME", root.join("state"))
+        .current_dir(&root)
+        .spawn().unwrap();
+    let mut child = ChildGuard::new(child);
+    let timeout = Duration::from_secs(10);
+    let mut held = wait_for("first save after rename", timeout, || {
+        gate.accept().ok().map(|(stream, _)| stream)
+    });
+    let (generation, runtime) = fs::read_dir(root.join("generations"))
+        .unwrap()
+        .flatten()
+        .find_map(|entry| {
+            let path = entry.path();
+            path.join("recovery.checkpoint")
+                .exists()
+                .then(|| (entry.file_name().into_string().unwrap(), path))
+        })
+        .unwrap();
+    let mut stop = UnixStream::connect(runtime.join("eon.sock")).unwrap();
+    stop.write_all(&stop::encode_request(&generation).unwrap())
+        .unwrap();
+    stop.set_read_timeout(Some(timeout)).unwrap();
+    // The pump answers malformed requests while the writer is held. A
+    // following connection proves that it has already received the Stop.
+    let mut monitor = UnixStream::connect(runtime.join("eon.sock")).unwrap();
+    monitor.set_read_timeout(Some(timeout)).unwrap();
+    monitor
+        .write_all(&[0xff; eon_workspace_protocol::v53::HEADER_BYTES])
+        .unwrap();
+    let mut barrier = Vec::new();
+    monitor.read_to_end(&mut barrier).unwrap();
+    assert!(
+        !barrier.is_empty(),
+        "the pump ended before fencing its writer"
+    );
+    // The canonical file must remain available until the held writer completes.
+    assert!(runtime.join("recovery.checkpoint").is_file());
+    held.write_all(&[1]).unwrap();
+    let mut reply = Vec::new();
+    stop.read_to_end(&mut reply).unwrap();
+    assert!(
+        matches!(stop::decode_reply(&reply).unwrap(), stop::Reply::Stopped { terminals, .. } if terminals.is_empty())
+    );
+    assert!(child.wait().unwrap().success());
+    assert_eq!(
+        fs::read_to_string(root.join("replacement-result")).unwrap(),
+        "exit 0"
+    );
+    assert!(!runtime.join("recovery.checkpoint").exists());
+    assert!(!root.join("starts").exists());
 }
 
 fn launch_initial_pane(
@@ -483,6 +772,10 @@ fn uncertain_initial_confirmation_keeps_the_ready_run_and_reports_registration()
     assert_eq!(fs::read(raced_backup).unwrap(), entrant);
     let saved = Checkpoint::decode(&fs::read(&canonical).unwrap(), &header(&root), &[]).unwrap();
     assert_eq!(saved.sections, crate::checkpoint::tests::fixture().sections);
+    // Stop after a successful Start confirmation must not force a redundant
+    // publication of the exact core already saved by that confirmation.
+    state.start_pump.durability.stopping = true;
+    assert!(state.next_topology_checkpoint(false).unwrap().is_none());
     sessions::stop_managed_sessions(&mut state.sessions, Duration::from_secs(5)).unwrap();
 }
 
@@ -534,6 +827,7 @@ fn crash_across_start_publication_never_replays_a_missing_or_live_run() {
     }
     for cut in [
         "before-intent",
+        "damaged",
         "before-record",
         "empty-record",
         "after-ready",
@@ -555,7 +849,14 @@ fn crash_across_start_publication_never_replays_a_missing_or_live_run() {
         let status = Command::new(&image)
             .args(["--exact", TEST])
             .env("EON_TEST_START_CUT_ROOT", &root)
-            .env(CUT, cut)
+            .env(
+                CUT,
+                if cut == "damaged" {
+                    "before-intent"
+                } else {
+                    cut
+                },
+            )
             .status()
             .unwrap();
         assert_eq!(status.signal(), Some(9), "{cut}");
@@ -576,8 +877,8 @@ fn crash_across_start_publication_never_replays_a_missing_or_live_run() {
                 }
             );
         }
-        assert_eq!(slot.is_none(), cut == "before-intent");
-        if cut == "before-intent" {
+        assert_eq!(slot.is_none(), matches!(cut, "before-intent" | "damaged"));
+        if matches!(cut, "before-intent" | "damaged") {
             assert!(runtime.join(".recovery.checkpoint.tmp").is_file());
         }
         assert_eq!(
@@ -597,7 +898,10 @@ fn crash_across_start_publication_never_replays_a_missing_or_live_run() {
             "[terminal]\nfont_fallbacks = []\n[anima]\nenabled = false\n[shell]\ncommand = [\"sh\", \"-c\", \"exec sleep 60\"]\n",
         )
         .unwrap();
-        let fresh = matches!(cut, "before-intent" | "before-record");
+        if cut == "damaged" {
+            crate::private_file::publish(&runtime.join("recovery.checkpoint"), b"invalid").unwrap();
+        }
+        let fresh = matches!(cut, "before-intent" | "before-record" | "damaged");
         let mut command = Command::new(&image);
         if fresh {
             command.env("EON_TEST_HOSTLESS", &root);
@@ -645,6 +949,20 @@ fn crash_across_start_publication_never_replays_a_missing_or_live_run() {
             assert!(snapshot.recovery.is_none());
             assert!(!runtime.join("identity").exists());
             assert!(!runtime.join("recovery.checkpoint").exists());
+            if cut == "damaged" {
+                let entries = fs::read_dir(&runtime)
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert_eq!(entries.len(), 1);
+                assert!(
+                    entries[0]
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("recovery.checkpoint.preserved.")
+                );
+                assert_eq!(fs::read(entries[0].path()).unwrap(), b"invalid");
+            }
             assert!(matches!(
                 control::send_stop_on(UnixStream::connect(sock).unwrap(), &generation).unwrap(),
                 eon_workspace_protocol::stop::Reply::Stopped { .. }
@@ -678,7 +996,7 @@ fn crash_across_start_publication_never_replays_a_missing_or_live_run() {
         assert!(child.wait().unwrap().success());
         let expected = if live || fresh { "exit 0" } else { "record" };
         assert!(result.contains(expected), "{cut}: {result}");
-        if matches!(cut, "before-intent" | "before-record") {
+        if fresh {
             assert!(!result.contains("retained"), "{cut}: {result}");
             assert_eq!(
                 crate::generation::NamespaceLock::acquire(
@@ -699,10 +1017,18 @@ fn crash_across_start_publication_never_replays_a_missing_or_live_run() {
 }
 
 #[test]
-fn hostless_recovery_refuses_damaged_checkpoint_and_never_redirects_exact_attach() {
+fn hostless_recovery_refuses_unsafe_checkpoint_and_never_redirects_exact_attach() {
     use std::{env, process::Command};
     const TEST: &str = "supervisor::durability::tests::crash_across_start_publication_never_replays_a_missing_or_live_run";
-    for case in ["damaged", "unsafe", "exact"] {
+    for case in [
+        "damaged-exact",
+        "unsafe",
+        "exact",
+        "version",
+        "required",
+        "build",
+        "identity",
+    ] {
         let root = TempDir::private();
         let runtime = crate::generation::generation_directory(&root, LIFE);
         prepare_runtime(&runtime).unwrap();
@@ -717,8 +1043,34 @@ fn hostless_recovery_refuses_damaged_checkpoint_and_never_redirects_exact_attach
             .unwrap(),
         );
         let canonical = runtime.join("recovery.checkpoint");
-        if case == "damaged" {
-            crate::private_file::publish(&canonical, b"invalid").unwrap();
+        let mut saved = crate::checkpoint::tests::fixture();
+        saved.header = header;
+        let bytes = match case {
+            "damaged-exact" => Some(b"invalid".to_vec()),
+            "version" => {
+                let mut bytes = saved.encode().unwrap();
+                bytes[4] = 2;
+                Some(bytes)
+            }
+            "required" => {
+                saved.sections.push(crate::checkpoint::Section {
+                    name: "future-required".into(),
+                    required: true,
+                    payload: vec![],
+                });
+                Some(saved.encode().unwrap())
+            }
+            "build" => {
+                saved.header.active_build = "g1-44444444444444444444444444444444".into();
+                Some(saved.encode().unwrap())
+            }
+            _ => None,
+        };
+        if let Some(bytes) = &bytes {
+            crate::private_file::publish(&canonical, bytes).unwrap();
+        }
+        if case == "identity" {
+            crate::private_file::publish(&runtime.join("identity"), b"invalid").unwrap();
         }
         if case == "unsafe" {
             std::os::unix::fs::symlink(root.join("elsewhere"), &canonical).unwrap();
@@ -733,23 +1085,62 @@ fn hostless_recovery_refuses_damaged_checkpoint_and_never_redirects_exact_attach
             .env("HOME", &root)
             .env("XDG_STATE_HOME", root.join("state"))
             .current_dir(&root);
-        if case == "exact" {
+        if matches!(case, "exact" | "damaged-exact") {
             child.env("EON_TEST_EXACT_LIFETIME", "1");
         }
         let result = child.output().unwrap();
         assert!(result.status.success(), "{result:?}");
         let result = fs::read_to_string(root.join("replacement-result")).unwrap();
-        assert!(result.contains("no live recovery"), "{case}: {result}");
-        if case == "exact" {
-            assert!(result.contains("named lifetime has ended"), "{result}");
-            assert!(!runtime.exists());
-        } else {
-            assert!(result.contains("retained"), "{case}: {result}");
-            assert!(runtime.join("identity").exists());
-            if case == "damaged" {
-                assert_eq!(fs::read(&canonical).unwrap(), b"invalid");
-            } else {
-                assert_eq!(fs::read_link(&canonical).unwrap(), root.join("elsewhere"));
+        match case {
+            "exact" => {
+                assert!(result.contains("named lifetime has ended"), "{result}");
+                assert!(!runtime.exists());
+            }
+            "damaged-exact" => {
+                assert!(result.contains("named lifetime has ended"), "{result}");
+                assert!(!runtime.join("identity").exists());
+                assert!(!canonical.exists());
+                let entries = fs::read_dir(&runtime)
+                    .unwrap()
+                    .collect::<Result<Vec<_>, _>>()
+                    .unwrap();
+                assert_eq!(entries.len(), 1);
+                assert!(
+                    entries[0]
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with("recovery.checkpoint.preserved.")
+                );
+                assert_eq!(fs::read(entries[0].path()).unwrap(), b"invalid");
+            }
+            _ => {
+                assert!(runtime.join("identity").exists());
+                let path = if case == "identity" {
+                    runtime.join("identity")
+                } else {
+                    canonical.clone()
+                };
+                assert!(result.contains(path.to_str().unwrap()), "{case}: {result}");
+                assert!(result.contains("move"), "{case}: {result}");
+                match case {
+                    "unsafe" => {
+                        assert!(result.contains("unsafe checkpoint"), "{result}");
+                        assert_eq!(fs::read_link(&canonical).unwrap(), root.join("elsewhere"));
+                    }
+                    "identity" => {
+                        assert!(result.contains("invalid private identity"), "{result}");
+                        assert_eq!(fs::read(runtime.join("identity")).unwrap(), b"invalid");
+                    }
+                    _ => {
+                        let code = if case == "build" {
+                            "checkpoint-build-mismatch"
+                        } else {
+                            "checkpoint-unavailable"
+                        };
+                        assert!(result.contains(code), "{case}: {result}");
+                        assert_eq!(fs::read(&canonical).unwrap(), bytes.unwrap());
+                    }
+                }
             }
         }
         assert!(

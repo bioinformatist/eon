@@ -477,6 +477,40 @@ mod tests {
         assert_eq!(saved.pinned_name.as_deref(), Some("first"));
         assert_eq!(saved.tag.as_deref(), Some("work"));
 
+        let canonical = runtime.join("recovery.checkpoint");
+        let backup = runtime.join("rename-before-failure");
+        fs::rename(&canonical, &backup).unwrap();
+        fs::create_dir(&canonical).unwrap();
+        let reply = rename("refused-rename", "refused", &mut state);
+        assert!(
+            matches!(reply, ControlResponse::Workspace(Response::Failure(ref f))
+            if f.code == "checkpoint-unavailable" && f.checkpoint.is_none())
+        );
+        fs::remove_dir(&canonical).unwrap();
+        fs::rename(&backup, &canonical).unwrap();
+        let reply = rename("good-rename", "updated", &mut state);
+        assert!(matches!(
+            reply,
+            ControlResponse::Workspace(Response::Snapshot(_))
+        ));
+        assert_eq!(
+            disk().sessions[0].tabs[0].columns[0].panes[0]
+                .pinned_name
+                .as_deref(),
+            Some("updated")
+        );
+        assert!(
+            state
+                .workspace_snapshot_in(None)
+                .unwrap()
+                .checkpoint_failure
+                .is_none()
+        );
+        assert!(matches!(
+            rename("restore-pin", "first", &mut state),
+            ControlResponse::Workspace(Response::Snapshot(_))
+        ));
+
         let members = state.workspaces.as_mut().unwrap();
         let registry = members.registry().clone();
         let other = registry.create(Some("second")).unwrap();

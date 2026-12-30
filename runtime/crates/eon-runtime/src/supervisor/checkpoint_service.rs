@@ -218,6 +218,7 @@ impl SupervisorState {
         let generation = self.component_generation.clone();
         loop {
             if let Some(done) = self.start_pump.poll_checkpoint_completion(core) {
+                self.mark_checkpoint_stop();
                 return done;
             }
             let Some(client) = self.start_pump.publication_client() else {
@@ -433,20 +434,31 @@ fn is_navigation(action: &Action) -> bool {
     )
 }
 
-/// Moving focus in a column can expand a different pane; that must await its
-/// own durable commit. A preview cannot prepare, launch, stop or reveal a process.
+/// Focus can expand a different pane or dismiss a stopped popup; either must
+/// await its own durable commit. A preview cannot prepare, launch, stop or reveal a process.
 fn preview_selection(
     set: &WorkspaceSet,
     attention: Option<&Attention>,
     request: &Request,
     caller: Option<&str>,
 ) -> Option<WorkspaceSet> {
-    let expanded = |set: &WorkspaceSet| {
+    let topology = |set: &WorkspaceSet| {
         set.snapshots()
             .into_iter()
             .flat_map(|s| s.tabs)
-            .flat_map(|tab| tab.columns)
-            .map(|column| column.expanded)
+            .map(|tab| {
+                (
+                    tab.id,
+                    tab.columns
+                        .into_iter()
+                        .map(|column| column.expanded)
+                        .collect::<Vec<_>>(),
+                    tab.popups
+                        .into_iter()
+                        .map(|popup| popup.id)
+                        .collect::<Vec<_>>(),
+                )
+            })
             .collect::<Vec<_>>()
     };
     let mut next = set.clone();
@@ -474,7 +486,7 @@ fn preview_selection(
         )
         .ok()?;
     }
-    (expanded(set) == expanded(&next)).then_some(next)
+    (topology(set) == topology(&next)).then_some(next)
 }
 
 #[derive(PartialEq, Eq)]

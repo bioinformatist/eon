@@ -54,11 +54,12 @@ impl Durability {
         if self
             .last_checkpoint_failure
             .as_ref()
-            .and_then(|failure| failure.checkpoint.as_ref())
-            .is_some_and(|effect| {
-                effect.started.is_empty()
-                    && effect.stopped.is_empty()
-                    && effect.registrations.is_empty()
+            .is_some_and(|failure| {
+                failure.checkpoint.as_ref().is_none_or(|effect| {
+                    effect.started.is_empty()
+                        && effect.stopped.is_empty()
+                        && effect.registrations.is_empty()
+                })
             })
         {
             self.last_checkpoint_failure = None;
@@ -208,6 +209,13 @@ impl StartPump {
                 (result, written)
             }
             Some(Ok(None)) if !self.durability.stopping => return None,
+            Some(Ok(None)) => {
+                // Stop owns the lifetime now, but a rename may already have
+                // happened. Fence the worker before retiring storage.
+                return Some(Err(Error::Publish(PublishError::Uncertain(
+                    "Stop interrupted confirmation of checkpoint publication".into(),
+                ))));
+            }
             Some(Err(error)) => (Err(error), None),
             _ => (Err(Error::Closed), None),
         };
@@ -219,11 +227,7 @@ impl StartPump {
             }
             self.durability.published = Published::Durable;
             self.durability.last_checkpoint_failure = None;
-            return Some(if self.durability.stopping {
-                Err(Error::Closed)
-            } else {
-                Ok(())
-            });
+            return Some(Ok(()));
         }
         match &result {
             Err(Error::Publish(PublishError::Uncertain(_))) => {
@@ -260,11 +264,7 @@ impl StartPump {
             }
         }
         self.durability.committed = written;
-        Some(if self.durability.stopping {
-            Err(Error::Closed)
-        } else {
-            result
-        })
+        Some(result)
     }
 
     pub(crate) fn commit_checkpoint(
@@ -300,6 +300,10 @@ impl StartPump {
         }
     }
 
+    pub(super) fn checkpoint_stop_requested(&self) -> bool {
+        self.durability.stopping
+    }
+
     pub(super) fn fence_checkpoint(&mut self) {
         if let Some(mut worker) = self.durability.worker.take() {
             worker.cancel();
@@ -311,7 +315,9 @@ impl StartPump {
                     self.wait(Instant::now() + Duration::from_millis(2));
                 }
             }
+            worker.join();
         }
+        self.durability.waiting = false;
         self.durability.selection = None;
     }
 
@@ -392,7 +398,12 @@ impl StartPump {
         ) {
             proposal.mark_committed();
         }
-        result.map_err(|error| self.start_intent_failed(error))
+        result.map_err(|error| self.start_intent_failed(error))?;
+        if self.durability.stopping {
+            // The intent is saved, but Stop supersedes starting its terminal.
+            return Err("terminal start interrupted by Stop".into());
+        }
+        Ok(())
     }
 
     fn start_intent_failed(&mut self, error: Error) -> String {
@@ -482,7 +493,6 @@ impl SupervisorState {
                 && core == saved.core
                 && self.start_pump.durability.refused.is_none()
                 && !self.start_pump.durability.sync_pending()
-                && !self.start_pump.durability.stopping
             {
                 self.start_pump.durability.selection = None;
                 self.start_pump.durability.settle_selection_failure();
