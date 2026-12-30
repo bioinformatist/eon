@@ -10,11 +10,14 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- `eon agent status`, `eon agent launch` and the help of `eon agent` no longer crash when the program that reads their output closes early, and a launch goes on (eon-py5re).
+- When `eon agent` refuses a launch because the last look at the running agents found no free place or failed, the message and the decision log give that reason (eon-zcrdo).
+- `eon doctor` now warns instead of failing when `updates.nix_entry` names a pinned profile entry for a package other than Eon (`eon-9h55v`).
 - `eon-bench response` now scales its trace limit with the requested samples per case, leaves extra room for the busy writers of `--topology-screen yes`, and reports the limit and completed sample count on overflow (eon-p5iu7).
 - When no frame appears at startup, `eon-bench response` reports the wait time and number of skipped frames (eon-i7cl8).
 - On Linux, NVIDIA driver staging removes unused damaged copies after repair, falls back to Mesa when different libraries need the same filename, and reports a missing cache home when `HOME` is empty and `XDG_CACHE_HOME` is unset (eon-46l7r).
-- On Linux, `eon agent` and an Agent popup with the `auto` command now fail
-  instead of falling back when `agent.toml` is a broken link, or when
+- On Linux, `eon agent` and an Agent popup with the `auto` command now
+  refuse with a clear reason when `agent.toml` is a broken link, or when
   `agent.toml` is absent and the rota fallback is a broken link or
   `ROTA_CONFIG` is set but empty. Standalone `rota`, also on Linux, now reports
   a broken link at its configuration path and refuses an empty `ROTA_CONFIG`
