@@ -446,6 +446,11 @@ pkgs.runCommandCC "eon-managed-command-path-check" { } ''
     || path_failures+=" Bash-XDG"
   (
     export XDG_CONFIG_HOME="$HOME/xdg config" EON_CHECK_INHERIT=1
+    # These read the PATH that ~/.bashrc receives, so the host's /etc/bashrc must not change it.
+    export start="source ${eonPackage}/libexec/eon/shell/eon.bashrc"
+    managed_bash() {
+      EON_CHECK_PATH=$1 PATH=$1 eon-bash --norc -i -c "$start; $2"
+    }
     EON_CHECK_RC='
       incoming=$PATH
       hash -p "$HOME/directory/pin-probe" pin-probe
@@ -453,7 +458,7 @@ pkgs.runCommandCC "eon-managed-command-path-check" { } ''
       [[ $(hash -t pin-probe) == "$HOME/directory/pin-probe" && $(pin-probe) == pinned ]] || exit 1
       [[ $incoming == "$XDG_CONFIG_HOME/carapace/bin:$EON_CHECK_PATH" && $PATH == "$incoming" ]] || exit 1
       export outer=$PATH
-      eon-bash -i -c "[[ \$PATH == \"\$outer\" ]]"' \
+      eon-bash --norc -i -c "$start; [[ \$PATH == \"\$outer\" ]]"' \
       || fail "managed Bash lost a pin or repeated the Carapace directory"
     EON_CHECK_RC='PATH=$HOME/plain:$PATH' managed_bash "$PATH:$tail" '
       [[ $PATH == "$HOME/plain:$XDG_CONFIG_HOME/carapace/bin:$EON_CHECK_PATH" ]]' \

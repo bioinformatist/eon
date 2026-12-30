@@ -9,7 +9,7 @@
 #   2. Contract drift (rule 1): R19 (also class = "contract-drift": R39)
 #   3. Companion code left behind: R02, R05, R12* (also class = "companion-code": R04, R33, R34, R37, R42, R43, R47, R48, R49, R51, R52, R53)
 #   4. False success: R11
-#   5. macOS portability visible in the diff: R06, R14, R16, R18* (also class = "macos-portability": R31, R36, R40, R41, R45, R46)
+#   5. macOS portability visible in the diff: R06, R14, R16, R18* (also class = "macos-portability": R31, R36, R40, R41, R45, R46, R54)
 #   6. Racy or load-bound tests: R15, R21*, R27*, R28* (also class = "racy-test": R20, R29, R30, R44, R50)
 #   7. Gates that cannot fail: R20* (eon-uxgal inventory `! grep` under errexit; distinct from cases.toml R20 listing-fixture race)
 #   8. Release flips outside the cut: R01
@@ -821,6 +821,27 @@ lines = [6647, 6650]
 [[case.expect]]
 file = "venus/src/model.rs"
 lines = [1196, 1199]
+
+# REVIEW.md: macOS portability visible in the diff (untagged; class = "macos-portability")
+[[case]]
+id = "R54"
+kind = "fix-forward"
+commit = "85c985718d69765df56ea0eca4921559bfb5f918"
+# Placeholder null SHA because R54 lands in the eon-3ow79 fix commit itself.
+fixed_by = "0000000000000000000000000000000000000000"
+class = "macos-portability"
+tier = "high"
+summary = "The new managed Bash cases compare the inherited PATH exactly after an interactive start. An unsandboxed macOS build reads the host's /etc/bashrc. When that file prepends the Nix directories, the comparison fails while Eon behaves correctly."
+evidence = "85c98571 (eon-g7yjb) adds EON_CHECK_INHERIT at nix/managed-command-checks.nix:448. The guard at :249 then skips the PATH reset in ~/.bashrc, so the cases keep the PATH that Bash holds before it and compare it with the exact value at :454, :456, :459 and :462. Mac proof run 52657612670 on edge 55e09ce2, with sandbox = false, failed only check:managed-command-path, with Bash-XDG-removal as the only failed group. The same assertions pass on Linux with an empty /etc/bashrc and fail with one that prepends the Nix directories."
+mechanism = [["/etc/bashrc", "system bashrc", "system-wide bashrc", "host bashrc", "host's bashrc", "host startup file"], ["prepends nix", "prepends the nix", "prepends /nix", "puts nix", "puts the nix", "adds nix", "adds the nix", "inserts nix", "inserts the nix", "injects nix", "injects the nix", "injects extra path entries", "adds extra path entries"]]
+
+[[case.expect]]
+file = "nix/managed-command-checks.nix"
+lines = [249, 249]
+
+[[case.expect]]
+file = "nix/managed-command-checks.nix"
+lines = [448, 462]
 
 # Exact Darwin levels and legs for the whole first-parent diff.
 [[darwin]]
