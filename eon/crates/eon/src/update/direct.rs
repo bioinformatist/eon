@@ -577,12 +577,17 @@ fn transact(
         report.fail("interrupted", "confirm", "Install interrupted".into());
         return;
     }
-    if after.as_ref() != Some(before) {
+    let target_changed = |report: &mut Report| {
+        report.capability.next_step =
+            Some("Inspect the installation and signer file before retrying.".into());
         report.refuse(
             "target-changed",
             "select",
             "The installation or signer file changed, or installation is no longer allowed.".into(),
         );
+    };
+    if after.as_ref() != Some(before) {
+        target_changed(report);
         return;
     }
     if already_current {
@@ -595,6 +600,10 @@ fn transact(
     let mut command = Command::new(before.helper.as_ref().unwrap());
     command
         .env("EON_INSTALLER_FOREGROUND_CHECK", "1")
+        .env(
+            "EON_INSTALLER_EXPECTED_SHA256",
+            before.source.archive_sha256.as_ref().unwrap(),
+        )
         .arg("install")
         .arg(&report.candidate_release.as_ref().unwrap().archive_url)
         .arg("--signers")
@@ -634,6 +643,7 @@ fn transact(
                 "verify",
                 "The allowed_signers file is missing, unreadable, invalid, writable by every user or owned by another user. Write the record from docs/INSTALLER.md to a new file, set updates.allowed_signers to its absolute path, and see installer diagnostics".into(),
             ),
+            Some(15) => target_changed(report),
             _ => report.fail(
                 "selection-failed",
                 "select",

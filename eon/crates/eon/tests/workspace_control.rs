@@ -30916,7 +30916,7 @@ fn update_direct_checks_and_installs_only_through_the_owned_payload_helper() {
     executable(
         &installer,
         r#"#!/bin/sh
-printf '%s\n' "$@" > "$EON_UPDATE_ARGS"
+printf '%s\n' "$EON_INSTALLER_EXPECTED_SHA256" "$@" > "$EON_UPDATE_ARGS"
 case "$EON_UPDATE_MODE" in
   select|selected-failure|selected-interrupt|unknown)
     ln -sfn "versions/$EON_UPDATE_HASH" "$EON_UPDATE_PREFIX/current" ;;
@@ -31029,6 +31029,7 @@ esac
         let selected = fs::read_link(prefix.join("current")).unwrap();
         if output.status.code() != Some(4)
             || !stdout(&output).contains("target-changed")
+            || stdout(&output).contains("--install")
             || ran
             || selected != before
         {
@@ -31106,6 +31107,12 @@ esac
     assert_eq!(output.status.code(), Some(4), "{output:?}");
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["error"]["code"], "target-changed");
+    let check_guidance = |report: &serde_json::Value| {
+        let step = report["capability"]["next_step"].as_str().unwrap();
+        assert!(!step.is_empty() && !step.contains("--install"), "{step}");
+        assert_eq!(report["error"]["next_step"], step);
+    };
+    check_guidance(&report);
     assert_eq!(report["selection"]["source"]["archive_sha256"], second_hash);
     assert!(!args_file.exists());
     fs::remove_file(prefix.join("current")).unwrap();
@@ -31118,6 +31125,7 @@ esac
         ("fail-12", 4, Some("operation-busy"), "unchanged"),
         ("fail-13", 1, Some("remote-unavailable"), "unchanged"),
         ("fail-14", 4, Some("trust-unconfigured"), "unchanged"),
+        ("fail-15", 4, Some("target-changed"), "unchanged"),
         ("fail-1", 1, Some("selection-failed"), "unchanged"),
         ("selected-failure", 1, Some("selection-failed"), "changed"),
         ("selected-interrupt", 130, Some("interrupted"), "changed"),
@@ -31130,6 +31138,9 @@ esac
         assert_eq!(report["selection"]["state"], state, "{mode}: {report}");
         if let Some(code) = code {
             assert_eq!(report["error"]["code"], code);
+            if code == "target-changed" {
+                check_guidance(&report);
+            }
         } else {
             assert_eq!(report["outcome"], "installed");
         }
@@ -31155,6 +31166,7 @@ esac
                 .lines()
                 .collect::<Vec<_>>(),
             vec![
+                hash.as_str(),
                 "install",
                 &second_url,
                 "--signers",

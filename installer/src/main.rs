@@ -650,15 +650,27 @@ fn install(prefix: &Path, url: &str, signers: &Path, dry_run: bool) -> io::Resul
     if !dry_run && !probe(timeout().arg("curl")) {
         return Err(invalid("cannot run GNU coreutils timeout"));
     }
+    let original = env::var_os("EON_INSTALLER_EXPECTED_SHA256");
+    let changed = || failure(15, invalid("target-changed"));
     let lock_prefix = |create| -> io::Result<File> {
         let lock = prefix_lock(prefix, create)?;
-        selected(prefix)?;
-        bin_owned(prefix)?;
+        let current = selected(prefix)?;
+        if let Some(expected) = original.as_deref()
+            && current.as_deref().map(std::ffi::OsStr::new) != Some(expected)
+        {
+            return Err(changed());
+        }
+        if !bin_owned(prefix)? && original.is_some() {
+            return Err(changed());
+        }
         Ok(lock)
     };
     let lock = (!dry_run && exists(prefix)?)
         .then(|| lock_prefix(false))
         .transpose()?;
+    if !dry_run && lock.is_none() && original.is_some() {
+        return Err(changed());
+    }
     for name in ["SHA256SUMS", "SHA256SUMS.sig"] {
         download(
             &format!("{base}/{name}"),

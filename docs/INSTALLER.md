@@ -203,8 +203,11 @@ digest/build separately from the running and previously installed builds.
 The installer checks that the verified payload's `eon versions` reports the
 archive URL's version before selection, including a retained payload. Its
 failure exits are 10 for verification/version mismatch, 11 for preflight,
-12 for prefix lock contention, 13 for download and 14 for signer setup; other
-failures exit 1.
+12 for prefix lock contention, 13 for download and 14 for signer setup. Other
+standalone failures exit 1. During an update, Eon privately passes the original
+archive digest to its owned installer. Under the prefix lock, before downloading,
+the installer refuses a missing or different selection (internal exit 15,
+`target-changed`).
 The product helper maps these to EON-C41 results and preserves diagnostics on
 stderr. An update invocation keeps preflight in its helper-owned process group
 (`EON_INSTALLER_FOREGROUND_CHECK=1`) so cancellation cleans up that group with

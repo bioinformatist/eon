@@ -1,5 +1,12 @@
 use std::{env, fs, os::unix::fs::PermissionsExt, path::Path, process::Command};
 
+const RETAINED_PROGRAMS: [&str; 4] = [
+    "bin/eon-venus",
+    "bin/.eon-venus-wrapped",
+    "bin/eon-orbit",
+    "libexec/eon-orbit/eon-orbit-worker",
+];
+
 /// Writes an executable through a child, so no fork of this process holds it open for writing.
 fn script(path: &Path, body: &str) {
     let write = r#"printf '#!%s\n%s' "$(command -v sh)" "$1" > "$0" && chmod 700 "$0""#;
@@ -142,6 +149,88 @@ ssh-keygen -q -Y sign -f {key} -n eon-bundle SHA256SUMS"
 }
 
 #[test]
+fn update_preserves_remove_and_rollback_before_prefix_lock() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let payload = root.join("payload");
+    fs::create_dir(&payload).unwrap();
+    std::os::unix::fs::symlink("launcher", payload.join("eon")).unwrap();
+    fs::write(payload.join("closure-paths.txt"), "/nix/store/fixture\n").unwrap();
+    let package = payload.join("nix/store/fixture");
+    fs::create_dir_all(package.join("bin")).unwrap();
+    fs::create_dir_all(package.join("libexec/eon-orbit")).unwrap();
+    for name in RETAINED_PROGRAMS {
+        script(&package.join(name), ":");
+    }
+    for version in ["0.1.0", "0.2.0", "0.3.0"] {
+        let name = format!("eon-{version}-x86_64-linux");
+        script(&payload.join("launcher"), &format!("echo eon {version}"));
+        let mut tar = tar::Builder::new(Vec::new());
+        tar.follow_symlinks(false);
+        tar.append_dir_all(&name, &payload).unwrap();
+        let bytes = zstd::stream::encode_all(&tar.into_inner().unwrap()[..], 1).unwrap();
+        fs::write(root.join(format!("{name}.tar.zst")), bytes).unwrap();
+    }
+    let curl = r#"
+        if [ "$2" = --version ]; then
+            [ -f armed ] || exit 0
+            rm armed || exit 1
+            case "$action" in
+                interrupted) rm "$prefix/bin/eon" ;;
+                *) "$installer" $action --prefix "$prefix" ;;
+            esac && touch completed
+            exit $?
+        fi
+        for arg; do [ "$last" = --output ] && out=$arg; last=$arg; done
+        touch fetched
+        if [ "$action" = busy ] && [ "${last##*/}" = "$b" ]; then
+            "$installer" remove --prefix "$prefix" || echo $? > busy-status
+        fi
+        cat "${last##*/}" > "$out"
+    "#;
+    script(&root.join("curl"), curl);
+    let test = r#"
+        export PATH="$PWD:$PATH" prefix action b=eon-0.3.0-x86_64-linux.tar.zst wrong=
+        ssh-keygen -q -t ed25519 -N '' -f key
+        echo "eon-release $(cat key.pub)" > signers
+        sha256sum *.tar.zst > SHA256SUMS
+        ssh-keygen -q -Y sign -f key -n eon-bundle SHA256SUMS
+        install() { "$installer" install "https://proof.invalid/$1" --prefix "$prefix" --signers "$PWD/signers"; }
+        set -- $(cut -d' ' -f1 SHA256SUMS) # C (rollback), A (current), B (update)
+        for action in remove "rollback $1" interrupted busy; do
+            prefix="$PWD/${action%% *}"
+            install eon-0.1.0-x86_64-linux.tar.zst
+            install eon-0.2.0-x86_64-linux.tar.zst
+            rm -f fetched completed
+            [ "$action" = busy ] || touch armed
+            status=0
+            EON_INSTALLER_EXPECTED_SHA256=$2 install "$b" || status=$?
+            current=$(readlink "$prefix/current" || :)
+            echo "$action status=$status current=$current candidate=versions/$3"
+            case "$action" in
+                busy) [ "$(cat busy-status)" = 12 ] && [ "$status" = 0 ] && [ "$current" = "versions/$3" ] || exit 1; continue ;;
+                remove) [ ! -L "$prefix/current" ] && [ ! -L "$prefix/bin/eon" ] || wrong="$wrong remove" ;;
+                rollback*) [ "$current" = "versions/$1" ] && [ "$(readlink "$prefix/bin/eon")" = ../current/eon ] || wrong="$wrong rollback" ;;
+                interrupted)
+                    [ "$current" = "versions/$2" ] && [ ! -L "$prefix/bin/eon" ] || wrong="$wrong interrupted"
+                    ;;
+            esac
+            [ -f completed ] && [ "$status" = 15 ] && [ ! -f fetched ] || wrong="$wrong $action"
+            if [ "$action" = interrupted ]; then
+                unset EON_INSTALLER_EXPECTED_SHA256
+                install eon-0.2.0-x86_64-linux.tar.zst
+                [ "$(readlink "$prefix/bin/eon")" = ../current/eon ]
+            fi
+        done
+        [ -z "$wrong" ]
+    "#;
+    let mut command = Command::new("sh");
+    command.current_dir(root).args(["-ec", test]);
+    command.env("installer", env!("CARGO_BIN_EXE_eon-install"));
+    assert!(command.status().unwrap().success());
+}
+
+#[test]
 fn install_checks_the_host_before_fetching_and_reuses_a_signed_version() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -232,12 +321,6 @@ fn install_checks_the_host_before_fetching_and_reuses_a_signed_version() {
     fs::remove_file(root.join("full")).unwrap();
     let hash = &fs::read_to_string(root.join("SHA256SUMS")).unwrap()[..64];
     let old = "b".repeat(64);
-    let programs = [
-        "bin/eon-venus",
-        "bin/.eon-venus-wrapped",
-        "bin/eon-orbit",
-        "libexec/eon-orbit/eon-orbit-worker",
-    ];
     let versions = prefix.join("versions");
     for digest in [hash, &old] {
         let version = versions.join(digest);
@@ -254,7 +337,7 @@ fn install_checks_the_host_before_fetching_and_reuses_a_signed_version() {
             "echo checked > smoke; echo eon 0.2.1 fixture",
         );
         std::os::unix::fs::symlink("launcher", version.join("eon")).unwrap();
-        for name in programs {
+        for name in RETAINED_PROGRAMS {
             fs::copy(version.join("launcher"), package.join(name)).unwrap();
         }
     }
@@ -319,7 +402,7 @@ fn install_checks_the_host_before_fetching_and_reuses_a_signed_version() {
     fs::set_permissions(&venus, fs::Permissions::from_mode(0o455)).unwrap();
     refuse(11, "eon-venus");
     fs::set_permissions(venus, fs::Permissions::from_mode(0o700)).unwrap();
-    for name in programs {
+    for name in RETAINED_PROGRAMS {
         let path = package.join(name);
         fs::remove_file(&path).unwrap();
         refuse(11, name.rsplit('/').next().unwrap());

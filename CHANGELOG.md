@@ -10,6 +10,7 @@ names the old key and its replacement.
 
 ## Unreleased
 
+- A direct update stops if you remove Eon or roll back to another version before the installer locks the installation (eon-q2lfe).
 - `eon agent status`, `eon agent launch` and the help of `eon agent` no longer crash when the program that reads their output closes early, and a launch goes on (eon-py5re).
 - When `eon agent` refuses a launch because the last look at the running agents found no free place or failed, the message and the decision log give that reason (eon-zcrdo).
 - `eon doctor` now warns instead of failing when `updates.nix_entry` names a pinned profile entry for a package other than Eon (`eon-9h55v`).
