@@ -96,7 +96,11 @@ mod linux {
         let base = env::var_os("XDG_CACHE_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|v| PathBuf::from(v).join(".cache")))
+            .or_else(|| {
+                env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|v| PathBuf::from(v).join(".cache"))
+            })
             .ok_or("missing_cache_home")?;
         let text = base.to_str().ok_or("unsafe_cache_dir")?;
         if !base.is_absolute() || text.contains([':', '\n', '\r', '$']) {
@@ -418,7 +422,10 @@ mod linux {
             {
                 return Err("driver_version_mismatch");
             }
-            let mut files = BTreeMap::new();
+            let mut files = BTreeMap::from([
+                ("libGLX_nvidia.so.0".to_owned(), real_glx.clone()),
+                (format!("libGLX_nvidia.so.{driver}"), real_glx.clone()),
+            ]);
             // Follow the physical directory as well as the SONAME directory
             // used by distributions that keep the driver in a versioned tree.
             let directories: std::collections::BTreeSet<_> = [glx.parent(), real_glx.parent()]
@@ -460,12 +467,22 @@ mod linux {
                         }
                         return Err("driver_version_mismatch");
                     }
-                    files.insert(name.to_owned(), real.clone());
-                    files.insert(real_name.to_owned(), real);
+                    // Aliases and physical files share one staged directory.
+                    for staged in [name, real_name] {
+                        if let Some(previous) = files.insert(staged.to_owned(), real.clone())
+                            && previous != real
+                        {
+                            let old = previous.metadata().map_err(|_| "missing_host_dso")?;
+                            let new = real.metadata().map_err(|_| "missing_host_dso")?;
+                            if previous.file_name() != real.file_name()
+                                || (old.dev(), old.ino()) != (new.dev(), new.ino())
+                            {
+                                return Err("invalid_host_dso");
+                            }
+                        }
+                    }
                 }
             }
-            files.insert("libGLX_nvidia.so.0".into(), real_glx.clone());
-            files.insert(format!("libGLX_nvidia.so.{driver}"), real_glx);
             Ok(Sources { manifest, files })
         }
 
@@ -792,8 +809,8 @@ mod linux {
                 }
                 return Err(reason);
             }
-            lease(&root, &key, caller)?;
             prune(&root, &key);
+            lease(&root, &key, caller)?;
             Ok(target)
         }
 

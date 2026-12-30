@@ -209,6 +209,53 @@ in pkgs.runCommand "eon-venus-vulkan-drivers-check" {
   test "$(reason)" = cache_not_staged
   test ! -e "$XDG_CACHE_HOME"
 
+  failures=0
+  empty_home=$(unset XDG_CACHE_HOME; HOME= reason)
+  if test "$empty_home" != missing_cache_home; then
+    echo "empty HOME returned $empty_home"
+    failures=1
+  fi
+
+  check_split_egl() {
+    local host="$TMPDIR/split-host" egl=libnvidia-egl-wayland.so
+    local libs="$host/usr/lib64" layout result why
+    local XDG_CACHE_HOME="$TMPDIR/shared-target"
+    mkdir -p "$libs/driver" "$libs/a" "$libs/b"
+    mv "$libs/libGLX_nvidia.so.123.4" "$libs/driver/"
+    ln -sfn driver/libGLX_nvidia.so.123.4 "$libs/libGLX_nvidia.so.0"
+    cp "$libs/libnvidia-glsi.so.123.4" "$libs/a/$egl.10"
+    cp "$libs/driver/libGLX_nvidia.so.123.4" "$libs/b/$egl.11"
+    ln -s "a/$egl.10" "$libs/$egl.1"
+    ln -s "../a/$egl.10" "$libs/driver/$egl.1"
+    result=$(stage prepare)
+    test "$(readlink "$result/$egl.1")" = "$egl.10"
+    test -f "$result/$egl.10"
+    for layout in same-alias same-basename; do
+      XDG_CACHE_HOME="$TMPDIR/$layout"
+      if test "$layout" = same-alias; then
+        ln -sfn "../b/$egl.11" "$libs/driver/$egl.1"
+      else
+        rm "$libs/driver/$egl.1"
+        mv "$libs/b/$egl.11" "$libs/b/$egl.10"
+        ln -s "../b/$egl.10" "$libs/driver/$egl.2"
+      fi
+      why=$(reason)
+      result=$(stage prepare)
+      if test "$why" != invalid_host_dso || test "$result" != - || test -e "$XDG_CACHE_HOME"; then
+        echo "split EGL $layout returned $why and $result"
+        failures=1
+      fi
+    done
+    echo "Split EGL aliases to hard links of the same file must stage"
+    ln -f "$libs/a/$egl.10" "$libs/b/$egl.10"
+    result=$(stage prepare)
+    test -f "$result/$egl.10"
+    test "$(readlink "$result/$egl.1")" = "$egl.10"
+    test "$(readlink "$result/$egl.2")" = "$egl.10"
+  }
+  cp -R "$host" "$TMPDIR/split-host"
+  check_split_egl
+
   fixture 123.5 GLIBC_PRIVATE
   test "$(stage prepare)" = -
   test "$(reason)" = glibc_private_needed
@@ -384,6 +431,19 @@ in pkgs.runCommand "eon-venus-vulkan-drivers-check" {
   fourth=$(stage prepare)
   test ! -e "$third"
   test -f "$fourth/libGLX_nvidia.so.0"
+
+  # The repair caller has no earlier lease on this generation.
+  rm "$fourth/libGLX_nvidia.so.0"
+  test "$(stage prepare "$holder_pid")" = "$fourth"
+  test -f "$fourth/libGLX_nvidia.so.0"
+  repair_leases=("$root/lease-$(basename "$fourth")-$holder_pid-"*)
+  test "''${#repair_leases[@]}" = 1
+  damaged=("$root/.damaged-$(basename "$fourth")-"*)
+  if (( ''${#damaged[@]} )); then
+    echo "first lease retained a damaged generation"
+    failures=1
+  fi
+  test "$failures" = 0
 
   # The same non-dumpable process now holds a lease without any NVIDIA mapping.
   test "$(stage prepare "$holder_pid")" = "$fourth"
