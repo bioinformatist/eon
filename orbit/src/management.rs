@@ -1185,7 +1185,8 @@ pub(crate) mod tests {
             file.try_lock().unwrap();
             assert!(code(RecordGuard::publish(&path, b"live")) == Some(libc::EBUSY));
             assert!(id(&path) == before && fs::read(&path).unwrap() == initial);
-            drop(file);
+            // A drop alone keeps the lock while a child forked by another test holds a copy.
+            file.unlock().unwrap();
             let lock = || code(lock_record(&File::open(&path).unwrap()));
             let held = || assert_eq!(lock(), Some(libc::EBUSY), "{name}");
             let guard = RecordGuard::publish_with(&path, b"live", held).unwrap();
