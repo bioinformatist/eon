@@ -80,7 +80,7 @@ names the old key and its replacement.
 - Pane and tab closes recheck busy programs before stopping them, and `--yes` returns `close-changed` if the answer would now stop more work (eon-qi5nh.1).
 
 - If the other sessions end during `eon session close`, Eon asks again before quitting the window, even with the last-tab warning off (eon-8q4ym).
-- With the last-tab warning on, closing a tab or pane asks before ending the session or window even if another terminal just exited (eon-zddwo).
+- With the last-tab warning on, closing a tab or pane asks before ending the window even if another terminal just exited (eon-zddwo).
 - Closing or toggling a popup just before Alt+W no longer skips the last-pane question (eon-33gkr).
 - A scripted `eon popup hide` that would end the window and stop a program running in no tab now needs a yes on standard input. With `--json` it refuses and names the command to use (eon-zddwo).
 - After the last round, `eon-bench gate` removes generated corpora and Mesa shader caches from successful suites only, so failed or interrupted suites keep their inputs (eon-9hlej).

@@ -709,6 +709,7 @@ names its socket. CLI JSON names a session `session` and a terminal
   Amended on 2026-12-23 (approved by eon-desk) by `eon-7cf0y.20`: detaching does not promise that terminals outlive a logout.
   Amended on 2026-12-26 (approved by eon-desk) by `eon-4448t`: the clean detach notice gives the return command after an update, with the same default-namespace lifetime prefix as the unclean notice.
   Amended on 2026-12-26 (approved by eon-desk) by `eon-azsnc`: the notification and retry text name the exact lifetime to stop.
+  Amended on 2026-12-30 (approved by eon-desk) by `eon-10gne`: a column close also asks for the end `window` when no tab would stay open after the exits already under way, and asks to try again while it waits for one.
   Estimated shared Rust LOC: Child B, +362 production / +288 test.
   Typed hint proof remains open.
 - **Consumer:** One local Eon session user.
@@ -1030,12 +1031,17 @@ names its socket. CLI JSON names a session `session` and a terminal
     included, with the end `session` while other sessions remain (EON-C33)
     and `window` otherwise. With the end `window` the scope also lists every
     live run of the generation that no tab tracks, such as a terminal that
-    became ready after its start timed out. While a popup or picker covers
-    the tab, a close without a calling terminal is `unavailable`, and a
-    validated calling terminal may close any column except the tab's only
-    one. An
-    unknown pane fails `unknown-pane`; a scope whose untracked runs cannot be
-    listed fails `column-close-failed`. Both stop nothing.
+    became ready after its start timed out. The end is also `window` when no
+    tab would stay open after the close and the exits that are already under
+    way. The scope then lists no run that no tab tracks. While Eon waits for
+    such an exit, a column close without consent for the window fails
+    `column-close-failed`, stops nothing and asks to try again. If such an exit
+    fails or takes too long and Eon waits for no other, the close asks for
+    consent with the end `window` instead. While a popup or picker covers the
+    tab, a close without a calling terminal is `unavailable`, and a validated
+    calling terminal may close any column except the tab's only one. An unknown
+    pane fails `unknown-pane`; a scope whose untracked runs cannot be listed
+    fails `column-close-failed`. Both stop nothing.
 
     A column close always needs consent, whatever its terminals run and
     however many they are, because it stops several terminals at once. A
@@ -2935,7 +2941,7 @@ names its socket. CLI JSON names a session `session` and a terminal
   `name:` prefix. Tab, pane and popup request fields require the matching
   `tN`, `pN` and `uN` forms with canonical positive u64 decimal N. A field
   accepting several kinds accepts only its documented kinds.
-  In the next free EONW version, `ClosePane`, `CloseTab`, `CloseWorkspace`,
+  In EONW v53, `ClosePane`, `CloseTab`, `CloseWorkspace`,
   `DismissPopup` and popup toggles take optional `CloseConsent`, as does
   `CloseColumn`. It names a canonical `g1-` generation, the session ID
   (`workspace`, `sN`), the tab ID (`tab`, `tN`, absent for session close),
@@ -3807,7 +3813,7 @@ popup or automatic tutorial launch.
 
 ## EON-C11 — Runtime generations and presentation
 
-The next free EONW version leaves the six-byte prefix and Reserved Stop unchanged and rejects mismatched ordinary workspace requests.
+EONW v53 leaves the six-byte prefix and Reserved Stop unchanged and rejects mismatched ordinary workspace requests.
 
 - Amended on 2026-12-22 (approved by eon-desk under the contract-text decision right) by `eon-yody0`: A lifetime directory also holds `dds.sock`, its
   Files Yazis' shared socket. Cleanup removes it by exact name and only once
