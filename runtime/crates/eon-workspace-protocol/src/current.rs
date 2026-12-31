@@ -64,7 +64,7 @@ wire_tags!(AttentionKind: Permission = 1, Question = 2, Auth = 3);
 wire_tags!(AttentionState: NeedsInput = 1, Error = 2, Finished = 3, Working = 4,
     Idle = 5, Unavailable = 6, Background = 7);
 
-pub const VERSION: u16 = 53;
+pub const VERSION: u16 = 54;
 pub const HEADER_BYTES: usize = 12;
 const MAGIC: &[u8; 4] = b"EONW";
 const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
@@ -960,6 +960,7 @@ pub enum CloseEnd {
 /// The exact runs a client consents to stop, in one generation (EON-C8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloseConsent {
+    pub stopped: Vec<String>,
     pub workspace: String,
     pub tab: Option<String>,
     pub check_busy: bool,
@@ -986,6 +987,9 @@ pub struct UntrackedRun {
 /// What a column close would stop, in window order (EON-C8).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CloseScope {
+    pub workspace: String,
+    pub tab: Option<String>,
+    pub stopped: Vec<String>,
     pub generation: String,
     pub pane: Option<String>,
     pub conditional: bool,
@@ -998,10 +1002,10 @@ pub struct CloseScope {
 
 impl CloseScope {
     pub fn consent(&self) -> Option<CloseConsent> {
-        let place = &self.terminals.first()?.target;
         Some(CloseConsent {
-            workspace: place.workspace.clone(),
-            tab: Some(place.tab.clone()),
+            workspace: self.workspace.clone(),
+            tab: self.tab.clone(),
+            stopped: self.stopped.clone(),
             check_busy: false,
             override_ids: self.required_ids.clone(),
             generation: self.generation.clone(),
@@ -1469,6 +1473,7 @@ fn encode_consent(out: &mut Encoder, consent: &CloseConsent) {
     out.optional_string(consent.tab.as_deref());
     out.boolean(consent.check_busy);
     out.strings(&consent.override_ids);
+    out.strings(&consent.stopped);
 }
 
 fn decode_consent(input: &mut Decoder<'_>) -> Result<CloseConsent> {
@@ -1483,6 +1488,9 @@ fn decode_consent(input: &mut Decoder<'_>) -> Result<CloseConsent> {
         check_busy: input.boolean("check busy")?,
         override_ids: input.items("overrides", MAX_SESSIONS, |d| {
             d.string("override", MAX_ID_BYTES)
+        })?,
+        stopped: input.items("stopped slots", MAX_SESSIONS, |d| {
+            d.string("terminal id", MAX_ID_BYTES)
         })?,
     })
 }
@@ -2214,6 +2222,9 @@ pub fn encode_response(response: &Response) -> Result<Vec<u8>> {
             }
             payload.boolean(scope.conditional);
             payload.strings(&scope.required_ids);
+            payload.string(&scope.workspace);
+            payload.optional_string(scope.tab.as_deref());
+            payload.strings(&scope.stopped);
             CONFIRM
         }
         Response::Ended(ended) => {
@@ -2316,7 +2327,9 @@ fn validate_close_consent(consent: &CloseConsent, action: &Action) -> Result<()>
             action,
             Action::Workspace(WorkspaceAction::CloseWorkspace { .. })
         )
-        || (column && (consent.runs.is_empty() || consent.end == CloseEnd::Target))
+        || (column
+            && ((consent.runs.is_empty() && consent.stopped.is_empty())
+                || consent.end == CloseEnd::Target))
         || (!column && consent.end == CloseEnd::Column)
     {
         return Err(Error::InvalidValue {
@@ -2324,17 +2337,36 @@ fn validate_close_consent(consent: &CloseConsent, action: &Action) -> Result<()>
         });
     }
     validate_protection(&consent.override_ids)?;
+    validate_stopped_slots(&consent.stopped)?;
     validate_close_runs(consent.runs.iter().map(String::as_str))
 }
 
+fn validate_stopped_slots(slots: &[String]) -> Result<()> {
+    validate_sessions(slots)?;
+    if slots.iter().any(|id| !recovery_terminal_id(id)) {
+        return Err(Error::InvalidValue {
+            field: "stopped slots",
+        });
+    }
+    Ok(())
+}
+
 fn validate_close_scope(scope: &CloseScope) -> Result<()> {
+    typed_id("close workspace", &scope.workspace, "s")?;
+    if let Some(tab) = &scope.tab {
+        typed_id("close tab", tab, "t")?;
+    }
+    validate_stopped_slots(&scope.stopped)?;
     generation_identity("generation", &scope.generation)?;
     if let Some(id) = &scope.pane {
         typed_id("pane id", id, "p")?;
     }
     validate_protection(&scope.required_ids)?;
     validate_workspace_name(&scope.session)?;
-    if (scope.end == CloseEnd::Column && (scope.pane.is_none() || scope.terminals.is_empty()))
+    if (scope.end == CloseEnd::Column
+        && (scope.pane.is_none()
+            || scope.tab.is_none()
+            || (scope.terminals.is_empty() && scope.stopped.is_empty())))
         || (scope.terminals.is_empty() && !scope.untracked.is_empty())
         || scope.terminals.len() > MAX_SESSIONS
         || (scope.end != CloseEnd::Window && !scope.untracked.is_empty())
@@ -2344,6 +2376,17 @@ fn validate_close_scope(scope: &CloseScope) -> Result<()> {
         });
     }
     for terminal in &scope.terminals {
+        if terminal.target.workspace != scope.workspace
+            || scope
+                .tab
+                .as_ref()
+                .is_some_and(|tab| *tab != terminal.target.tab)
+            || scope.stopped.contains(&terminal.target.terminal)
+        {
+            return Err(Error::InvalidValue {
+                field: "close target place",
+            });
+        }
         validate_busy_terminal(&terminal.target, &terminal.name)?;
     }
     for run in &scope.untracked {
@@ -2514,6 +2557,11 @@ pub fn decode_response(bytes: &[u8]) -> Result<Response> {
             conditional: decoder.boolean("conditional end")?,
             required_ids: decoder.items("required ids", MAX_SESSIONS, |d| {
                 d.string("protected target", MAX_ID_BYTES)
+            })?,
+            workspace: decoder.string("close workspace", MAX_ID_BYTES)?,
+            tab: decoder.optional_id("close tab")?,
+            stopped: decoder.items("stopped slots", MAX_SESSIONS, |d| {
+                d.string("terminal id", MAX_ID_BYTES)
             })?,
             generation,
             pane,
@@ -4954,6 +5002,9 @@ mod tests {
 
     fn close_scope() -> CloseScope {
         CloseScope {
+            workspace: "s1".into(),
+            tab: Some("t1".into()),
+            stopped: vec![],
             conditional: false,
             required_ids: Vec::new(),
             generation: "g1-00000000000000000000000000000001".into(),
@@ -5039,18 +5090,18 @@ mod tests {
         for (action, golden) in [
             (
                 Action::SetSidebar { open: false },
-                "454f4e57350001000700000002007231002d00",
+                "454f4e57360001000700000002007231002d00",
             ),
             (
                 Action::SetSidebar { open: true },
-                "454f4e57350001000700000002007231002d01",
+                "454f4e57360001000700000002007231002d01",
             ),
             (
                 Action::CloseColumn {
                     pane: "p2".into(),
                     consent: None,
                 },
-                "454f4e57350001000b00000002007231002c0200703200",
+                "454f4e57360001000b00000002007231002c0200703200",
             ),
         ] {
             let request = Request {
@@ -5096,6 +5147,7 @@ mod tests {
             round_trip(&boundary, encode_response, decode_response);
         }
         let consent = CloseConsent {
+            stopped: vec![],
             workspace: "s1".into(),
             tab: Some("t1".into()),
             check_busy: false,
@@ -5117,16 +5169,44 @@ mod tests {
         let bytes = encode_request(&valid).unwrap();
         assert_eq!(
             hex(&bytes),
-            "454f4e57350001004d00000002007231002c0200703201230067312d30303030303030303030303030303030303030303030303030303030303030310200050072756e2d61050072756e2d6202020073310102007431000000"
+            "454f4e57360001004f00000002007231002c0200703201230067312d30303030303030303030303030303030303030303030303030303030303030310200050072756e2d61050072756e2d62020200733101020074310000000000"
         );
         assert_eq!(decode_request(&bytes).unwrap(), valid);
         let response = Response::Confirm(scope.clone());
         let bytes = encode_response(&response).unwrap();
         assert_eq!(
             hex(&bytes),
-            "454f4e5735008f0070000000230067312d3030303030303030303030303030303030303030303030303030303030303031010200703202020073310100020073310200743100020070320a007465726d696e616c2d32050072756e2d610400666973680001000a007465726d696e616c2d39050072756e2d62000000"
+            "454f4e5736008f007b000000230067312d3030303030303030303030303030303030303030303030303030303030303031010200703202020073310100020073310200743100020070320a007465726d696e616c2d32050072756e2d610400666973680001000a007465726d696e616c2d39050072756e2d620000000200733101020074310000"
         );
         assert_eq!(decode_response(&bytes).unwrap(), response);
+        let stopped = CloseScope {
+            end: CloseEnd::Column,
+            terminals: vec![],
+            untracked: vec![],
+            stopped: vec!["terminal-2".into()],
+            ..scope.clone()
+        };
+        round_trip(
+            &Response::Confirm(stopped.clone()),
+            encode_response,
+            decode_response,
+        );
+        let grant = stopped.consent().unwrap();
+        round_trip(&request(grant.clone()), encode_request, decode_request);
+        assert!(
+            encode_request(&request(CloseConsent {
+                stopped: vec!["terminal-2".into(), "terminal-2".into()],
+                ..grant
+            }))
+            .is_err()
+        );
+        assert!(
+            encode_response(&Response::Confirm(CloseScope {
+                tab: Some("t2".into()),
+                ..scope.clone()
+            }))
+            .is_err()
+        );
         let mut empty = scope.clone();
         empty.pane = None;
         empty.terminals.clear();
@@ -6889,14 +6969,14 @@ mod tests {
         for (action, expected) in [
             (
                 Action::Workspace(WorkspaceAction::CloseTab { tab: "t1".into() }),
-                "454f4e57350001000a00000002007231001202007431",
+                "454f4e57360001000a00000002007231001202007431",
             ),
             (
                 Action::Workspace(WorkspaceAction::SetTabDirectory {
                     tab: "t1".into(),
                     directory: b"/tmp".to_vec(),
                 }),
-                "454f4e57350001001000000002007231000c0200743104002f746d70",
+                "454f4e57360001001000000002007231000c0200743104002f746d70",
             ),
             (
                 Action::InvokePopup {
@@ -6905,7 +6985,7 @@ mod tests {
                     expected_instance: Some("u1".into()),
                     intent: InvokeIntent::Focus,
                 },
-                "454f4e573500010015000000020072310013020074310300676974010200753101",
+                "454f4e573600010015000000020072310013020074310300676974010200753101",
             ),
             (
                 Action::InvokePopup {
@@ -6914,22 +6994,22 @@ mod tests {
                     expected_instance: None,
                     intent: InvokeIntent::Show,
                 },
-                "454f4e5735000100110000000200723100130200743103006769740002",
+                "454f4e5736000100110000000200723100130200743103006769740002",
             ),
-            (Action::CreateColumn, "454f4e573500010006000000020072310016"),
+            (Action::CreateColumn, "454f4e573600010006000000020072310016"),
             (
                 Action::ClosePane { pane: "p2".into() },
-                "454f4e57350001000a00000002007231001702007032",
+                "454f4e57360001000a00000002007231001702007032",
             ),
             (
                 Action::MovePaneSideways(Side::Right),
-                "454f4e573500010006000000020072310019",
+                "454f4e573600010006000000020072310019",
             ),
             (
                 Action::Edit {
                     file: b"/tmp/a".to_vec(),
                 },
-                "454f4e57350001000e00000002007231001a06002f746d702f61",
+                "454f4e57360001000e00000002007231001a06002f746d702f61",
             ),
             (
                 Action::CreatePane {
@@ -6937,7 +7017,7 @@ mod tests {
                     argv: vec![b"hx".to_vec(), b"a".to_vec()],
                     focus: false,
                 },
-                "454f4e57350001001100000002007231001b0000020002006878010061",
+                "454f4e57360001001100000002007231001b0000020002006878010061",
             ),
             (
                 Action::CreatePane {
@@ -6945,7 +7025,7 @@ mod tests {
                     argv: vec![b"hx".to_vec()],
                     focus: true,
                 },
-                "454f4e57350001001200000002007231001b010102007433010002006878",
+                "454f4e57360001001200000002007231001b010102007433010002006878",
             ),
             (
                 Action::CreatePane {
@@ -6953,7 +7033,7 @@ mod tests {
                     argv: vec![],
                     focus: false,
                 },
-                "454f4e57350001000e00000002007231001b0001020074330000",
+                "454f4e57360001000e00000002007231001b0001020074330000",
             ),
             (
                 Action::LaunchTab {
@@ -6961,7 +7041,7 @@ mod tests {
                     argv: vec![],
                     focus: true,
                 },
-                "454f4e57350001000f00000002007231002504002f746d70000001",
+                "454f4e57360001000f00000002007231002504002f746d70000001",
             ),
             (
                 Action::LaunchTab {
@@ -6969,44 +7049,44 @@ mod tests {
                     argv: vec![b"hx".to_vec(), b"a".to_vec()],
                     focus: false,
                 },
-                "454f4e57350001001600000002007231002504002f746d7002000200687801006100",
+                "454f4e57360001001600000002007231002504002f746d7002000200687801006100",
             ),
             (
                 Action::ToggleSidebar,
-                "454f4e57350001000600000002007231001c",
+                "454f4e57360001000600000002007231001c",
             ),
             (
                 Action::FocusAttention {
                     tab: "t1".into(),
                     target: "p2".into(),
                 },
-                "454f4e57350001000e00000002007231001d0200743102007032",
+                "454f4e57360001000e00000002007231001d0200743102007032",
             ),
             (
                 Action::NextAttention,
-                "454f4e57350001000600000002007231001e",
+                "454f4e57360001000600000002007231001e",
             ),
             (
                 Action::PreviousAttention,
-                "454f4e57350001000600000002007231001f",
+                "454f4e57360001000600000002007231001f",
             ),
             (
                 Action::ReadTerminal {
                     target: "p2".into(),
                 },
-                "454f4e57350001000a00000002007231002602007032",
+                "454f4e57360001000a00000002007231002602007032",
             ),
             (
                 Action::ReadTerminalHistory {
                     target: "p2".into(),
                 },
-                "454f4e57350001000a00000002007231002902007032",
+                "454f4e57360001000a00000002007231002902007032",
             ),
             (
                 Action::EditTerminalHistory {
                     target: "p2".into(),
                 },
-                "454f4e57350001000a00000002007231002a02007032",
+                "454f4e57360001000a00000002007231002a02007032",
             ),
             (
                 Action::SendTerminal {
@@ -7015,7 +7095,7 @@ mod tests {
                     input: TerminalInput::Paste("hi".into()),
                 },
                 // v27's u32-length paste.
-                "454f4e57350001001300000002007231002700020070320000020000006869",
+                "454f4e57360001001300000002007231002700020070320000020000006869",
             ),
             (
                 Action::SendTerminal {
@@ -7023,7 +7103,7 @@ mod tests {
                     force: true,
                     input: TerminalInput::Enter,
                 },
-                "454f4e57350001000d00000002007231002700020075310101",
+                "454f4e57360001000d00000002007231002700020075310101",
             ),
         ] {
             let request = Request {
@@ -7049,7 +7129,7 @@ mod tests {
         let bytes = encode_request(&request).unwrap();
         assert_eq!(
             hex(&bytes),
-            "454f4e57350001001a00000002007231010e007465726d696e616c2d322e392d311b01000000",
+            "454f4e57360001001a00000002007231010e007465726d696e616c2d322e392d311b01000000",
         );
         assert_eq!(decode_request(&bytes).unwrap(), request);
         for caller in ["", "session 2"] {
@@ -7179,22 +7259,22 @@ mod tests {
             (
                 snapshot,
                 concat!(
-                    "454f4e5735008100d5010000010002000200010001000000020074310000004100008040010003",
-                    "006769740300476974000404004b65794701000200743104002f746d7000010200703301020075",
-                    "31030002007031030073703103002f703101020070310000000002007032030073703203002f70",
-                    "3201020070320000000002007033030073703303002f703301020070330000000102ff0500636f",
-                    "6465780600656f6e2d396101007401006d01000000000000000002000100020075310300676974",
-                    "030073753103002f75310000010100640000000000000001002c0100002a01f401000000000000",
-                    "0001015a00000000000000020060270000070000602700003c000105004661626c6500015f0000",
-                    "000000000001000001020073310200733101000200733101330070732d30313233343536373839",
-                    "616263646566303132333435363738396162636465663030303030303030303030303030303100",
-                    "000100010000000000230067312d30303030303030303030303030303030303030303030303030",
-                    "30303030303031230067312d303030303030303030303030303030303030303030303030303030",
-                    "3030303031230067312d3030303030303030303030303030303030303030303030303030303030",
-                    "3030310000000504004b657949",
+                    "454f4e5736008100df0100000100020002000100010000000200743100000041000080400100",
+                    "03006769740300476974000404004b65794701000200743104002f746d700000010200703301",
+                    "02007531030002007031030073703103002f7031010200703100000000000200703203007370",
+                    "3203002f70320102007032000000000002007033030073703303002f70330102007033000000",
+                    "0102ff0500636f6465780600656f6e2d396101007401006d0100000000000000000200000100",
+                    "020075310300676974030073753103002f753100000000000001010064000000000000000100",
+                    "2c0100002a01f4010000000000000001015a0000000000000002006027000007000060270000",
+                    "3c000105004661626c6500015f00000000000000010000010200733102007331010002007331",
+                    "01330070732d3031323334353637383961626364656630313233343536373839616263646566",
+                    "3030303030303030303030303030303100000100010000000000230067312d30303030303030",
+                    "30303030303030303030303030303030303030303030303031230067312d3030303030303030",
+                    "303030303030303030303030303030303030303030303031230067312d303030303030303030",
+                    "30303030303030303030303030303030303030303030310000000504004b6579490000",
                 ),
             ),
-            (failure, "454f4e57350082000a00000004006275737902006e6f"),
+            (failure, "454f4e57360082000b00000004006275737902006e6f00"),
             (
                 Response::Text(TerminalText {
                     target: terminal_target(TargetId::Pane("p2".into()), "terminal-2"),
@@ -7209,7 +7289,7 @@ mod tests {
                     text: "a\nb".into(),
                 }),
                 concat!(
-                    "454f4e573500860038000000",
+                    "454f4e573600860038000000",
                     // Workspace, tab, pane p2 and its terminal; no caller.
                     "020073310200743100020070320a007465726d696e616c2d3200",
                     // Revision, alternate screen, 24x80, title, directory,
@@ -7232,7 +7312,7 @@ mod tests {
                     text: "a\nb".into(),
                 }),
                 concat!(
-                    "454f4e5735008d003c000000",
+                    "454f4e5736008d003c000000",
                     "020073310200743100020070320a007465726d696e616c2d3200",
                     // Revision, primary screen, 24x80, title, directory,
                     // omitted lines, cut bytes, then the u32-length text.
@@ -7248,7 +7328,7 @@ mod tests {
                     enter_delay_ms: 300,
                 }),
                 concat!(
-                    "454f4e573500870036000000020073310200743100020070320a007465726d696e616c2d32010200",
+                    "454f4e573600870036000000020073310200743100020070320a007465726d696e616c2d32010200",
                     "73310200743101020075310a007465726d696e616c2d33012c01",
                 ),
             ),
@@ -7259,7 +7339,7 @@ mod tests {
                     popup: terminal_target(TargetId::Popup("u1".into()), "terminal-3"),
                 }),
                 concat!(
-                    "454f4e5735008e0033000000",
+                    "454f4e5736008e0033000000",
                     // Pane p2 and its terminal, no caller, then popup u1 and
                     // its terminal.
                     "020073310200743100020070320a007465726d696e616c2d3200",
@@ -7270,7 +7350,7 @@ mod tests {
                 Response::Ended(Ended {
                     generation: "g1-00000000000000000000000000000001".into(),
                 }),
-                "454f4e573500850025000000230067312d3030303030303030303030303030303030303030303030303030303030303031",
+                "454f4e573600850025000000230067312d3030303030303030303030303030303030303030303030303030303030303031",
             ),
         ] {
             let bytes = encode_response(&response).unwrap();
@@ -7294,11 +7374,12 @@ mod tests {
                 ..runtime_fixture()
             }),
             concat!(
-                "454f4e5735008300b6000000230067312d3030303030303030303030303030303030303030303030",
-                "3030303030303030310500302e392e30350002006f6b010002007331010500726561647900040062",
-                "7573790000000000000000000000230067312d303030303030303030303030303030303030303030",
-                "3030303030303030303031230067312d303030303030303030303030303030303030303030303030",
-                "30303030303030310100020073310b00666978747572652d72756e00080001000000",
+                "454f4e5736008300b6000000230067312d303030303030303030303030303030303030303030",
+                "30303030303030303030310500302e392e30360002006f6b0100020073310105007265616479",
+                "000400627573790000000000000000000000230067312d303030303030303030303030303030",
+                "3030303030303030303030303030303031230067312d30303030303030303030303030303030",
+                "303030303030303030303030303030310100020073310b00666978747572652d72756e000800",
+                "01000000",
             ),
         );
         let bytes = encode_lifecycle_response(&response).unwrap();
@@ -7410,15 +7491,16 @@ mod tests {
         assert_eq!(
             hex(&bytes),
             concat!(
-                "454f4e573500810047010000010001000100000002007431000000000000000000000100020074",
-                "3101002f00010200703100010002007031030073703103002f7031010200703100000001012800",
-                "000000000000000100000000000000000000000001000000000000020200733102007331010002",
-                "00733101330070732d303132333435363738396162636465663031323334353637383961626364",
-                "656630303030303030303030303030303031000001000100010002007331020074310200703101",
-                "0128000000000000000001000000000000000000000000230067312d3030303030303030303030",
-                "303030303030303030303030303030303030303031230067312d30303030303030303030303030",
-                "30303030303030303030303030303030303031230067312d303030303030303030303030303030",
-                "30303030303030303030303030303030310000000504004b657949",
+                "454f4e57360081004b0100000100010001000000020074310000000000000000000001000200",
+                "743101002f0000010200703100010002007031030073703103002f7031010200703100000001",
+                "0128000000000000000001000000000000000000000000000100000000000002020073310200",
+                "733101000200733101330070732d303132333435363738396162636465663031323334353637",
+                "3839616263646566303030303030303030303030303030310000010001000100020073310200",
+                "743102007031010128000000000000000001000000000000000000000000230067312d303030",
+                "3030303030303030303030303030303030303030303030303030303031230067312d30303030",
+                "30303030303030303030303030303030303030303030303030303031230067312d3030303030",
+                "3030303030303030303030303030303030303030303030303030310000000504004b65794900",
+                "00",
             ),
         );
         assert_eq!(decode_response(&bytes).unwrap(), snapshot);
@@ -7455,20 +7537,21 @@ mod tests {
         assert_eq!(
             hex(&bytes),
             concat!(
-                "454f4e573500810008020000010001000100000002007431000000000000000000000100020074",
-                "3101002f00010200703100010002007031030073703103002f7031010200703100000001012800",
-                "000000000000000100000000000000000000000001000000000000020200733102007331010002",
-                "00733101330070732d303132333435363738396162636465663031323334353637383961626364",
-                "656630303030303030303030303030303031000001000100010002007331020074310200703101",
-                "01280000000000000000010000000000000000000001010a00772d313233346162636423006731",
-                "2d3030303030303030303030303030303030303030303030303030303030303031010400686572",
-                "65012a000000000000000103000001230067312d30303030303030303030303030303030303030",
-                "30303030303030303030303031230067312d303030303030303030303030303030303030303030",
-                "303030303030303030303101010000230067312d30303030303030303030303030303030303030",
-                "303030303030303030303030320000000100070000230067312d30303030303030303030303030",
-                "30303030303030303030303030303030303031230067312d303030303030303030303030303030",
-                "3030303030303030303030303030303031230067312d3030303030303030303030303030303030",
-                "3030303030303030303030303030310000000504004b657949",
+                "454f4e57360081000c0200000100010001000000020074310000000000000000000001000200",
+                "743101002f0000010200703100010002007031030073703103002f7031010200703100000001",
+                "0128000000000000000001000000000000000000000000000100000000000002020073310200",
+                "733101000200733101330070732d303132333435363738396162636465663031323334353637",
+                "3839616263646566303030303030303030303030303030310000010001000100020073310200",
+                "7431020070310101280000000000000000010000000000000000000001010a00772d31323334",
+                "61626364230067312d3030303030303030303030303030303030303030303030303030303030",
+                "30303101040068657265012a000000000000000103000001230067312d303030303030303030",
+                "3030303030303030303030303030303030303030303031230067312d30303030303030303030",
+                "3030303030303030303030303030303030303030303101010000230067312d30303030303030",
+                "303030303030303030303030303030303030303030303030320000000100070000230067312d",
+                "3030303030303030303030303030303030303030303030303030303030303031230067312d30",
+                "30303030303030303030303030303030303030303030303030303030303031230067312d3030",
+                "3030303030303030303030303030303030303030303030303030303030310000000504004b65",
+                "79490000",
             )
         );
         assert_eq!(decode_response(&bytes).unwrap(), response);
@@ -7523,9 +7606,9 @@ mod tests {
         assert_eq!(
             hex(&bytes),
             concat!(
-                "454f4e5735008300d1000000230067312d3030303030303030303030303030303030303030303030",
-                "3030303030303030310500302e392e30350002006f6b000001050072656164790105007265616479",
-                "000000000000000000",
+                "454f4e5736008300d1000000230067312d303030303030303030303030303030303030303030",
+                "30303030303030303030310500302e392e30360002006f6b0000010500726561647901050072",
+                "65616479000000000000000000",
             )
             .to_owned()
                 + busy_bytes
@@ -7717,6 +7800,7 @@ mod tests {
                 |id| Action::CloseColumn {
                     pane: "p7".into(),
                     consent: Some(CloseConsent {
+                        stopped: vec![],
                         workspace: "s1".into(),
                         tab: Some("t1".into()),
                         check_busy: false,

@@ -1487,7 +1487,7 @@ impl DialogKind {
                 "{}{}",
                 if *changed { "This Stack changed. " } else { "" },
                 match end {
-                    CloseEnd::Column => "This removes the stopped Stack.".into(),
+                    CloseEnd::Column | CloseEnd::Target => "This removes the stopped Stack.".into(),
                     CloseEnd::Session => format!("This closes session {session}."),
                     CloseEnd::Window => "This quits the window.".into(),
                 }
@@ -2467,6 +2467,12 @@ impl DialogScene {
                 .chain(scope.untracked.iter().map(|run| {
                     ShortcutRow::new("Terminal", format!("{} · in no tab", run.terminal))
                 }))
+                .chain(
+                    scope
+                        .stopped
+                        .iter()
+                        .map(|id| ShortcutRow::new("Stopped slot", id.clone())),
+                )
                 .collect::<Vec<_>>();
             let kind = if scope.end == CloseEnd::Target {
                 DialogKind::CloseChanged {
@@ -2608,11 +2614,17 @@ impl DialogScene {
                 .chain(scope.untracked.iter().map(|run| {
                     ShortcutRow::new("Terminal", format!("{} · in no tab", run.terminal))
                 }))
+                .chain(
+                    scope
+                        .stopped
+                        .iter()
+                        .map(|id| ShortcutRow::new("Stopped slot", id.clone())),
+                )
                 .collect::<Vec<_>>();
         Self::new(
             DialogKind::CloseStack {
                 stack,
-                terminals: rows.len(),
+                terminals: scope.terminals.len() + scope.untracked.len(),
                 // A run no tab tracks counts as running: nothing says it is idle.
                 running: scope
                     .terminals

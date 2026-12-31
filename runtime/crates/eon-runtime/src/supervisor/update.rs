@@ -78,7 +78,8 @@ const ANOTHER_WINDOW: Error = Error::Unrestorable("the checkpoint is for another
 /// lifetime, the target build has an identity, the bytes decode against the
 /// scope, the window is full Eon and was captured at or before `boot`.
 fn decoded(target: &Target, bytes: &[u8], scope: &Scope, boot: Duration) -> Result<Decoded> {
-    if Path::new(&scope.header.namespace) != target.root
+    if !std::path::absolute(target.root)
+        .is_ok_and(|root| Path::new(&scope.header.namespace) == root)
         || scope.header.generation != target.generation
     {
         return Err(ANOTHER_WINDOW);

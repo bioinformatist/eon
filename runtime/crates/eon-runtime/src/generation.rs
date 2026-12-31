@@ -2,8 +2,8 @@ use super::cli::{Inputs, prompt_text};
 use super::control::{
     CONTROL_TIMEOUT, EndpointFailure, EndpointFailureKind, Error, Format, cleanup_retry,
     connect_control, failure, probe_generation_runtime, probe_generation_runtime_from,
-    probe_generation_runtime_until, remove_stale_socket, report_failure, send_stop_on,
-    socket_identity, socket_identity_from, stdout_intact, write_stdout,
+    probe_generation_runtime_until, report_failure, send_stop_on, socket_identity, stdout_intact,
+    write_stdout,
 };
 use super::running::Fingerprint;
 use super::supervisor::{
@@ -1688,7 +1688,7 @@ pub(super) fn stop_checked(
     let changed = "supervisor endpoint changed while stop was being validated";
     if ended && unbound {
         if gone() {
-            return report_stopped(target, &[], json, &subject);
+            return report_stopped(target, &[], None, json, &subject);
         }
         let reason = record.map_or_else(|| changed.into(), |r| r.detail);
         return report_failure(
@@ -1719,7 +1719,7 @@ pub(super) fn stop_checked(
     let supervisor = match (&observed_supervisor, socket_identity(&control)) {
         (Ok(Some(before)), Ok(Some(now))) if *before == now => *before,
         (Ok(Some(_)), Ok(None)) if record.seen_live() && gone() => {
-            return report_stopped(target, &[], json, &subject);
+            return report_stopped(target, &[], None, json, &subject);
         }
         _ => return report_failure(&failure("stop-failed", changed), json),
     };
@@ -1764,13 +1764,13 @@ pub(super) fn stop_checked(
     // cannot acknowledge this reservation and would retain it as residue.
     // An unknown protocol similarly supplies no clear evidence.
     let reservation = (workspace
-        && record.workspace_protocol == Some(eon_workspace_protocol::v53::VERSION))
+        && record.workspace_protocol == Some(eon_workspace_protocol::current::VERSION))
     .then(|| recovery_stop::Reservation::try_new(&runtime, supervisor))
     .flatten();
     let stream = match connect_control(&control) {
         Ok(stream) => stream,
         Err(e) if e.kind == EndpointFailureKind::Dead && record.seen_live() && gone() => {
-            return report_stopped(target, &[], json, &subject);
+            return report_stopped(target, &[], None, json, &subject);
         }
         Err(error) => return report_failure(&failure("stop-failed", error.detail), json),
     };
@@ -1778,7 +1778,7 @@ pub(super) fn stop_checked(
     tests::CLOSE_AFTER_CONNECT.with(|listener| drop(listener.take()));
     match socket_identity(&control) {
         Ok(Some(id)) if id == supervisor => {}
-        Ok(None) if gone() => return report_stopped(target, &[], json, &subject),
+        Ok(None) if gone() => return report_stopped(target, &[], None, json, &subject),
         _ => {
             return report_failure(
                 &failure(
@@ -1812,7 +1812,7 @@ pub(super) fn stop_checked(
             ),
             json,
         ),
-        Err(error) if error.cut && gone() => report_stopped(target, &[], json, &subject),
+        Err(error) if error.cut && gone() => report_stopped(target, &[], None, json, &subject),
         Err(error) => report_failure(&failure("stop-failed", error.detail), json),
     }
 }

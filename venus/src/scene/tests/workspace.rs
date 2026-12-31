@@ -1677,6 +1677,9 @@ fn close_stack_prompt_words_each_end_and_lists_every_terminal() {
         busy,
     };
     let scope = |end, terminals: Vec<CloseTerminal>, untracked: Vec<UntrackedRun>| CloseScope {
+        workspace: "s1".into(),
+        tab: Some("t1".into()),
+        stopped: vec![],
         conditional: false,
         required_ids: Vec::new(),
         generation: "g7".into(),

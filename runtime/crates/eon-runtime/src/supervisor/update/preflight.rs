@@ -744,7 +744,8 @@ fn validate_check(
     check_host_versions(&check.hosts)?;
     let scope = Scope {
         header: Header {
-            namespace: root
+            namespace: std::path::absolute(root)
+                .map_err(|e| failed(e.to_string()))?
                 .to_str()
                 .ok_or_else(|| failed("invalid checkpoint namespace".into()))?
                 .into(),

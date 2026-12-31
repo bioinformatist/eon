@@ -883,6 +883,9 @@ fn activating_a_tab_returns_to_its_panes_only_when_it_is_already_shown() {
 pub(in crate::application) fn close_scope(pane: &str) -> CloseScope {
     use eon_workspace_protocol::current::{CloseTerminal, TargetId, TerminalTarget};
     CloseScope {
+        workspace: "s1".into(),
+        tab: Some("t1".into()),
+        stopped: vec![],
         conditional: false,
         required_ids: Vec::new(),
         generation: "g7".into(),
@@ -2093,6 +2096,7 @@ fn locked_stop_incomplete_names_the_window() {
         snapshot.running.as_mut().unwrap().this.window = window.map(String::from);
         app.handle_workspace(WorkspaceEvent::Response(Response::Snapshot(snapshot)));
         app.handle_workspace(WorkspaceEvent::Response(Response::Failure(Failure {
+            checkpoint: None,
             code: "stop-incomplete".into(),
             detail: format!("window cleanup is incomplete; retry `{supplied}`"),
         })));
@@ -2140,6 +2144,20 @@ fn a_stack_close_answer_is_the_confirm_before_its_ticket() {
             (Some((close_scope("p3"), consented)), None)
         );
     }
+    let mut stopped = close_scope("p3");
+    stopped.terminals.clear();
+    stopped.untracked.clear();
+    stopped.stopped.push("terminal-3".into());
+    assert_eq!(
+        run(
+            pending(false),
+            &[
+                WorkspaceEvent::Response(Response::Confirm(stopped.clone())),
+                answered(7)
+            ]
+        ),
+        (Some((stopped, false)), None)
+    );
     // The `Confirm` itself asks nothing: the ticket does.
     assert_eq!(run(pending(false), &[confirm("p3")]).0, None);
     // A slow notice between the request and its answer changes nothing.
@@ -2446,6 +2464,7 @@ fn a_stack_close_consent_repeats_exactly_what_was_listed() {
     assert_eq!(
         consent_of(&scope),
         CloseConsent {
+            stopped: vec![],
             workspace: "s1".into(),
             tab: Some("t1".into()),
             check_busy: false,

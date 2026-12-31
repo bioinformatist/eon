@@ -495,7 +495,8 @@ impl WorkspaceModel {
                                 .recovery
                                 .as_ref()
                                 .filter(|r| {
-                                    r.state == eon_workspace_protocol::current::RecoveryState::Degraded
+                                    r.state
+                                        == eon_workspace_protocol::current::RecoveryState::Degraded
                                 })
                                 .map(|r| bounded(format!("Eon {}: {}", r.code, r.detail)))
                         })

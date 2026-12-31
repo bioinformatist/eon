@@ -2080,6 +2080,7 @@ fn a_rune_modal_unmount_keeps_a_pending_stack_close_and_terminal_focus() {
         Outgoing::Action(WorkspaceAction::CloseColumn {
             pane: "p1".into(),
             consent: Some(CloseConsent {
+                stopped: vec![],
                 workspace: "s1".into(),
                 tab: Some("t1".into()),
                 check_busy: false,
@@ -9229,6 +9230,7 @@ fn only_the_last_selection_answer_can_restore_terminal_input() {
             _ => {
                 app.handle_workspace(WorkspaceEvent::Response(Response::Failure(
                     eon_workspace_protocol::current::Failure {
+                        checkpoint: None,
                         code: "denied".into(),
                         detail: "refused".into(),
                     },
@@ -9734,6 +9736,7 @@ fn close_waits_for_the_snapshot_after_hidden_popups_overflow() {
             }
             "refused" | "retry" => app.handle_workspace(WorkspaceEvent::Response(
                 Response::Failure(eon_workspace_protocol::current::Failure {
+                    checkpoint: None,
                     code: "denied".into(),
                     detail: "refused".into(),
                 }),
@@ -10218,6 +10221,7 @@ fn enter_for_a_retired_last_tab_warning_never_reaches_the_shell() {
             "lost" => app.handle_workspace(WorkspaceEvent::AnswersLostThrough(ticket)),
             _ => {
                 let failure = Failure {
+                    checkpoint: None,
                     code: "pane-close-failed".into(),
                     detail: "refused".into(),
                 };
@@ -10871,6 +10875,7 @@ fn terminal_failures_outrank_workspace_notice() {
             app.handle_transport(Server(ServerMessage::Attached));
         }
         app.handle_workspace(WorkspaceEvent::Response(Response::Failure(Failure {
+            checkpoint: None,
             code: "zoom-refused".into(),
             detail: "cannot zoom".into(),
         })));
@@ -10930,6 +10935,7 @@ fn a_zoom_refusal_outranks_copy_success_and_omitted_images_but_not_a_failed_writ
     clipboard_written(app, attachment, Standard, WriteOrigin::Selection, true);
     assert_eq!(app.status(), "Text copied to the native clipboard.");
     app.handle_workspace(WorkspaceEvent::Response(Response::Failure(Failure {
+        checkpoint: None,
         code: "zoom-refused".into(),
         detail: "cannot zoom".into(),
     })));

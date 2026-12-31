@@ -1,7 +1,7 @@
 //! Durable workspace changes at the control and registry reply boundaries.
 use super::*;
 use crate::checkpoint::{Core, recovery::Error};
-use eon_workspace_protocol::v53::{CheckpointEffect, Durability};
+use eon_workspace_protocol::current::{CheckpointEffect, Durability};
 
 pub(super) fn tracks_checkpoint(action: &Action) -> bool {
     use WorkspaceAction::*;
@@ -39,7 +39,9 @@ pub(super) fn tracks_checkpoint(action: &Action) -> bool {
         | Action::NextAttention
         | Action::PreviousAttention
         | Action::EditTerminalHistory { .. } => true,
-        Action::InputLock(_)
+        Action::Protect(_)
+        | Action::Unprotect(_)
+        | Action::InputLock(_)
         | Action::ToggleSidebar
         | Action::SetSidebar { .. }
         | Action::ReadTerminal { .. }
@@ -103,10 +105,7 @@ pub(super) fn persistence_error(
     registrations: Vec<String>,
     removed_placeholders: Vec<String>,
 ) -> Failure {
-    let uncertain = matches!(
-        error,
-        Error::Publish(crate::private_file::PublishError::Uncertain(_))
-    );
+    let uncertain = error.uncertain();
     let effect = !started.is_empty() || !stopped.is_empty() || !registrations.is_empty();
     let (code, stopped) = if effect || uncertain {
         ("checkpoint-failed", stopped)
@@ -262,7 +261,7 @@ pub(super) fn dispatch(
     if shutdown {
         return (reply, shutdown);
     }
-    if let Some(mut error) = state.start_pump.durability.action_failure.take() {
+    if let Some((mut error, revision)) = state.start_pump.durability.action_failure.take() {
         if let (Some(created), Some(members)) = (created, &mut state.workspaces) {
             members.retain_failed_registration(created);
         }
@@ -275,7 +274,10 @@ pub(super) fn dispatch(
             error = progress;
         }
         if error.checkpoint.is_some() {
-            state.start_pump.durability.last_checkpoint_failure = Some(error.clone());
+            state
+                .start_pump
+                .durability
+                .report_failure(error.clone(), revision);
         }
         return (
             ControlResponse::Workspace(Response::Failure(error)),
@@ -305,16 +307,15 @@ pub(super) fn dispatch(
             .into_iter()
             .filter(|id| !slots.contains(id))
             .collect();
-        if reversible
-            && !matches!(
-                error,
-                Error::Publish(crate::private_file::PublishError::Uncertain(_))
-            )
-        {
+        if reversible && !error.uncertain() {
             state.workspaces = old;
         }
+        let revision = error.unconfirmed_revision();
         let failure = persistence_error(error, started, stopped, registered, removed);
-        state.start_pump.durability.last_checkpoint_failure = Some(failure.clone());
+        state
+            .start_pump
+            .durability
+            .report_failure(failure.clone(), revision);
         reply = ControlResponse::Workspace(Response::Failure(failure));
     } else if let ControlResponse::Workspace(Response::Snapshot(snapshot)) = &mut reply {
         // Independent navigation may have completed while the directory synced.
@@ -338,7 +339,7 @@ mod tests {
         let generation = "g1-00000000000000000000000000000001";
         let runtime = crate::generation::generation_directory(&root, generation);
         prepare_runtime(&runtime).unwrap();
-        let (run, peer, _) = sessions::tests::tombstoned_session(
+        let (run, peer, _) = sessions::tests::discoverable_tombstone(
             &runtime,
             1,
             orbit_protocol::management::TerminationReason::NaturalExit,
@@ -380,13 +381,31 @@ mod tests {
             .unwrap();
         let control = ControlListener::bind(&runtime.join("eon.sock")).unwrap();
         let log = state.log.clone();
-        let cleanup = GenerationCleanup::new(&runtime, &log);
+        let cleanup = GenerationCleanup::new(&runtime, &log, None);
         state
             .start_pump
             .refuse_checkpoint("storage unavailable".into());
         drop(peer);
         let (reply, shutdown) = dispatch_control_request(
             Request {
+                consent: None,
+                id: "last-close-preview".into(),
+                caller: None,
+                action: Action::ClosePane { pane: pane.clone() },
+            },
+            &mut state,
+            &inputs,
+            &root,
+            &runtime,
+            generation,
+        );
+        assert!(!shutdown);
+        let ControlResponse::Workspace(Response::Confirm(scope)) = reply else {
+            panic!("{reply:?}")
+        };
+        let (reply, shutdown) = dispatch_control_request(
+            Request {
+                consent: scope.consent().map(Box::new),
                 id: "last-close".into(),
                 caller: None,
                 action: Action::ClosePane { pane },
@@ -397,7 +416,7 @@ mod tests {
             &runtime,
             generation,
         );
-        assert!(shutdown);
+        assert!(shutdown, "{reply:?}");
         assert!(
             matches!(reply, ControlResponse::Workspace(Response::Ended(_))),
             "{reply:?}"
@@ -457,6 +476,7 @@ mod tests {
         };
         let rename = |id: &str, name: &str, state: &mut SupervisorState| {
             let request = Request {
+                consent: None,
                 id: id.into(),
                 caller: None,
                 action: Action::RenamePane {
@@ -521,6 +541,7 @@ mod tests {
         fs::rename(&canonical, &original_file).unwrap();
         fs::create_dir(&canonical).unwrap();
         let create = Request {
+            consent: None,
             id: "new-session".into(),
             caller: None,
             action: Action::Workspace(WorkspaceAction::NewWorkspace {
@@ -596,6 +617,7 @@ mod tests {
         );
         let baseline = disk().revision;
         let select = Request {
+            consent: None,
             id: "select".into(),
             caller: None,
             action: Action::Workspace(WorkspaceAction::SwitchWorkspace {
@@ -652,6 +674,7 @@ mod tests {
 
         let original = first.sessions[0].persistent_id.clone().unwrap();
         let back = Request {
+            consent: None,
             id: "back".into(),
             caller: None,
             action: Action::Workspace(WorkspaceAction::SwitchWorkspace {
@@ -685,6 +708,7 @@ mod tests {
             .unwrap()
             .unwrap();
         let request = Request {
+            consent: None,
             id: "registry".into(),
             caller: None,
             action: Action::Workspace(WorkspaceAction::RenameWorkspace {

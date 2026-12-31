@@ -117,6 +117,10 @@ pub(super) enum ControlResponse {
 /// What a control client sent: the Reserved Stop of a generation, or a
 /// versioned request.
 #[derive(Debug, PartialEq)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "bounded decoded request stays inline in its single control client"
+)]
 pub(super) enum Incoming {
     Stop(String),
     Request(Request),

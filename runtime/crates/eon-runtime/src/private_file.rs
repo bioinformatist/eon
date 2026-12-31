@@ -354,8 +354,20 @@ pub(super) fn publish_checked(
     observed: Option<(SocketIdentity, Option<SocketIdentity>)>,
     sync_directory: impl FnOnce(&File) -> io::Result<()>,
 ) -> Result<Result<(), String>, String> {
-    let mode = if unique { PublishMode::Unserialized } else { PublishMode::Replace };
-    publication_outcome(publish_with_sync(path, bytes, mode, observed, |_| Ok(()), sync_directory))
+    let mode = if unique {
+        PublishMode::Unserialized
+    } else {
+        PublishMode::Replace
+    };
+    publication_outcome(publish_with_sync(
+        path,
+        bytes,
+        mode,
+        observed,
+        |_| Ok(()),
+        sync_directory,
+        &mut None,
+    ))
 }
 
 fn publication_outcome(result: Result<File, PublishError>) -> Result<Result<(), String>, String> {
@@ -431,7 +443,18 @@ pub(super) fn publish_with(
     mode: PublishMode,
     before: impl FnMut(Stage) -> Result<(), PublishError>,
 ) -> Result<File, PublishError> {
-    publish_with_sync(path, bytes, mode, None, before, File::sync_all)
+    publish_with_receipt(path, bytes, mode, before, &mut None)
+}
+
+/// Retain the actual open object if rename succeeded but its sync did not.
+pub(super) fn publish_with_receipt(
+    path: &Path,
+    bytes: &[u8],
+    mode: PublishMode,
+    before: impl FnMut(Stage) -> Result<(), PublishError>,
+    receipt: &mut Option<File>,
+) -> Result<File, PublishError> {
+    publish_with_sync(path, bytes, mode, None, before, File::sync_all, receipt)
 }
 
 fn publish_with_sync(
@@ -441,6 +464,7 @@ fn publish_with_sync(
     observed: Option<(SocketIdentity, Option<SocketIdentity>)>,
     mut before: impl FnMut(Stage) -> Result<(), PublishError>,
     sync_directory: impl FnOnce(&File) -> io::Result<()>,
+    receipt: &mut Option<File>,
 ) -> Result<File, PublishError> {
     let directory = path
         .parent()
@@ -508,7 +532,11 @@ fn publish_with_sync(
         published = true;
         before(Stage::DirectorySync)
             .map_err(PublishError::into_detail)
-            .and_then(|()| { handle.check()?; sync_directory(&handle.file).map_err(|e| format!("cannot sync {}: {e}", handle.path.display())) })
+            .and_then(|()| {
+                handle.check()?;
+                sync_directory(&handle.file)
+                    .map_err(|e| format!("cannot sync {}: {e}", handle.path.display()))
+            })
             .map_err(|detail| {
                 PublishError::Uncertain(format!(
                     "{} publication is uncertain after rename: {detail}",
@@ -519,7 +547,15 @@ fn publish_with_sync(
     if !published && validate(&file, &temporary, effective_uid()).is_ok() {
         let _ = fs::remove_file(&temporary);
     }
-    result.map(|()| file)
+    match result {
+        Ok(()) => Ok(file),
+        Err(error) => {
+            if published {
+                *receipt = Some(file);
+            }
+            Err(error)
+        }
+    }
 }
 
 #[cfg(test)]

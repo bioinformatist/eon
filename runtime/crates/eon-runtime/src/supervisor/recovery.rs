@@ -4,11 +4,12 @@ use crate::checkpoint::{
     Header,
     recovery::{Archive, Error, Source},
 };
-use eon_workspace_protocol::v53::{Recovery, RecoveryState};
+use eon_workspace_protocol::current::{Recovery, RecoveryState};
 
 pub(super) fn header(root: &Path, identity: &Identity) -> Result<Header, String> {
     Ok(Header {
-        namespace: root
+        namespace: std::path::absolute(root)
+            .map_err(|e| e.to_string())?
             .to_str()
             .ok_or("checkpoint-unavailable: namespace is not UTF-8")?
             .into(),
@@ -131,7 +132,7 @@ pub(super) fn open(
     report.detail.truncate(
         report
             .detail
-            .floor_char_boundary(eon_workspace_protocol::v53::MAX_DETAIL_BYTES),
+            .floor_char_boundary(eon_workspace_protocol::current::MAX_DETAIL_BYTES),
     );
     set.set_recovery(report);
     Ok((set, target))
@@ -157,9 +158,12 @@ impl SupervisorState {
                     self.start_pump.refuse_checkpoint(error.to_string());
                     self.start_pump.durability.recovery_retry = Some(retry);
                 }
+                let revision = error.unconfirmed_revision();
                 let failure = structural::persistence_error(error, vec![], vec![], vec![], vec![]);
                 if failure.checkpoint.is_some() {
-                    self.start_pump.durability.last_checkpoint_failure = Some(failure.clone());
+                    self.start_pump
+                        .durability
+                        .report_failure(failure.clone(), revision);
                 }
                 failure
             })
@@ -179,7 +183,9 @@ impl SupervisorState {
             .to_owned();
         let root = Path::new(&retry.header.namespace);
         validate_private_directory(root).map_err(Error::Io)?;
-        if !Namespace::from_root(root).admits_lifetime(&runtime) {
+        if !std::path::absolute(&runtime)
+            .is_ok_and(|runtime| Namespace::from_root(root).admits_lifetime(&runtime))
+        {
             return Err(Error::Io("invalid recovery lifetime directory".into()));
         }
         let identity = Identity::read(&runtime).map_err(Error::Io)?;

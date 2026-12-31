@@ -473,7 +473,7 @@ fn preview_selection(
         let Action::FocusAttention { tab, target } = action else {
             return None;
         };
-        next.jump(&request.id, caller, &workspace, &tab, &target)
+        next.jump(&request.id, caller, &workspace, &tab, &target, None)
             .ok()?;
     } else {
         next.apply_action(

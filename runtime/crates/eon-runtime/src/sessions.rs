@@ -148,7 +148,13 @@ impl ReadyClaim {
                 self.path.display()
             ));
         }
-        cleanup_record_with(&self.path, self.object, true, PairCleanup::WithRecord, || {})
+        cleanup_record_with(
+            &self.path,
+            self.object,
+            true,
+            PairCleanup::WithRecord,
+            || {},
+        )
     }
 }
 
@@ -686,7 +692,7 @@ pub(super) fn recover_sessions(
 ) -> Result<(Vec<RunningSession>, bool), String> {
     let (candidates, scan) = startup_candidates(runtime, mode, generation, deadline)?;
     let sessions = acquire_runs(candidates, orbit_logs, deadline)?;
-    settle_recovered_sessions(runtime, sessions, deadline, mode, false, scan)
+    settle_recovered_sessions(runtime, sessions, deadline, mode, scan)
 }
 
 pub(super) fn settle_recovered_sessions(
@@ -694,11 +700,11 @@ pub(super) fn settle_recovered_sessions(
     sessions: Vec<RunningSession>,
     deadline: Instant,
     mode: LaunchMode,
-    retain_picker: bool,
     scan: Scan,
 ) -> Result<(Vec<RunningSession>, bool), String> {
-    // A pending tab's pair is stopped, never adopted as a pane (EON-C18); a
-    // committed tab's Files carries no marker and recovers as a pane.
+    // Workspace recovery retains acquired pickers as live runs (EON-C18).
+    // Terminal-mode recovery still settles an old marked pair before starting.
+    let retain_picker = mode == LaunchMode::Workspace;
     let (pairs, sessions): (Vec<_>, Vec<_>) = sessions.into_iter().partition(|session| {
         !retain_picker
             && fs::symlink_metadata(pending_pair_marker(&session.endpoint))
@@ -708,7 +714,11 @@ pub(super) fn settle_recovered_sessions(
     let fixed = sessions.is_empty() && (mode == LaunchMode::Terminal || recovered_pair);
     // These starts must claim terminal-1 even while its old host finishes exiting.
     if fixed && let Some(object) = scan.first {
-        cleanup_record(&runtime.join("orbit.sock.record"), object, scan.pair_cleanup())?;
+        cleanup_record(
+            &runtime.join("orbit.sock.record"),
+            object,
+            scan.pair_cleanup(),
+        )?;
     }
     for mut pair in pairs {
         pair.reap = Reap::Startup(fixed && pair.number == 1);
@@ -737,9 +747,7 @@ pub(super) fn settle_recovered_sessions(
                 && endpoint
                     .file_stem()
                     .and_then(OsStr::to_str)
-                    .is_some_and(|stem| {
-                        session_number(stem).is_some() || (!retain_picker && stem == "orbit")
-                    })
+                    .is_some_and(|stem| session_number(stem).is_some() || stem == "orbit")
         };
         if let Some(endpoint) = path.as_os_str().as_bytes().strip_suffix(b".pending")
             && canonical(Path::new(OsStr::from_bytes(endpoint)))
@@ -812,7 +820,11 @@ pub(super) struct Scan {
 
 impl Scan {
     fn pair_cleanup(&self) -> PairCleanup {
-        if self.recovery { PairCleanup::RecoverySweep } else { PairCleanup::WithRecord }
+        if self.recovery {
+            PairCleanup::RecoverySweep
+        } else {
+            PairCleanup::WithRecord
+        }
     }
 }
 
@@ -834,7 +846,10 @@ pub(super) fn startup_candidates(
     generation: &str,
     deadline: Instant,
 ) -> Result<(Vec<ManagedCandidate>, Scan), String> {
-    let mut scan = Scan { recovery: mode == LaunchMode::Workspace, ..Scan::default() };
+    let mut scan = Scan {
+        recovery: mode == LaunchMode::Workspace,
+        ..Scan::default()
+    };
     let candidates = discover(runtime, mode, generation, &[], deadline, &mut scan, |_| {})?;
     check_live_bound(candidates.len())?;
     Ok((candidates, scan))
@@ -954,8 +969,15 @@ fn reconcile_if_ended(
             if !recorded_process_is_dead(identity)? {
                 return Ok(false);
             }
-            retire_dead_run(record_path, object, identity, None, deadline, scan.pair_cleanup())
-                .map_err(wait_error)?;
+            retire_dead_run(
+                record_path,
+                object,
+                identity,
+                None,
+                deadline,
+                scan.pair_cleanup(),
+            )
+            .map_err(wait_error)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -2781,7 +2803,7 @@ pub(super) fn start_orbit(
         Some(log),
     ).map_err(|error| format!("{error}; command was not started; safe to retry after correcting the launch configuration"))?;
     let (orbit_stderr, orbit_log) =
-        diagnostics::open_orbit_log(log, component_generation, session_id, &run_id)
+        diagnostics::open_orbit_log(log, component_generation, session_id, run_id)
             .map(|(file, path)| (Stdio::from(file), Some(path)))
             .unwrap_or_else(|error| {
                 log.note(&format!(
@@ -5409,6 +5431,28 @@ pub(crate) mod tests {
         reason: TerminationReason,
     ) -> (RunningSession, UnixStream, Tombstone) {
         tombstoned_host(root, number, reason, None)
+    }
+
+    pub(crate) fn discoverable_tombstone(
+        root: &Path,
+        number: usize,
+        reason: TerminationReason,
+    ) -> (RunningSession, UnixStream, Tombstone) {
+        let (mut session, peer, mut tombstone) = tombstoned_session(root, number, reason);
+        session.identity.management.path = super::artifact_path(&session.endpoint, ".management")
+            .as_os_str()
+            .as_bytes()
+            .to_vec();
+        tombstone.identity = session.identity.clone();
+        let path = super::artifact_path(&session.endpoint, ".record");
+        fs::rename(&session.record, &path).unwrap();
+        fs::write(
+            &path,
+            management::encode_record(&ManagementRecord::Tombstone(tombstone.clone())).unwrap(),
+        )
+        .unwrap();
+        session.record = path;
+        (session, peer, tombstone)
     }
 
     pub(crate) fn wait_for_host(session: &mut RunningSession) {
@@ -8517,9 +8561,16 @@ pub(crate) mod tests {
         let run = || {
             let mode = super::LaunchMode::Workspace;
             let deadline = Instant::now() + SESSION_CLEANUP_TIMEOUT;
-            let candidates = super::startup_candidates(&root, mode, TEST_GENERATION, deadline)?;
+            let (candidates, scan) =
+                super::startup_candidates(&root, mode, TEST_GENERATION, deadline)?;
             let live = super::acquire_runs(candidates, None, deadline)?;
-            super::settle_recovered_sessions(&root, live, deadline, true)
+            super::settle_recovered_sessions(
+                &root,
+                live,
+                deadline,
+                super::LaunchMode::Workspace,
+                scan,
+            )
         };
         thread::scope(|scope| {
             let (ctrl, peer) = UnixStream::pair().unwrap();

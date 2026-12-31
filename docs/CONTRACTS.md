@@ -2181,7 +2181,7 @@ names its socket. CLI JSON names a session `session` and a terminal
   conversation.
   Amended on 2026-12-25 (approved by eon-desk) by `eon-reboot-restore-im8y.2`:
   Saved and Discard operate on EON-C45 files without a window.
-  Amended on 2026-12-24 (approved by eon-desk) by `eon-remote-workspaces-52i4.6`: EONW v53, and pins and tags survive same-boot checkpoint recovery.
+  Amended on 2026-12-24 (approved by eon-desk) by `eon-remote-workspaces-52i4.6`: EONW v54, and pins and tags survive same-boot checkpoint recovery.
 - **Consumer:** One local CLI or approved composition controlling a live Eon
   supervisor.
 - **Trigger:** The client submits one versioned session or supervisor-lifecycle
@@ -2945,11 +2945,11 @@ names its socket. CLI JSON names a session `session` and a terminal
   `name:` prefix. Tab, pane and popup request fields require the matching
   `tN`, `pN` and `uN` forms with canonical positive u64 decimal N. A field
   accepting several kinds accepts only its documented kinds.
-  In EONW v53, `ClosePane`, `CloseTab`, `CloseWorkspace`,
+  In EONW v54, `ClosePane`, `CloseTab`, `CloseWorkspace`,
   `DismissPopup` and popup toggles take optional `CloseConsent`, as does
   `CloseColumn`. It names a canonical `g1-` generation, the session ID
   (`workspace`, `sN`), the tab ID (`tab`, `tN`, absent for session close),
-  `end`, `runs`, `check_busy` and `override_ids`. Empty runs state only the
+  `end`, `runs`, `check_busy`, `override_ids` and the exact stopped slot IDs. Empty runs and stopped slots state only the
   greatest permitted end (`target`, `session` or `window`). No consent on
   pane or tab close allows any end but still checks busy. CLI pane and tab
   requests always check busy. Venus can omit the busy check without
@@ -2959,6 +2959,9 @@ names its socket. CLI JSON names a session `session` and a terminal
   end (`column`, `session` or `window`). Clients copy canonical place IDs
   from the target, never from the session display name.
   `Confirm(CloseScope)` carries the current consequence and affected runs.
+  Its workspace and optional tab name the canonical place even without live
+  runs; stopped slots are separate from live runs. An empty Stack still asks
+  and removes only the confirmed stopped slots, without issuing a Stop.
   Its `pane` may be absent when there is no pane anchor. A consequence-only
   question may have empty run lists. `conditional` means a surviving popup
   can prevent the stated end. Nonempty run consent must match the generation and place and name every live run that the close would stop. Column close requires the exact set. A higher consequence requires new
@@ -3006,7 +3009,7 @@ names its socket. CLI JSON names a session `session` and a terminal
   ASCII punctuation keys). Other payload layouts, the six-byte prefix and
   Reserved Stop remain unchanged. Workspace requests and snapshots keep
   exact-version admission.
-  EONW v53 carries recovery state and checkpoint failures. An optional value is
+  EONW v54 carries recovery state and checkpoint failures. An optional value is
   one presence byte, 0 or 1, followed by the value when it is 1.
   A Failure appends an optional checkpoint effect after its code and detail:
   one durability byte (0 failed, 1 uncertain), then three counted ID lists in
@@ -3848,7 +3851,7 @@ popup or automatic tutorial launch.
 
 ## EON-C11 — Runtime generations and presentation
 
-EONW v53 leaves the six-byte prefix and Reserved Stop unchanged and rejects mismatched ordinary workspace requests.
+EONW v54 leaves the six-byte prefix and Reserved Stop unchanged and rejects mismatched ordinary workspace requests.
 
 - Amended on 2026-12-22 (approved by eon-desk under the contract-text decision right) by `eon-yody0`: A lifetime directory also holds `dds.sock`, its
   Files Yazis' shared socket. Cleanup removes it by exact name and only once
@@ -7958,7 +7961,7 @@ A missing or nonexecutable agy is `start`; an invalid reset timestamp is
   input is sent. Estimated shared Rust LOC: Child B, +362 production /
   +288 test. Typed send guard and mixed-version refusal proof remains open.
   Amended on 2026-12-24 (approved by eon-desk under Lucca's delegation) by `eon-t8uh9`: `--if-agent`.
-  Amended on 2026-12-24 (approved by eon-desk) by `eon-remote-workspaces-52i4.6`: the request travels in EONW v53.
+  Amended on 2026-12-24 (approved by eon-desk) by `eon-remote-workspaces-52i4.6`: the request travels in EONW v54.
 - **Consumer:** An agent or script running as the person's user, in an Eon
   terminal or outside one.
 - **Trigger:**
@@ -8181,7 +8184,7 @@ A missing or nonexecutable agy is `start`; an invalid reset timestamp is
   - No failure changes focus or session state.
 - **Owner:**
   - Eon Runtime: policy, TEXT and `--key` validation, target resolution, the
-    Enter delay, the current EONW request (v53) and the CLI projection;
+    Enter delay, the current EONW request (v54) and the CLI projection;
   - Orbit: ORB-C5 lease input (management v11), owning terminal-state-aware
     key encoding.
 - **Boundary:** None of the following:

@@ -347,7 +347,7 @@ fn acknowledged_navigation_survives_a_failed_structural_write() {
 #[test]
 fn failed_checkpoint_on_natural_exit_keeps_other_terminals_serviceable() {
     use crate::control::{ControlResponse::Workspace, send_action};
-    use eon_workspace_protocol::v53::{Action, Response, WorkspaceAction};
+    use eon_workspace_protocol::current::{Action, Response, WorkspaceAction};
 
     let mut fixture = Fixture::start_persistent(Some("checkpoint-rename-gate"));
     let listener = UnixListener::bind(fixture.root.join("worker.sock")).unwrap();
@@ -405,7 +405,7 @@ fn failed_checkpoint_on_natural_exit_keeps_other_terminals_serviceable() {
 #[test]
 fn start_serves_existing_terminals_during_intent_and_confirmation() {
     use crate::control::{ControlResponse::Workspace, send_action};
-    use eon_workspace_protocol::v53::{Action, Response, Side, WorkspaceAction};
+    use eon_workspace_protocol::current::{Action, Response, Side, WorkspaceAction};
     let mut fixture = Fixture::start_persistent(Some("checkpoint-writer-gate"));
     let listener = UnixListener::bind(fixture.root.join("worker.sock")).unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -541,9 +541,9 @@ fn start_serves_existing_terminals_during_intent_and_confirmation() {
 fn use_terminal_while_publishing(
     socket: &Path,
     target: &str,
-) -> eon_workspace_protocol::v53::Snapshot {
+) -> eon_workspace_protocol::current::Snapshot {
     use crate::control::{ControlResponse::Workspace, send_action};
-    use eon_workspace_protocol::v53::{Action, Response, TerminalInput, WorkspaceAction};
+    use eon_workspace_protocol::current::{Action, Response, TerminalInput, WorkspaceAction};
     let action = |request| send_action(socket, request).unwrap();
     assert!(matches!(
         action(Action::ReadTerminal {
@@ -575,7 +575,7 @@ fn use_terminal_while_publishing(
 }
 
 fn serve_while_publishing(rollback: bool) {
-    use eon_workspace_protocol::v53::Action;
+    use eon_workspace_protocol::current::Action;
     let fault = if rollback {
         "checkpoint-rename-gate"
     } else {
@@ -585,7 +585,7 @@ fn serve_while_publishing(rollback: bool) {
     let listener = UnixListener::bind(fixture.root.join("worker.sock")).unwrap();
     listener.set_nonblocking(true).unwrap();
     use crate::control::{ControlResponse::Workspace, send_action};
-    use eon_workspace_protocol::v53::{Response, Side, WorkspaceAction};
+    use eon_workspace_protocol::current::{Response, Side, WorkspaceAction};
     // Give each live terminal its own column. Focusing the other column is
     // selection-only, so it can proceed while the rename awaits storage.
     let socket = fixture.path("eon.sock");
@@ -671,7 +671,7 @@ fn serve_while_publishing(rollback: bool) {
     assert!(
         matches!(rename_reply, Workspace(Response::Failure(ref f))
         if f.code == "checkpoint-failed" && f.checkpoint.as_ref().is_some_and(
-            |effect| effect.durability == eon_workspace_protocol::v53::Durability::Uncertain
+            |effect| effect.durability == eon_workspace_protocol::current::Durability::Uncertain
         )),
         "{rename_reply:?}"
     );

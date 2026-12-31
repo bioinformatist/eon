@@ -5636,7 +5636,19 @@ fn initial_command_survives_only_a_retryable_start_on_its_own_tab() {
                 assert_eq!(snapshot_sessions(&window.inspect("after-refusal")), before);
                 assert!(!initial.exists());
                 run(&hide);
-                let args = process::cmdline(live_identity(&initial).process_id);
+                let snapshot = window.inspect("retried-initial");
+                let pane = snapshot
+                    .tabs
+                    .iter()
+                    .find(|tab| tab.id == "t1")
+                    .unwrap()
+                    .panes()
+                    .next()
+                    .unwrap();
+                let args = process::cmdline(
+                    live_identity(Path::new(OsStr::from_bytes(&pane.endpoint))).process_id,
+                );
+                assert_ne!(pane.session, "terminal-1");
                 assert!(args.ends_with(b"sleep\x00300\x00"));
             }
             _ => {
@@ -6711,7 +6723,14 @@ fn damaged_checkpoint_keeps_real_runs_and_reopens_start_on_registration() {
 #[test]
 fn missing_pane_and_catalog_entry_survive_until_explicit_close_or_last_live_exit() {
     use eon_workspace_protocol::current::StoppedReason;
-    for mode in ["ended", "start-intent", "column"] {
+    for mode in [
+        "ended",
+        "start-intent",
+        "column",
+        "single-column",
+        "changed-catalog",
+        "dismiss-consent",
+    ] {
         let start_intent = mode == "start-intent";
         let window = PairWindow::new();
         let config = window.config.join("config.toml");
@@ -6767,7 +6786,15 @@ fn missing_pane_and_catalog_entry_survive_until_explicit_close_or_last_live_exit
             bytes[at - 1] = 0;
             fs::write(&path, bytes).unwrap();
         }
-        fs::write(&config, format!("{base}\n[popups.git]\nenabled = false\n")).unwrap();
+        if mode == "changed-catalog" {
+            fs::write(
+                &config,
+                format!("{base}\n[popups.git]\ncommand = ['eon-nu']\nkeep_alive = false\n"),
+            )
+            .unwrap();
+        } else {
+            fs::write(&config, format!("{base}\n[popups.git]\nenabled = false\n")).unwrap();
+        }
         let mut replacement = window.spawn(&[]);
         let restored = window.inspect("stopped-and-missing");
         let p = restored.tabs[0].panes().next().unwrap();
@@ -6785,7 +6812,7 @@ fn missing_pane_and_catalog_entry_survive_until_explicit_close_or_last_live_exit
             .iter()
             .find(|p| p.id == git.id)
             .unwrap();
-        assert!(popup.catalog_missing);
+        assert_eq!(popup.catalog_missing, mode != "changed-catalog");
         assert_eq!(popup.saved_label.as_deref(), Some("Saved Git"));
         assert_eq!(
             popup.launch_directory.as_deref(),
@@ -6810,6 +6837,69 @@ fn missing_pane_and_catalog_entry_survive_until_explicit_close_or_last_live_exit
             .ok_or_else(|| format!("{snapshot:?}"))
         })
         .unwrap();
+        if mode == "dismiss-consent" {
+            use eon_workspace_protocol::current::{CloseConsent, CloseEnd, PopupTarget};
+            let snapshot = window.inspect("before-popup-stop");
+            let request = Request {
+                consent: Some(Box::new(CloseConsent {
+                    generation: snapshot.generation.clone(),
+                    workspace: snapshot.workspace.clone(),
+                    tab: Some(snapshot.tabs[0].id.clone()),
+                    end: CloseEnd::Target,
+                    runs: vec![],
+                    stopped: vec![],
+                    check_busy: false,
+                    override_ids: vec![],
+                })),
+                id: "dismiss-limited".into(),
+                caller: None,
+                action: ProtocolAction::DismissPopup(PopupTarget {
+                    tab: snapshot.tabs[0].id.clone(),
+                    instance: git.id.clone(),
+                }),
+            };
+            let response = exchange(&window.control(), &request);
+            let Response::Confirm(scope) = response else {
+                panic!("{response:?}")
+            };
+            assert_eq!(scope.end, CloseEnd::Window);
+            assert_eq!(scope.terminals.len(), 1);
+            assert_eq!(scope.terminals[0].target.terminal, git.session);
+            assert!(scope.stopped.is_empty());
+            assert_eq!(
+                live_identity(&window.generation().join("terminal-3.sock")),
+                git_host
+            );
+            window.stop_generation(&mut replacement);
+            continue;
+        }
+        if mode == "single-column" || mode == "changed-catalog" {
+            assert!(window.eon(&["focus", &p.id, "--json"]).status.success());
+            assert_eq!(
+                live_identity(&window.generation().join("terminal-3.sock")),
+                git_host
+            );
+            let refused = window.eon(&["column", "close", &p.id, "--json"]);
+            assert_eq!(refused.status.code(), Some(1), "{refused:?}");
+            let scope: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+            assert_eq!(scope["close"]["end"], "column");
+            assert_eq!(scope["close"]["stopped"], serde_json::json!([p.session]));
+            assert_eq!(scope["close"]["terminals"], serde_json::json!([]));
+            let accepted = window.eon(&["column", "close", &p.id, "--yes", "--json"]);
+            assert!(accepted.status.success(), "{accepted:?}");
+            let surviving = window.inspect("after-removal");
+            assert!(surviving.tabs[0].columns.is_empty());
+            assert_eq!(
+                surviving.tabs[0].selected_popup.as_deref(),
+                Some(git.id.as_str())
+            );
+            assert_eq!(
+                live_identity(&window.generation().join("terminal-3.sock")),
+                git_host
+            );
+            window.stop_generation(&mut replacement);
+            continue;
+        }
         if mode == "column" {
             // A stopped-only tab coexists with the window's final live column.
             let parsed = |output: &Output| {
@@ -6841,6 +6931,7 @@ fn missing_pane_and_catalog_entry_survive_until_explicit_close_or_last_live_exit
             assert_eq!(scope["error"]["code"], "not-confirmed");
             assert_eq!(scope["close"]["end"], "column");
             assert_eq!(scope["close"]["terminals"].as_array().unwrap().len(), 0);
+            assert_eq!(scope["close"]["stopped"], serde_json::json!([p.session]));
             assert_eq!(
                 window.inspect("still-stopped").tabs[0]
                     .panes()
@@ -10298,11 +10389,19 @@ fn relative_runtime_root_without_a_session_checks_the_directory_before_spawn() {
 
     let mut retry = relative_runtime_command(&window, &["--dir"]);
     retry.arg(&window.root);
-    let versions = window.eon(&["versions"]);
-    let build = stdout(&versions).split_whitespace().nth(2).unwrap();
     let mut supervisor = window.start(retry);
-    let runtime = generation_runtime_for_build(&window.runtime, build);
-    wait_for_ready(&runtime.join("eon.sock"));
+    let control = poll_until("new live supervisor", WAIT, |_| {
+        let parent = generation_parent(&window.runtime);
+        let path = fs::read_dir(parent)
+            .map_err(|e| e.to_string())?
+            .flatten()
+            .map(|entry| entry.path().join("eon.sock"))
+            .find(|path| path.exists())
+            .ok_or("no control socket".to_string())?;
+        Ok::<_, String>(path)
+    })
+    .unwrap();
+    wait_for_ready(&control);
     window.stop_generation(&mut supervisor);
 }
 
@@ -10345,6 +10444,32 @@ fn relative_runtime_root_recovers_live_terminals_before_refusing_the_extra_tab()
     assert_eq!(recovered.tabs.len(), 1);
     assert_eq!(snapshot_sessions(&recovered), ["terminal-1", "terminal-2"]);
     assert_eq!(identities(), before);
+    window.stop_generation(&mut replacement);
+}
+
+#[test]
+fn relative_runtime_root_recovers_a_damaged_checkpoint_with_absolute_archive() {
+    let window = PairWindow::new();
+    let mut launch = relative_runtime_command(&window, &["--dir"]);
+    launch.arg(&window.root);
+    let mut first = window.start_ready(launch);
+    let generation = window.generation();
+    let host = live_identity(&generation.join("orbit.sock"));
+    window.crash(&mut first);
+    fs::write(
+        generation.join("recovery.checkpoint"),
+        b"damaged checkpoint",
+    )
+    .unwrap();
+    let mut launch = relative_runtime_command(&window, &["--dir"]);
+    launch.arg(&window.root);
+    let mut replacement = window.start_ready(launch);
+    let recovered = window.inspect("degraded-relative");
+    let report = recovered.recovery.unwrap();
+    let preserved = PathBuf::from(OsStr::from_bytes(&report.preserved_path.unwrap()));
+    assert!(preserved.is_absolute());
+    assert_eq!(fs::read(preserved).unwrap(), b"damaged checkpoint");
+    assert_eq!(live_identity(&generation.join("orbit.sock")), host);
     window.stop_generation(&mut replacement);
 }
 
@@ -18245,11 +18370,12 @@ while [ ! -e "$EON_TEST_STOP" ]; do sleep 0.01; done
     report(&pid, &arguments);
     window.crash(&mut supervisor);
     retired.push(std::mem::replace(&mut supervisor, start()));
-    // The recovered window has new tabs, and its agent still holds the conversation.
-    let kept = poll_until("the old tabs forgotten", WAIT, |_| {
+    // Recovery preserves the same tab and its agent conversation, rather than
+    // forgetting the original tab ID.
+    let kept = poll_until("the restored tab remembered", WAIT, |_| {
         let text = fs::read_to_string(&record).unwrap();
-        let forgotten = text.contains("\"remembered\":[]");
-        forgotten.then(|| text.clone()).ok_or(text)
+        let remembered = text.contains("\"tab\":\"t2\"");
+        remembered.then(|| text.clone()).ok_or(text)
     })
     .unwrap();
     assert!(kept.contains(&format!("\"pid\":{pid},")) && kept.contains(ID));
@@ -21126,6 +21252,7 @@ fn soak_old_retry_diagnostics_with_a_running_sibling() {
                 break;
             }
             let refusal = ProtocolFailure {
+                checkpoint: None,
                 code: "unavailable".into(),
                 detail: "window cleanup is incomplete; retry `eon window stop w-01234567`".into(),
             };
@@ -22776,6 +22903,9 @@ fn before_window_ends(action: ProtocolAction) -> Response {
     use eon_workspace_protocol::current as v;
     if let ProtocolAction::CloseColumn { pane, .. } = action {
         return Response::Confirm(v::CloseScope {
+            workspace: "s1".into(),
+            tab: Some("t1".into()),
+            stopped: vec![],
             conditional: false,
             required_ids: Vec::new(),
             generation: OTHER_BUILD.into(),
@@ -22798,6 +22928,8 @@ fn before_window_ends(action: ProtocolAction) -> Response {
     }
     assert!(matches!(action, ProtocolAction::Workspace(Action::Inspect)));
     Response::Snapshot(Snapshot {
+        checkpoint_failure: None,
+        recovery: None,
         focus: None,
         released_shortcuts: Default::default(),
         input_locked: false,
@@ -22830,6 +22962,7 @@ fn before_window_ends(action: ProtocolAction) -> Response {
             shortcut: v::PopupKey::Unbound,
         }],
         tabs: vec![Tab {
+            inert: false,
             id: "t1".into(),
             directory: b"/".to_vec(),
             pending: true,
@@ -22837,6 +22970,10 @@ fn before_window_ends(action: ProtocolAction) -> Response {
             selected_popup: Some("u1".into()),
             columns: vec![],
             popups: vec![Popup {
+                stopped_reason: None,
+                catalog_missing: false,
+                saved_label: None,
+                launch_directory: None,
                 id: "u1".into(),
                 entry: "files".into(),
                 session: "terminal-1".into(),
@@ -22931,6 +23068,7 @@ fn close_server(
                 }
                 ProtocolAction::Workspace(Action::Inspect) if request.caller.is_some() => {
                     encode_response(&Response::Failure(v::Failure {
+                        checkpoint: None,
                         code: "unknown-caller".into(),
                         detail: "caller belongs to another window".into(),
                     }))
@@ -22960,6 +23098,7 @@ fn close_server(
                         assert_eq!(pane, "p3");
                         scope.end = v::CloseEnd::Target;
                         scope.pane = Some(pane.clone());
+                        scope.tab = Some("t2".into());
                         let run = &mut scope.terminals[0];
                         run.target.tab = "t2".into();
                         run.target.id = TargetId::Pane(pane.clone());
@@ -22967,6 +23106,7 @@ fn close_server(
                         run.name = pane;
                         run.busy = true;
                     } else if session {
+                        scope.tab = None;
                         for n in 0..attempts {
                             let id = 7 + 2 * n;
                             scope.untracked.push(v::UntrackedRun {
@@ -23179,6 +23319,7 @@ fn a_pane_close_warns_about_incomplete_busy_lists() {
         unreachable!()
     };
     let pane = |n| v::Pane {
+        stopped_reason: None,
         id: format!("p{n}"),
         label: format!("p{n}"),
         pinned_name: None,

@@ -26,12 +26,29 @@ pub(crate) enum Error {
     Codec(super::Error),
     Io(String),
     Publish(PublishError),
+    // Only the completed Publish job can establish the exact renamed revision.
+    UnconfirmedRevision(u64, String),
     StaleRevision,
     TerminalHighWaterDecreased,
     SlotRemapped,
     Busy,
     Closed,
     WorkerEnded,
+}
+
+impl Error {
+    pub(crate) fn unconfirmed_revision(&self) -> Option<u64> {
+        match self {
+            Self::UnconfirmedRevision(revision, _) => Some(*revision),
+            _ => None,
+        }
+    }
+    pub(crate) fn uncertain(&self) -> bool {
+        matches!(
+            self,
+            Self::UnconfirmedRevision(..) | Self::Publish(PublishError::Uncertain(_))
+        )
+    }
 }
 
 type Completion = (u64, Result<(), Error>, Option<Checkpoint>);
@@ -142,6 +159,7 @@ fn read_for_confirmation(path: &Path) -> Result<Option<private_file::ReadFile>, 
 fn confirm(
     path: &Path,
     checkpoint: &Checkpoint,
+    receipt: &mut Option<fs::File>,
     mut before: impl FnMut(Stage) -> Result<(), PublishError>,
 ) -> Result<(), Error> {
     let runtime = path.parent().expect("checkpoint has a lifetime directory");
@@ -168,34 +186,44 @@ fn confirm(
     let mut disk = read_for_confirmation(path).map_err(Error::Io)?;
     let newly_published = disk.is_none();
     if newly_published {
-        let published =
-            private_file::publish_with(path, &expected, PublishMode::NoReplace, |stage| {
+        let published = private_file::publish_with_receipt(
+            path,
+            &expected,
+            PublishMode::NoReplace,
+            |stage| {
                 before(stage)?;
                 if stage == Stage::Rename {
                     directory.check()?;
                     require_owner()?;
                 }
                 Ok(())
+            },
+            receipt,
+        )
+        .map_err(|error| {
+            Error::Io(match error {
+                PublishError::Failed(detail)
+                    if private_file::object(path).is_ok_and(|entry| entry.is_some()) =>
+                {
+                    format!("{}: {detail}", unconfirmed_conflict(path))
+                }
+                error => error.into_detail(),
             })
-            .map_err(|error| {
-                Error::Io(match error {
-                    PublishError::Failed(detail)
-                        if private_file::object(path).is_ok_and(|entry| entry.is_some()) =>
-                    {
-                        format!("{}: {detail}", unconfirmed_conflict(path))
-                    }
-                    error => error.into_detail(),
-                })
-            })?;
-        let metadata = published
+        })?;
+        let metadata = receipt
+            .insert(published)
             .metadata()
             .map_err(|e| Error::Io(format!("cannot inspect {}: {e}", path.display())))?;
         disk = read_for_confirmation(path)
             .map_err(Error::Io)?
             .filter(|disk| disk.object == socket_identity_from(&metadata));
     }
+    let owner = receipt
+        .as_ref()
+        .and_then(|file| file.metadata().ok())
+        .map(|m| (m.dev(), m.ino()));
     let target = disk
-        .filter(|disk| disk.bytes == expected)
+        .filter(|disk| disk.bytes == expected && owner == Some((disk.object.0, disk.object.1)))
         .ok_or_else(|| Error::Io(unconfirmed_conflict(path)))?;
     if !newly_published {
         before(Stage::FileSync).map_err(Error::Publish)?;
@@ -278,6 +306,7 @@ impl Worker {
         let thread = thread::Builder::new()
             .name("eon-recovery-checkpoint".into())
             .spawn(move || {
+                let mut receipt = None;
                 while let Ok(work) = operations.recv() {
                     let completion = match work {
                         Work::Publish(core, source) => {
@@ -294,7 +323,7 @@ impl Worker {
                                     })
                                     .and_then(|(path, (checkpoint, object))| {
                                         let bytes = checkpoint.encode().map_err(Error::Codec)?;
-                                        let result = private_file::publish_with(
+                                        let result = private_file::publish_with_receipt(
                                             &path,
                                             &bytes,
                                             PublishMode::Replace,
@@ -308,7 +337,11 @@ impl Worker {
                                                 }
                                                 Ok(())
                                             },
+                                            &mut receipt,
                                         );
+                                        if result.is_ok() {
+                                            receipt = None;
+                                        }
                                         if matches!(result, Ok(_) | Err(PublishError::Uncertain(_)))
                                         {
                                             written = Some(checkpoint);
@@ -320,7 +353,7 @@ impl Worker {
                         }
                         Work::Confirm(checkpoint) => {
                             let result = path(&header).map_err(Error::Io).and_then(|path| {
-                                confirm(&path, &checkpoint, |stage| {
+                                confirm(&path, &checkpoint, &mut receipt, |stage| {
                                     before(stage)?;
                                     if stage == Stage::Rename
                                         && worker_cancelled.load(Ordering::Acquire)
@@ -330,6 +363,9 @@ impl Worker {
                                     Ok(())
                                 })
                             });
+                            if result.is_ok() {
+                                receipt = None;
+                            }
                             (checkpoint.core.revision, result, None)
                         }
                     };
@@ -623,7 +659,18 @@ impl Source {
         let directory = private_file::Directory::open(runtime)?;
         private_file::revalidate_directory(runtime, self.parent)?;
         private_file::settle_temp(&directory, &runtime.join(".recovery.checkpoint.tmp"))?;
-        self.archive(runtime, false, &mut None)
+        let mut receipt = None;
+        self.archive(runtime, false, &mut receipt).map_err(|error| {
+            receipt.map_or_else(
+                || error.clone(),
+                |archive| {
+                    format!(
+                        "{error}; checkpoint moved to {}, archive durability unconfirmed",
+                        archive.path.display()
+                    )
+                },
+            )
+        })
     }
 
     /// A valid layout stays at its canonical name until its replacement is ready.
@@ -656,6 +703,7 @@ impl Source {
             .filter(|(_, actual)| *actual == object)
             .ok_or_else(|| checkpoint_conflict(&canonical))?
             .0;
+        let absolute_runtime = std::path::absolute(runtime).map_err(|e| e.to_string())?;
         let random = RandomState::new();
         loop {
             let nonce = random.hash_one(crate::supervisor::request_id()).max(1);
@@ -690,7 +738,7 @@ impl Source {
             // Linking or renaming changes ctime. Check inode identity on the
             // resulting name before treating this archived source as protected.
             let archive = receipt.insert(Archive {
-                path: runtime.join(target),
+                path: absolute_runtime.join(target),
                 object: None,
                 parent: self.parent,
                 bytes,

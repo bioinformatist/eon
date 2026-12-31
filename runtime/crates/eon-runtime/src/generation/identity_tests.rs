@@ -700,3 +700,14 @@ fn identity_record_whole_replacement_and_projection_failure_keep_committed_facts
         record.active_launcher.unwrap()
     );
 }
+
+#[test]
+fn unreadable_identity_includes_safe_move_aside_advice() {
+    let (_root, runtime) = runtime();
+    let path = runtime.join("identity");
+    fs::create_dir(&path).unwrap();
+    let error = Identity::read(&runtime).unwrap_err();
+    assert!(error.contains(path.to_str().unwrap()));
+    assert!(error.contains("only after verifying that no terminal survives"));
+    assert!(path.is_dir());
+}

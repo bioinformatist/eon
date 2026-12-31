@@ -29,7 +29,14 @@ fn recovery_marker_sweep_leaves_unknown_or_unsafe_residue_occupying_the_lifetime
         } else {
             crate::private_file::create(&path).unwrap();
         }
-        sessions::settle_recovered_sessions(&runtime, vec![], Instant::now(), true).unwrap();
+        sessions::settle_recovered_sessions(
+            &runtime,
+            vec![],
+            Instant::now(),
+            LaunchMode::Workspace,
+            Default::default(),
+        )
+        .unwrap();
         let error = cleanup_metadata(&runtime).unwrap_err();
         assert!(error.contains(path.to_str().unwrap()), "{error}");
         assert_eq!(fs::symlink_metadata(&path).unwrap().is_symlink(), link);
@@ -43,7 +50,7 @@ fn recovery_marker_sweep_leaves_unknown_or_unsafe_residue_occupying_the_lifetime
 #[test]
 fn an_extra_live_run_beside_256_saved_slots_preserves_the_old_inode_and_opens_a_flat_checkpoint() {
     use crate::{checkpoint as disk, private_file, test_support::TempDir};
-    use eon_workspace_protocol::v53::MAX_SESSIONS;
+    use eon_workspace_protocol::current::MAX_SESSIONS;
     use std::{
         fs,
         os::unix::{ffi::OsStringExt, fs::MetadataExt},
@@ -258,6 +265,7 @@ fn repaired_checkpoint_allows_start_in_the_same_window_after_preservation() {
     let start = |state: &mut SupervisorState| {
         dispatch_as(
             Incoming::Request(Request {
+                consent: None,
                 id: request_id(),
                 caller: None,
                 action: Action::CreatePane {

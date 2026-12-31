@@ -5249,6 +5249,10 @@ pub(crate) mod tests {
                 shortcut: PopupKey::Unbound,
             });
             state.tabs[0].popups.push(Popup {
+                stopped_reason: None,
+                catalog_missing: false,
+                saved_label: None,
+                launch_directory: None,
                 id: "u2".into(),
                 entry: "git".into(),
                 session: "s2".into(),

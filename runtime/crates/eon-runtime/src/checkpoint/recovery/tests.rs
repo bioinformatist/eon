@@ -107,7 +107,8 @@ fn confirming_an_absent_checkpoint_publishes_and_syncs_only_once() {
         .publish(runtime.path.parent().unwrap())
         .unwrap();
     let mut stages = Vec::new();
-    confirm(&runtime.path, &runtime.original, |stage| {
+    let mut receipt = None;
+    confirm(&runtime.path, &runtime.original, &mut receipt, |stage| {
         stages.push(stage);
         Ok(())
     })
@@ -127,12 +128,18 @@ fn confirming_an_absent_checkpoint_publishes_and_syncs_only_once() {
     );
 
     stages.clear();
-    confirm(&runtime.path, &runtime.original, |stage| {
+    confirm(&runtime.path, &runtime.original, &mut receipt, |stage| {
         stages.push(stage);
         Ok(())
     })
     .unwrap();
     assert_eq!(stages, [Stage::FileSync, Stage::DirectorySync]);
+    let backup = runtime.path.with_extension("backup");
+    fs::rename(&runtime.path, &backup).unwrap();
+    private_file::publish(&runtime.path, &runtime.original.encode().unwrap()).unwrap();
+    let error = confirm(&runtime.path, &runtime.original, &mut receipt, |_| Ok(())).unwrap_err();
+    assert!(error.to_string().contains("checkpoint conflict"));
+    assert_eq!(fs::read(&runtime.path).unwrap(), fs::read(&backup).unwrap());
 }
 
 #[test]
@@ -706,4 +713,32 @@ fn unsafe_checkpoint_paths_are_left_in_place() {
         assert_eq!(private_file::object(&runtime.path).unwrap(), original);
         assert_eq!(fs::read_dir(directory).unwrap().count(), 1);
     }
+}
+
+#[test]
+fn hostless_archive_sync_failure_names_the_moved_checkpoint() {
+    let runtime = Runtime::new();
+    let bytes = b"damaged checkpoint";
+    private_file::publish(&runtime.path, bytes).unwrap();
+    let source = Source::inspect(
+        &runtime.original.header,
+        &runtime.original.header.active_build,
+    )
+    .unwrap();
+    ARCHIVE_FAULT.set(Some(Stage::DirectorySync));
+    let error = source.retire(runtime.path.parent().unwrap()).unwrap_err();
+    ARCHIVE_FAULT.set(None);
+    assert!(!runtime.path.exists());
+    let archive = fs::read_dir(runtime.path.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("recovery.checkpoint.preserved.")
+        })
+        .unwrap();
+    assert!(error.contains(archive.to_str().unwrap()), "{error}");
+    assert_eq!(fs::read(archive).unwrap(), bytes);
 }

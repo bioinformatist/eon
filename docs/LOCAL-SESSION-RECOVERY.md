@@ -238,9 +238,11 @@ Recovery promises the last committed selection, not the last visible click.
 ## Proposed C15/C33 amendment: reconcile and present
 
 1. Acquire the complete discovered run set under C15 before publishing a
-   recovered window. A discovered empty/unpublished, marked, malformed,
-   mismatched or unsafe record still refuses the **whole set**. It cannot be
-   ignored by calling its slot stopped. Preserve processes and diagnostic
+   recovered window. An empty record still locked by its creator is a pending
+   claim: retain its number and marker, never claim or stop it, and recover independently
+   verified live runs. If no live run survives, refuse recovery while the claim remains.
+   An unlocked empty, marked, malformed, mismatched or unsafe record refuses
+   the whole set; it cannot be ignored by calling its slot stopped. Preserve processes and diagnostic
    state; checkpoint failure grants no extra lifecycle authority.
 2. Match saved slots by exact terminal **and** run ID to independently validated
    runs. Restore their original session IDs, ordering, tabs, columns, pinned
@@ -294,7 +296,7 @@ Recovery promises the last committed selection, not the last visible click.
    build is archived without replaying its contents. Unsafe or uncertain
    records, unknown versions or required sections, build mismatches and invalid
    private identities still refuse rather than treating uncertainty as absence.
-   If release is blocked, report the path of the retained generation and
+   If release is blocked, report the path of the retained generation, any already moved archive whose directory sync failed, and
    blocking residue.
 7. A sibling natural exit prunes its own live target but preserves recovered
    stopped siblings. The **last live exit still ends the local window under
@@ -541,7 +543,7 @@ C39 initial/gap snapshots and live events; adapters do not invent states:
   a new stream even if PID/generation is unchanged. Planned `updating` is not
   terminal-ended success.
 
-EONW v53 carries the recovery fields and events. C39 retains its bounded,
+EONW v54 carries the recovery fields and events. C39 retains its bounded,
 chunked snapshot framing and C10 retains the 2 MiB wire-frame ceiling.
 The checkpoint has its own format version and a separate 16 MiB disk bound.
 
@@ -592,7 +594,7 @@ installed platform, commands, artifacts and observed identities/counters.
 | ID | Required observation |
 | --- | --- |
 | R1 | Three registered sessions, tabs/columns, pin, tag, popup and selection survive exact supervisor SIGKILL and separately exit without Stop; identical run/PID/start identities and advancing counters |
-| R2 | Crashes before intent commit, before record creation, after empty record creation, after Ready and after confirmation; absence evidence vs whole-set unsafe-record refusal; no duplicate Start. For a temporary popup, pause after rename but before directory sync and observe zero management records and spawns. Successful sync permits one Start. |
+| R2 | Crashes before intent commit, before record creation, after empty record creation, after Ready and after confirmation; absence evidence vs whole-set unsafe-record refusal (except a locked empty pending claim); no duplicate Start. For a temporary popup, pause after rename but before directory sync and observe zero management records and spawns. Successful sync permits one Start. |
 | R3 | A damaged private regular checkpoint is archived before replacement; a missing checkpoint is rebuilt. An unsafe entry stays untouched and the diagnostic gives its path and remedy. After repair, the same window rechecks the file, preserves a valid original before replacing its layout, and can Start once the checkpoint and registration are confirmed. Retrying archive sync retains the original inode and bytes in one archive. Independently verified runs remain usable throughout. |
 | R4 | Valid topology plus extras exceeds capacity: same degraded path; too many live runs refuses whole set; no truncation, loss or extra Stop |
 | R5 | Restored ended/start-unconfirmed placeholders, inert tabs and catalog-missing live popups; the sole surviving Files picker keeps its PID/run in Recovered with no replacement pane; no picker/command replay; close placeholder sends no Stop |

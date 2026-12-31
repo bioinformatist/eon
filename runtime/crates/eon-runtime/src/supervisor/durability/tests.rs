@@ -139,7 +139,7 @@ fn focus_removing_a_stopped_popup_waits_for_its_own_publication() {
         control::{ControlListener, ControlResponse, send_action_from_until},
         supervisor::{dispatch, dispatch_control_request, tests::leased_window},
     };
-    use eon_workspace_protocol::v53::{
+    use eon_workspace_protocol::current::{
         Action, Request, Response, WorkspaceAction, decode_response, encode_request,
     };
     use std::{
@@ -221,11 +221,13 @@ fn focus_removing_a_stopped_popup_waits_for_its_own_publication() {
     };
     assert_eq!(disk().sessions[0].tabs[0].popups.len(), 1);
     let focus = Request {
+        consent: None,
         id: "focus-stopped-popup".into(),
         caller: None,
         action: Action::Workspace(WorkspaceAction::FocusId(pane.clone())),
     };
     let rename = Request {
+        consent: None,
         id: "rename-during-focus".into(),
         caller: None,
         action: Action::RenamePane {
@@ -285,7 +287,7 @@ fn focus_removing_a_stopped_popup_waits_for_its_own_publication() {
 fn saturated_terminal_send_has_no_effect_during_checkpoint_publication() {
     use crate::control::{ControlListener, ControlResponse, send_action_from_until};
     use crate::supervisor::tests::{lease_untouched, leased_window};
-    use eon_workspace_protocol::v53::{Action, Response, SendTarget, TerminalInput};
+    use eon_workspace_protocol::current::{Action, Response, SendTarget, TerminalInput};
 
     let root = TempDir::private();
     let (mut state, lease, pane) = leased_window(&root);
@@ -346,8 +348,8 @@ fn saturated_terminal_send_has_no_effect_during_checkpoint_publication() {
 fn a_stop_received_during_start_pump_publication_precedes_queued_changes() {
     use crate::control::{ControlListener, Incoming};
     use eon_workspace_protocol::{
+        current::{Action, Request, WorkspaceAction, encode_request},
         stop,
-        v53::{Action, Request, WorkspaceAction, encode_request},
     };
     use std::{io::Write, os::unix::net::UnixStream};
 
@@ -389,6 +391,7 @@ fn a_stop_received_during_start_pump_publication_precedes_queued_changes() {
     };
     let _queued = connect(
         &encode_request(&Request {
+            consent: None,
             id: "new-tab".into(),
             caller: None,
             action: Action::Workspace(WorkspaceAction::CreateTab),
@@ -529,7 +532,7 @@ fn stop_during_the_first_save_replies_and_fences_before_cleanup() {
     let mut monitor = UnixStream::connect(runtime.join("eon.sock")).unwrap();
     monitor.set_read_timeout(Some(timeout)).unwrap();
     monitor
-        .write_all(&[0xff; eon_workspace_protocol::v53::HEADER_BYTES])
+        .write_all(&[0xff; eon_workspace_protocol::current::HEADER_BYTES])
         .unwrap();
     let mut barrier = Vec::new();
     monitor.read_to_end(&mut barrier).unwrap();
@@ -670,7 +673,7 @@ fn uncertain_initial_confirmation_keeps_the_ready_run_and_reports_registration()
     assert_eq!(failure.code, "checkpoint-failed");
     assert_eq!(
         effect.durability,
-        eon_workspace_protocol::v53::Durability::Uncertain
+        eon_workspace_protocol::current::Durability::Uncertain
     );
     assert_eq!(effect.started, [rows[0].id.clone()]);
     assert_eq!(effect.registrations, [member.id]);
@@ -693,6 +696,7 @@ fn uncertain_initial_confirmation_keeps_the_ready_run_and_reports_registration()
     let mut inputs = crate::fixtures::inputs();
     inputs.orbit = root.join("orbit-wrapper");
     let request = Request {
+        consent: None,
         id: request_id(),
         caller: Some(sessions::terminal_identity(
             &state.sessions[0].id,
@@ -785,7 +789,7 @@ fn crash_across_start_publication_never_replays_a_missing_or_live_run() {
         control, supervisor,
         test_support::{ChildGuard, wait_for},
     };
-    use eon_workspace_protocol::v53::{Action, Response, WorkspaceAction};
+    use eon_workspace_protocol::current::{Action, Response, WorkspaceAction};
     use std::{
         env,
         os::unix::{net::UnixStream, process::ExitStatusExt},
@@ -1150,5 +1154,492 @@ fn hostless_recovery_refuses_unsafe_checkpoint_and_never_redirects_exact_attach(
             "no fresh lifetime without authorization"
         );
         assert!(!root.join("starts").exists());
+    }
+}
+
+#[test]
+fn confirming_older_checkpoint_keeps_newer_failure() {
+    for (report_first, newer) in [(true, true), (false, true), (true, false)] {
+        let root = TempDir::private();
+        let runtime = crate::generation::generation_directory(&root, LIFE);
+        prepare_runtime(&runtime).unwrap();
+        let header = header(&root);
+        crate::generation::Identity::initial(LIFE, &header.active_build, None)
+            .publish(&runtime)
+            .unwrap();
+        let mut pump = StartPump::default();
+        pump.durability.header = Some(header.clone());
+        let mut first = true;
+        pump.durability.worker = Some(
+            Worker::start_with(header, move |stage| {
+                if stage == Stage::DirectorySync && std::mem::take(&mut first) {
+                    return Err(PublishError::Uncertain("save A".into()));
+                }
+                Ok(())
+            })
+            .unwrap(),
+        );
+        let core = crate::checkpoint::tests::fixture().core;
+        let failure_a = pump.commit_checkpoint(core, None).unwrap_err();
+        assert!(pump.durability.sync_pending());
+        let revision = failure_a.unconfirmed_revision();
+        assert!(revision.is_some());
+        let report_a =
+            super::super::structural::persistence_error(failure_a, vec![], vec![], vec![], vec![]);
+        if report_first {
+            pump.durability.report_failure(report_a, revision);
+        }
+        // Another observed process exit cannot publish while A still needs sync.
+        let report_b = super::super::structural::persistence_error(
+            Error::Io("save B failed".into()),
+            vec![],
+            vec!["terminal-99".into()],
+            vec![],
+            vec![],
+        );
+        if newer {
+            pump.durability.report_failure(report_b.clone(), None);
+        }
+        let core = pump.begin_sync_confirmation().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(result) = pump.poll_checkpoint_completion(&core) {
+                result.unwrap();
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!pump.durability.sync_pending());
+        assert_eq!(
+            pump.durability.last_checkpoint_failure,
+            newer.then_some(report_b)
+        );
+    }
+}
+
+#[test]
+fn selection_while_save_is_unconfirmed_remains_scheduled() {
+    let root = TempDir::private();
+    let runtime = crate::generation::generation_directory(&root, LIFE);
+    prepare_runtime(&runtime).unwrap();
+    let header = header(&root);
+    crate::generation::Identity::initial(LIFE, &header.active_build, None)
+        .publish(&runtime)
+        .unwrap();
+    let (mut state, _lease, _) = crate::supervisor::tests::leased_window(&runtime);
+    let mut once = true;
+    state.start_pump.durability.header = Some(header.clone());
+    state.start_pump.durability.worker = Some(
+        Worker::start_with(header, move |stage| {
+            if stage == Stage::DirectorySync && std::mem::take(&mut once) {
+                return Err(PublishError::Uncertain("first save".into()));
+            }
+            Ok(())
+        })
+        .unwrap(),
+    );
+    let core = state
+        .workspaces
+        .as_ref()
+        .unwrap()
+        .recovery_core(1, &|id| live_run(&state.sessions, id))
+        .unwrap();
+    assert!(
+        state
+            .start_pump
+            .commit_checkpoint(core, None)
+            .unwrap_err()
+            .uncertain()
+    );
+    let now = Instant::now();
+    state.defer_checkpoint_selection(now);
+    let deadline = now + SELECTION_INTERVAL;
+    assert_eq!(state.start_pump.durability.selection, Some(deadline));
+    // An overdue selection must not cause a busy idle loop while sync is blocked.
+    assert_eq!(state.start_pump.durability.runnable_selection(), None);
+    state.poll_checkpoint_selection(deadline, &crate::fixtures::inputs());
+    assert_eq!(state.start_pump.durability.selection, Some(deadline));
+    let core = state.start_pump.begin_sync_confirmation().unwrap();
+    let timeout = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(result) = state.start_pump.poll_checkpoint_completion(&core) {
+            result.unwrap();
+            break;
+        }
+        assert!(Instant::now() < timeout);
+        thread::sleep(Duration::from_millis(1));
+    }
+    assert_eq!(
+        state.start_pump.durability.runnable_selection(),
+        Some(deadline)
+    );
+    state.poll_checkpoint_selection(deadline, &crate::fixtures::inputs());
+    assert!(state.start_pump.durability.selection.is_none());
+}
+
+#[test]
+fn recovered_last_live_close_does_not_mutate_inert_tabs_before_consent() {
+    use crate::checkpoint::{RunKind, Tab};
+    use crate::supervisor::{close_target, close_workspace_column, tests::leased_window};
+    use eon_workspace_protocol::current::{
+        Action, CloseEnd, Request, Response, WorkspaceAction, WorkspaceTarget,
+    };
+    let root = TempDir::private();
+    let runtime = crate::generation::generation_directory(&root, LIFE);
+    prepare_runtime(&runtime).unwrap();
+    let (mut state, lease, live) = leased_window(&runtime);
+    let mut saved = state
+        .workspaces
+        .as_ref()
+        .unwrap()
+        .recovery_core(1, &|id| live_run(&state.sessions, id))
+        .unwrap();
+    let member = &mut saved.sessions[0];
+    let mut stopped = member.tabs[0].columns[0].panes[0].clone();
+    stopped.id = "p2".into();
+    stopped.run = Run {
+        kind: RunKind::Confirmed,
+        terminal_id: "terminal-2".into(),
+        run_id: "stopped-run".into(),
+    };
+    member.tabs[0].columns.push(crate::checkpoint::Column {
+        panes: vec![stopped],
+        expanded: "p2".into(),
+    });
+    member.tabs.push(Tab {
+        id: "t2".into(),
+        directory: root.as_os_str().as_encoded_bytes().to_vec(),
+        columns: vec![],
+        popups: vec![],
+        selected_pane: None,
+        selected_popup: None,
+    });
+    saved.terminal_id_high_water = 2;
+    state.workspaces = Some(
+        WorkspaceSet::restore_crashed(
+            &saved,
+            &state.sessions,
+            IdAllocator::new(runtime.clone(), 1).unwrap(),
+            None,
+            None,
+            &root,
+            crate::workspace::tests::catalog(),
+        )
+        .unwrap()
+        .0,
+    );
+    let before = state.workspaces.as_ref().unwrap().snapshot();
+    let generation = state.component_generation.clone();
+    let request = |action, end, tab| Request {
+        id: crate::supervisor::request_id(),
+        caller: None,
+        action,
+        consent: Some(Box::new(eon_workspace_protocol::current::CloseConsent {
+            workspace: before.workspace.clone(),
+            tab,
+            generation: generation.clone(),
+            end,
+            runs: vec![],
+            stopped: vec![],
+            check_busy: false,
+            override_ids: vec![],
+        })),
+    };
+    let last = request(
+        Action::ClosePane { pane: live },
+        CloseEnd::Target,
+        Some(before.tabs[0].id.clone()),
+    );
+    let answer = close_target(
+        &last,
+        &mut state,
+        &runtime,
+        &generation,
+        "pane-close-failed",
+    )
+    .unwrap();
+    assert!(matches!(answer, Response::Confirm(scope) if scope.end == CloseEnd::Window));
+    let last = request(
+        Action::Workspace(WorkspaceAction::CloseWorkspace {
+            workspace: WorkspaceTarget::LocalId(before.workspace.clone()),
+        }),
+        CloseEnd::Session,
+        None,
+    );
+    let answer = close_target(
+        &last,
+        &mut state,
+        &runtime,
+        &generation,
+        "workspace-close-failed",
+    )
+    .unwrap();
+    assert!(matches!(answer, Response::Confirm(scope) if scope.end == CloseEnd::Window));
+    assert_eq!(state.workspaces.as_ref().unwrap().snapshot(), before);
+    assert!(crate::supervisor::tests::lease_untouched(&lease));
+
+    // A stopped-only Stack is a structural close. It still asks, names no live
+    // runs in its consent, and does not send any stop to the remaining lease.
+    let mut column = Request {
+        id: crate::supervisor::request_id(),
+        caller: None,
+        action: Action::CloseColumn {
+            pane: "p2".into(),
+            consent: None,
+        },
+        consent: None,
+    };
+    let Response::Confirm(scope) =
+        close_workspace_column(&column, None, &mut state, &runtime, &generation).unwrap()
+    else {
+        panic!("a stopped Stack must ask");
+    };
+    assert_eq!(scope.stopped, ["terminal-2"]);
+    assert!(scope.terminals.is_empty());
+    assert_eq!(scope.end, CloseEnd::Column);
+    assert_eq!(state.workspaces.as_ref().unwrap().snapshot(), before);
+    let consent = scope.consent().unwrap();
+    column.id = crate::supervisor::request_id();
+    column.action = Action::CloseColumn {
+        pane: "p2".into(),
+        consent: Some(consent.clone()),
+    };
+    let Response::Snapshot(after) =
+        close_workspace_column(&column, Some(&consent), &mut state, &runtime, &generation).unwrap()
+    else {
+        panic!("stopped Stack close must keep window");
+    };
+    assert!(
+        !after
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.panes())
+            .any(|p| p.id == "p2")
+    );
+    assert!(after.tabs.iter().any(|tab| tab.id == "t2"));
+    assert!(crate::supervisor::tests::lease_untouched(&lease));
+    assert_eq!(state.sessions.len(), 1);
+}
+
+#[test]
+fn stopped_column_scope_reports_removal_of_its_own_session() {
+    use crate::checkpoint::RunKind;
+    use crate::supervisor::{close_workspace_column, tests::leased_window};
+    use eon_workspace_protocol::current::{Action, CloseEnd, Request, Response};
+
+    let root = TempDir::private();
+    let runtime = crate::generation::generation_directory(&root, LIFE);
+    prepare_runtime(&runtime).unwrap();
+    let (mut state, lease, _) = leased_window(&runtime);
+    let mut saved = state
+        .workspaces
+        .as_ref()
+        .unwrap()
+        .recovery_core(1, &|id| live_run(&state.sessions, id))
+        .unwrap();
+    let mut stopped = saved.sessions[0].clone();
+    stopped.id = "s2".into();
+    stopped.persistent_id = None;
+    let tab = &mut stopped.tabs[0];
+    tab.id = "t2".into();
+    tab.columns[0].panes[0].id = "p2".into();
+    tab.columns[0].panes[0].run = Run {
+        kind: RunKind::Confirmed,
+        terminal_id: "terminal-2".into(),
+        run_id: "stopped-run".into(),
+    };
+    tab.columns[0].expanded = "p2".into();
+    tab.selected_pane = Some("p2".into());
+    stopped.active_tab = Some("t2".into());
+    saved.shown_session = Some(stopped.id.clone());
+    saved.sessions.push(stopped);
+    saved.terminal_id_high_water = 2;
+    state.workspaces = Some(
+        WorkspaceSet::restore_crashed(
+            &saved,
+            &state.sessions,
+            IdAllocator::new(runtime.clone(), 1).unwrap(),
+            None,
+            None,
+            &root,
+            crate::workspace::tests::catalog(),
+        )
+        .unwrap()
+        .0,
+    );
+    let before = state.workspaces.as_ref().unwrap().snapshot();
+    let generation = state.component_generation.clone();
+    let mut request = Request {
+        id: crate::supervisor::request_id(),
+        caller: None,
+        action: Action::CloseColumn {
+            pane: "p2".into(),
+            consent: None,
+        },
+        consent: None,
+    };
+    let Response::Confirm(scope) =
+        close_workspace_column(&request, None, &mut state, &runtime, &generation).unwrap()
+    else {
+        panic!("closing a stopped session must ask");
+    };
+    assert_eq!(scope.end, CloseEnd::Session);
+    assert_eq!(scope.stopped, ["terminal-2"]);
+    assert!(scope.terminals.is_empty());
+    assert_eq!(state.workspaces.as_ref().unwrap().snapshot(), before);
+    let consent = scope.consent().unwrap();
+    request.id = crate::supervisor::request_id();
+    request.action = Action::CloseColumn {
+        pane: "p2".into(),
+        consent: Some(consent.clone()),
+    };
+    let Response::Snapshot(after) =
+        close_workspace_column(&request, Some(&consent), &mut state, &runtime, &generation)
+            .unwrap()
+    else {
+        panic!("the other session must survive");
+    };
+    assert_eq!(after.workspace, saved.sessions[0].id);
+    assert_eq!(
+        state
+            .workspaces
+            .as_ref()
+            .unwrap()
+            .recovery_core(1, &|id| live_run(&state.sessions, id))
+            .unwrap()
+            .sessions
+            .len(),
+        1
+    );
+    assert!(crate::supervisor::tests::lease_untouched(&lease));
+}
+
+#[test]
+fn stopped_column_selects_live_popup_and_toggle_admits_close() {
+    use crate::admission::Effect;
+    use crate::checkpoint::{Popup, RunKind};
+    use crate::supervisor::{close_workspace_column, tests::leased_window};
+    use eon_workspace_protocol::current::{Action, CloseEnd, InvokeIntent, Request, Response};
+
+    for busy_survivor in [false, true] {
+        let root = TempDir::private();
+        let runtime = crate::generation::generation_directory(&root, LIFE);
+        prepare_runtime(&runtime).unwrap();
+        let (mut state, lease, pane) = leased_window(&runtime);
+        let mut saved = state
+            .workspaces
+            .as_ref()
+            .unwrap()
+            .recovery_core(1, &|id| live_run(&state.sessions, id))
+            .unwrap();
+        let tab = &mut saved.sessions[0].tabs[0];
+        let live = tab.columns[0].panes[0].run.clone();
+        let stopped = |number| Run {
+            kind: RunKind::Confirmed,
+            terminal_id: format!("terminal-{number}"),
+            run_id: format!("stopped-run-{number}"),
+        };
+        tab.columns[0].panes[0].run = stopped(2);
+        for (id, entry, run) in [("u1", "files", stopped(3)), ("u2", "git", live)] {
+            tab.popups.push(Popup {
+                id: id.into(),
+                entry: entry.into(),
+                label: entry.into(),
+                launch_directory: tab.directory.clone(),
+                run,
+            });
+        }
+        let peer = if busy_survivor {
+            let (session, peer, _) = sessions::tests::tombstoned_session(
+                &runtime,
+                4,
+                orbit_protocol::management::TerminationReason::NaturalExit,
+            );
+            state.sessions.push(session);
+            tab.popups.push(Popup {
+                id: "u3".into(),
+                entry: "agent".into(),
+                label: "Agent".into(),
+                launch_directory: tab.directory.clone(),
+                run: live_run(&state.sessions, "terminal-4").unwrap(),
+            });
+            state.attention = Some(crate::attention::Attention::new(true));
+            Some(peer)
+        } else {
+            None
+        };
+        saved.terminal_id_high_water = if busy_survivor { 4 } else { 3 };
+        let mut catalog = crate::workspace::tests::catalog();
+        catalog
+            .entries
+            .iter_mut()
+            .find(|entry| entry.id == "git")
+            .unwrap()
+            .keep_alive = false;
+        state.workspaces = Some(
+            WorkspaceSet::restore_crashed(
+                &saved,
+                &state.sessions,
+                IdAllocator::new(runtime.clone(), 1).unwrap(),
+                None,
+                None,
+                &root,
+                catalog,
+            )
+            .unwrap()
+            .0,
+        );
+        let generation = state.component_generation.clone();
+        let mut request = Request {
+            id: crate::supervisor::request_id(),
+            caller: None,
+            action: Action::CloseColumn {
+                pane: pane.clone(),
+                consent: None,
+            },
+            consent: None,
+        };
+        let Response::Confirm(scope) =
+            close_workspace_column(&request, None, &mut state, &runtime, &generation).unwrap()
+        else {
+            panic!("closing the stopped column must ask");
+        };
+        assert_eq!(scope.end, CloseEnd::Column);
+        let consent = scope.consent().unwrap();
+        request.id = crate::supervisor::request_id();
+        request.action = Action::CloseColumn {
+            pane,
+            consent: Some(consent.clone()),
+        };
+        let Response::Snapshot(after) =
+            close_workspace_column(&request, Some(&consent), &mut state, &runtime, &generation)
+                .unwrap()
+        else {
+            panic!("the live popup must survive");
+        };
+        assert_eq!(
+            after.tabs[0].selected_popup.as_deref(),
+            Some(if busy_survivor { "u3" } else { "u2" })
+        );
+        if let Some(peer) = peer {
+            assert!(crate::supervisor::tests::lease_untouched(&peer));
+            continue;
+        }
+        assert!(crate::supervisor::tests::lease_untouched(&lease));
+        let toggle = Action::InvokePopup {
+            tab: after.tabs[0].id.clone(),
+            entry: "git".into(),
+            intent: InvokeIntent::Toggle,
+            expected_instance: Some("u2".into()),
+        };
+        assert!(
+            crate::workspace::required_effects(
+                &toggle,
+                Some((state.workspaces.as_ref().unwrap(), None))
+            )
+            .effects
+            .contains(Effect::Close)
+        );
     }
 }

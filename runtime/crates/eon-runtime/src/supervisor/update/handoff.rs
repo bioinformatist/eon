@@ -770,7 +770,8 @@ fn resume(inputs: &Inputs, arguments: &[OsString]) -> io::Result<i32> {
     let boot = platform::boot_time()?;
     let scope = Scope {
         header: Header {
-            namespace: root
+            namespace: std::path::absolute(&root)
+                .map_err(|e| invalid(e.to_string()))?
                 .to_str()
                 .ok_or_else(|| invalid("invalid checkpoint namespace"))?
                 .into(),

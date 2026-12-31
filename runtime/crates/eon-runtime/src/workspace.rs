@@ -114,7 +114,7 @@ pub(crate) struct EditReuse {
     pub(crate) workspace: String,
     pub(crate) tab: String,
     pub(crate) popup: String,
-    selected_popup: Option<String>,
+    pub(crate) selected_popup: Option<String>,
     pub(crate) endpoint: PathBuf,
     pub(crate) file: PathBuf,
     pub(crate) kind: super::editor::ListenerKind,
@@ -841,7 +841,7 @@ impl WorkspaceSet {
         ) {
             let op = self.prepare_registration(request_id, caller, &action, check_directory)?;
             match self.registry.as_ref().unwrap().perform(op) {
-                Ok(record) => record,
+                Ok(mut records) => records.pop(),
                 Err(error) => {
                     if error.reserved_id.is_some()
                         || error.publication == super::session_registry::Publication::Uncertain
@@ -1158,12 +1158,30 @@ impl WorkspaceSet {
             .sessions()
             .map(|session| session.id.clone())
             .collect();
-        self.workspaces[index].recovered.saved_empty_tabs.clear();
         self.remember(request_id, true);
-        if sessions.is_empty() {
-            self.prune_empty();
-        }
         Ok(sessions)
+    }
+
+    // Explicitly addressed saved empty tabs are removed only after close consent.
+    pub(crate) fn remove_saved_empty_tabs(&mut self, workspace: &str, tab: Option<&str>) {
+        if let Some(member) = self.workspaces.iter_mut().find(|w| w.id == workspace) {
+            let remove: Vec<_> = member
+                .tabs
+                .iter()
+                .filter(|item| {
+                    tab.is_none_or(|tab| item.id == tab)
+                        && member.recovered.saved_empty_tabs.contains(&item.id)
+                })
+                .map(|item| item.id.clone())
+                .collect();
+            for id in remove {
+                member.recovered.saved_empty_tabs.remove(&id);
+                if let Some(index) = member.tabs.iter().position(|t| t.id == id) {
+                    member.remove_empty_tab(index);
+                }
+            }
+        }
+        self.prune_empty();
     }
 
     fn caller_workspace(&self, caller: Option<&str>) -> Result<usize, Failure> {
@@ -1539,9 +1557,6 @@ impl WorkspaceSet {
         self.reject_duplicate(request_id)?;
         let index = self.caller_workspace(caller)?;
         let sessions = self.workspaces[index].prepare_close_tab(tab)?;
-        if sessions.is_empty() {
-            self.prune_empty();
-        }
         self.remember(request_id, true);
         Ok(sessions)
     }
@@ -1633,10 +1648,35 @@ impl WorkspaceSet {
     }
 
     pub(super) fn last_popup(&self, id: &str) -> bool {
-        self.workspaces
+        self.workspaces.iter().flat_map(|w| &w.tabs).any(|tab| {
+            tab.id == id
+                && tab
+                    .popups
+                    .iter()
+                    .filter(|p| !p.session.endpoint.as_os_str().is_empty())
+                    .count()
+                    == 1
+        })
+    }
+
+    pub(super) fn prepare_close_popup(
+        &mut self,
+        request_id: &str,
+        caller: Option<&str>,
+        tab: &str,
+        instance: &str,
+    ) -> Result<Vec<String>, Failure> {
+        self.reject_duplicate(request_id)?;
+        let member = &self.workspaces[self.caller_workspace(caller)?];
+        let index = member.tab_index(tab)?;
+        let popup = member.tabs[index]
+            .popups
             .iter()
-            .flat_map(|w| &w.tabs)
-            .any(|tab| tab.id == id && tab.popups.len() == 1)
+            .find(|p| p.id == instance)
+            .ok_or_else(|| action_error("stale-popup", "popup instance is no longer live"))?;
+        let runs = vec![popup.session.id.clone()];
+        self.remember(request_id, true);
+        Ok(runs)
     }
 
     pub(super) fn paneless_dismissal(
@@ -1657,16 +1697,26 @@ impl WorkspaceSet {
         let workspace = &self.workspaces[self.caller_workspace(caller).ok()?];
         let index = workspace.tab_index(tab).ok()?;
         let tab = &workspace.tabs[index];
-        let selected = tab.selected_popup.as_ref().filter(|id| *id == instance)?;
-        let popup = tab.popups.iter().find(|popup| &popup.id == selected)?;
-        let definition = workspace.definition(&popup.entry).ok()?;
+        let popup = tab.popups.iter().find(|popup| &popup.id == instance)?;
+        let definition = workspace.definition(&popup.entry).ok();
+        let selected = tab.selected_popup.as_ref() == Some(instance);
         (!tab.pending
-            && tab.columns.is_empty()
-            && !definition.keep_alive
+            && !tab
+                .panes()
+                .any(|pane| !pane.session.endpoint.as_os_str().is_empty())
+            && !popup.session.endpoint.as_os_str().is_empty()
+            && definition.is_none_or(|definition| !definition.keep_alive)
+            && (selected
+                || !tab
+                    .popups
+                    .iter()
+                    .any(|p| p.id != popup.id && !p.session.endpoint.as_os_str().is_empty()))
             && toggled.is_none_or(|entry| {
-                index == workspace.active
+                selected
+                    && index == workspace.active
                     && entry == &popup.entry
-                    && !workspace.retargets(index, popup, definition)
+                    && definition
+                        .is_some_and(|definition| !workspace.retargets(index, popup, definition))
             }))
         .then(|| tab.id.clone())
     }
@@ -1685,17 +1735,24 @@ impl WorkspaceSet {
                 .iter_mut()
                 .filter(|tab| !tab.pending && tab.columns.is_empty() && affected.contains(&tab.id))
             {
-                let Some(winner) =
-                    tab.preferred_popup(|popup| busy(&popup.session.id, &popup.entry))
-                else {
+                let Some(winner) = tab.preferred_popup(|popup| {
+                    !popup.session.endpoint.as_os_str().is_empty()
+                        && busy(&popup.session.id, &popup.entry)
+                }) else {
                     if close_idle {
-                        stops.extend(tab.popups.iter().map(|popup| popup.session.id.clone()));
+                        stops.extend(
+                            tab.popups
+                                .iter()
+                                .filter(|popup| !popup.session.endpoint.as_os_str().is_empty())
+                                .map(|popup| popup.session.id.clone()),
+                        );
                     }
                     continue;
                 };
                 let displaced = tab.popups.iter().find(|popup| {
                     popup.id != winner.id
                         && tab.selected_popup.as_ref() == Some(&popup.id)
+                        && !workspace.recovered.labels.contains_key(&popup.id)
                         && workspace
                             .catalog
                             .entries
@@ -2918,7 +2975,7 @@ impl Workspace {
     /// displacing a shown transient popup, retargeting the entry's popup, or
     /// dismissing a pending tab's pair, whose first pane's failed start stops
     /// the pair.
-    fn invocation_stops(&self, tab_index: usize, entry: &str) -> bool {
+    fn invocation_stops(&self, tab_index: usize, entry: &str, intent: InvokeIntent) -> bool {
         let shown_entry = if matches!(entry, PROJECT_ENTRY | FILES_ENTRY) {
             FILES_ENTRY
         } else {
@@ -2932,7 +2989,11 @@ impl Workspace {
             .is_some_and(|popup| {
                 self.definition(shown_entry).map_or(true, |definition| {
                     self.retargets(tab_index, popup, definition)
-                })
+                }) || (intent == InvokeIntent::Toggle
+                    && tab.selected_popup.as_ref() == Some(&popup.id)
+                    && self
+                        .popup_dismissal_effects(tab_index, &popup.id)
+                        .contains(Effect::Close))
             });
         tab.pending || self.shows_transient(tab_index) || retargets
     }
@@ -3231,12 +3292,7 @@ impl Workspace {
 
     fn prepare_close_tab(&mut self, id: &str) -> Result<Vec<String>, Failure> {
         let index = self.tab_index(id)?;
-        let sessions = self.tab_sessions(index);
-        if sessions.is_empty() {
-            self.recovered.saved_empty_tabs.remove(id);
-            self.remove_empty_tab(index);
-        }
-        Ok(sessions)
+        Ok(self.tab_sessions(index))
     }
 
     fn tab_sessions(&self, index: usize) -> Vec<String> {
@@ -3317,8 +3373,12 @@ impl Workspace {
                 ));
             }
         }
+        let stopped_only = tab.columns[column]
+            .panes
+            .iter()
+            .all(|p| p.session.endpoint.as_os_str().is_empty());
         let whole_tab = self.tabs.len() == 1 && tab.columns.len() == 1;
-        let sessions = if whole_tab {
+        let sessions = if whole_tab && !stopped_only {
             self.tab_sessions(tab_index)
         } else {
             tab.columns[column]
@@ -3327,7 +3387,10 @@ impl Workspace {
                 .map(|pane| pane.session.id.clone())
                 .collect()
         };
-        Ok((sessions, whole_tab))
+        Ok((
+            sessions,
+            whole_tab && (!stopped_only || tab.popups.is_empty()),
+        ))
     }
 
     fn start_pane(
@@ -3566,14 +3629,13 @@ impl Workspace {
         let Some(instance) = self.tabs[tab_index].selected_popup.clone() else {
             return Ok(tab_index);
         };
-        // A catalog deletion cannot make an existing durable instance transient.
+        // Catalog changes cannot make an existing durable instance transient.
         // Moving focus away hides it; only an explicit dismissal closes it.
         if self.recovered.labels.contains_key(&instance)
             && self.tabs[tab_index]
                 .popups
                 .iter()
-                .find(|popup| popup.id == instance)
-                .is_some_and(|popup| self.definition(&popup.entry).is_err())
+                .any(|p| p.id == instance && !p.session.endpoint.as_os_str().is_empty())
         {
             self.tabs[tab_index].selected_popup = None;
             self.tabs[tab_index].covered_popup = None;
@@ -4017,7 +4079,9 @@ impl Workspace {
             return;
         }
         if tab.selected_popup.is_none()
-            && let Some(popup) = tab.preferred_popup(|_| true)
+            && let Some(popup) = tab
+                .preferred_popup(|p| !p.session.endpoint.as_os_str().is_empty())
+                .or_else(|| tab.preferred_popup(|_| true))
         {
             tab.show_popup(popup.id.clone(), false);
         }
@@ -4514,7 +4578,9 @@ pub(crate) fn tab_json(tab: &SnapshotTab) -> impl Serialize {
     }
 }
 
-pub(crate) fn recovery_json(recovery: &eon_workspace_protocol::current::Recovery) -> impl Serialize {
+pub(crate) fn recovery_json(
+    recovery: &eon_workspace_protocol::current::Recovery,
+) -> impl Serialize {
     use eon_workspace_protocol::current::RecoveryState;
     object! {
         state: match recovery.state { RecoveryState::Restored => "restored", RecoveryState::Degraded => "degraded" },
@@ -4848,7 +4914,7 @@ pub(crate) fn required_effects(
             tab, entry, intent, ..
         } => {
             let effects = starts.union(tab_state(tab, &|workspace, index| {
-                Effects::NONE.with_if(workspace.invocation_stops(index, entry), Close)
+                Effects::NONE.with_if(workspace.invocation_stops(index, entry, *intent), Close)
             }));
             // A fixed key or Files move into Eon's own pair (leaving quick
             // search, `cd` to the tab directory) or Workspaces picker (Enter);

@@ -120,12 +120,15 @@ impl Identity {
     /// None is missing; malformed or unsafe existing files are errors.
     pub(crate) fn read(runtime: &Path) -> Result<Option<Self>, String> {
         let path = runtime.join("identity");
-        private_file::read(&path, MAX_BYTES)?
-            .map(|(bytes, _)| {
-                Self::decode(runtime, &bytes).map_err(|error| {
-                    format!("{}: {error}; move the damaged record aside only after verifying that no terminal survives", path.display())
-                })
-            })
+        let advice = |error| {
+            format!(
+                "{}: {error}; move the damaged record aside only after verifying that no terminal survives",
+                path.display()
+            )
+        };
+        private_file::read(&path, MAX_BYTES)
+            .map_err(advice)?
+            .map(|(bytes, _)| Self::decode(runtime, &bytes).map_err(advice))
             .transpose()
     }
 

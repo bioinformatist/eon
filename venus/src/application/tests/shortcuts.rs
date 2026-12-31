@@ -451,6 +451,7 @@ fn window_failure_and_workspace_replies_follow_arrival_order() {
         let (mut app, _sent) = notice_application();
         let reply = |detail: &str| {
             WorkspaceResponse::Failure(workspace::Failure {
+                checkpoint: None,
                 code: code.into(),
                 detail: detail.into(),
             })
@@ -494,6 +495,7 @@ fn an_attention_answer_after_transport_loss_shows_on_a_live_pane() {
     let (mut app, _sent) = notice_application();
     app.handle_transport(TransportEvent::Lost("drop".into()));
     let answer = workspace::Failure {
+        checkpoint: None,
         code: "no-attention".into(),
         detail: "empty".into(),
     };
@@ -1834,6 +1836,7 @@ fn chrome_paste_reports_no_target() {
             assert_eq!(action, Outgoing::Action(WorkspaceAction::NextAttention));
             app.apply_workspace_events(vec![
                 WorkspaceEvent::Response(WorkspaceResponse::Failure(workspace::Failure {
+                    checkpoint: None,
                     code: "no-attention".into(),
                     detail: empty.into(),
                 })),
@@ -1883,6 +1886,7 @@ fn terminal_failures_surface_after_an_empty_attention_answer() {
     let (mut app, _sent) = notice_application();
     app.handle_workspace(WorkspaceEvent::Response(WorkspaceResponse::Failure(
         workspace::Failure {
+            checkpoint: None,
             code: "no-attention".into(),
             detail: "empty".into(),
         },
@@ -1975,6 +1979,7 @@ fn workspace_answers_after_chrome_paste_or_terminal_failure() {
             );
             app.handle_workspace(WorkspaceEvent::Response(WorkspaceResponse::Failure(
                 workspace::Failure {
+                    checkpoint: None,
                     code: "no-attention".into(),
                     detail: want.into(),
                 },

@@ -113,7 +113,7 @@ Successful missing quota clears prior facts.
 Eon's [EON-C27](../docs/CONTRACTS.md#eon-c27--agent-subscription-quota-collection)
 owns product policy and installed acceptance.
 
-EONW v53 carries restored, degraded and stopped workspace state, including inert
+EONW v54 carries restored, degraded and stopped workspace state, including inert
 tabs and missing popup catalog entries.
 
 Google quota has independent optional Snapshot fact and failure slots.

@@ -410,7 +410,7 @@ fn create_at(directory: &Logs, generation: &str, start: u64) -> Result<Sink, Str
                 format!("{generation}-{start}-{pid}.{sequence}.log")
             };
             match locked_log(&directory.dir, Path::new(&name)) {
-                Ok(file) => Some(Ok(file)),
+                Ok(file) => Some(Ok((file, directory.path.join(name)))),
                 Err(error)
                     if attempt + 1 < REOPENS && error.kind() == io::ErrorKind::AlreadyExists =>
                 {

@@ -3,7 +3,7 @@ use super::*;
 use crate::checkpoint::recovery::Damage;
 use crate::checkpoint::{self as disk, Core, Run, RunKind};
 use crate::sessions::RunningSession;
-use eon_workspace_protocol::v53::{Recovery, StoppedReason};
+use eon_workspace_protocol::current::{Recovery, StoppedReason};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, Default, Debug, PartialEq)]
@@ -154,10 +154,12 @@ impl WorkspaceSet {
     pub(crate) fn close_placeholders(
         &mut self,
         terminals: &mut Vec<String>,
-    ) -> Result<(), Failure> {
+    ) -> Result<Vec<String>, Failure> {
         let mut live = Vec::new();
+        let mut paneless = Vec::new();
         for terminal in terminals.drain(..) {
             if self.is_placeholder(&terminal) {
+                paneless.extend(self.paneless_after_end(&terminal));
                 self.session_ended(&terminal, SessionEnd::Closed, |_| {
                     Err("stopped slot has no process operation".into())
                 })?;
@@ -166,7 +168,7 @@ impl WorkspaceSet {
             }
         }
         *terminals = live;
-        Ok(())
+        Ok(paneless)
     }
 
     pub(crate) fn set_recovery(&mut self, recovery: Recovery) {
@@ -400,7 +402,8 @@ impl WorkspaceSet {
             })
             .collect();
         if slots + extras.len() > MAX_SESSIONS
-            || (!extras.is_empty() && members.len() == eon_workspace_protocol::v53::MAX_WORKSPACES)
+            || (!extras.is_empty()
+                && members.len() == eon_workspace_protocol::current::MAX_WORKSPACES)
         {
             return Err(Damage::Capacity);
         }
