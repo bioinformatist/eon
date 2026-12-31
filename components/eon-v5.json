@@ -139,7 +139,7 @@
         {
           "component": "eon-workspace-protocol",
           "interfaces": [
-            { "id": "EONW", "version": 54, "proof": "d6378d68025b0f7af4af83c25751eaec41ef4d30" }
+            { "id": "EONW", "version": 54, "proof": "e7ee5b6a278abede71ad86ccec49c142428bc233" }
           ]
         }
       ]
@@ -362,7 +362,7 @@
         {
           "component": "eon-workspace-protocol",
           "interfaces": [
-            { "id": "EONW", "version": 54, "proof": "d6378d68025b0f7af4af83c25751eaec41ef4d30" }
+            { "id": "EONW", "version": 54, "proof": "e7ee5b6a278abede71ad86ccec49c142428bc233" }
           ]
         },
         {
@@ -386,7 +386,7 @@
         { "id": "eon-workspace-protocol", "kind": "cargo-package" }
       ],
       "contracts": [],
-      "interfaces": [{ "id": "EONW", "version": 54, "proof": "d6378d68025b0f7af4af83c25751eaec41ef4d30" }],
+      "interfaces": [{ "id": "EONW", "version": 54, "proof": "e7ee5b6a278abede71ad86ccec49c142428bc233" }],
       "requires": []
     }
   ]
