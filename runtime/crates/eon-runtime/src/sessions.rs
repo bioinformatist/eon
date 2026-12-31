@@ -758,9 +758,16 @@ pub(super) fn settle_recovered_sessions(
         } else if let Some((endpoint, kind)) = crate::pair::marker_endpoint(&path)
             && canonical(&endpoint)
             && (kind == crate::pair::MarkerKind::Pending || !live.contains(&endpoint))
-            // The quick-search producer uses the ordinary file creation mode and umask.
-            && fs::symlink_metadata(&path)
-                .is_ok_and(|metadata| metadata.is_file() && metadata.uid() == effective_uid())
+            && fs::symlink_metadata(&path).is_ok_and(|metadata| {
+                if kind == crate::pair::MarkerKind::Leave {
+                    endpoint.file_name() != Some(OsStr::new("terminal-1.sock"))
+                        && !scan.pending.contains(&pending_pair_marker(&endpoint))
+                        && owned(&metadata, Kind::File)
+                } else {
+                    // Search tickets use the producer's creation mode and umask.
+                    metadata.is_file() && metadata.uid() == effective_uid()
+                }
+            })
         {
             crate::pair::remove_marker(&path)?;
         }

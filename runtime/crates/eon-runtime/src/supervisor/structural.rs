@@ -245,6 +245,10 @@ pub(super) fn dispatch(
     let mut old = state.workspaces.clone();
     let before = topology(state);
     let running = terminals(state);
+    let revision_before_dispatch = state
+        .start_pump
+        .committed_checkpoint()
+        .map(|saved| saved.core.revision);
     state.start_pump.durability.action_failure = None;
     state.start_pump.durability.unregistered_workspace = None;
     let (mut reply, shutdown) = dispatch_workspace_request(
@@ -298,6 +302,12 @@ pub(super) fn dispatch(
     }
     let (started, stopped) = terminal_effects(state, &running);
     let reversible = registered.is_empty() && started.is_empty() && stopped.is_empty();
+    // A Start can publish its IDs before the final topology save.
+    let published_start = state
+        .start_pump
+        .committed_checkpoint()
+        .map(|saved| saved.core.revision)
+        > revision_before_dispatch;
     let rollback = if reversible { old.as_mut() } else { None };
     if let Err(error) =
         state.publish_topology(inputs, Some(config), !registered.is_empty(), rollback)
@@ -308,14 +318,19 @@ pub(super) fn dispatch(
             .filter(|id| !slots.contains(id))
             .collect();
         if reversible && !error.uncertain() {
+            if published_start && let (Some(old), Some(attempted)) = (&mut old, &state.workspaces) {
+                old.retain_allocations(attempted);
+            }
             state.workspaces = old;
         }
         let revision = error.unconfirmed_revision();
         let failure = persistence_error(error, started, stopped, registered, removed);
-        state
-            .start_pump
-            .durability
-            .report_failure(failure.clone(), revision);
+        if failure.checkpoint.is_some() {
+            state
+                .start_pump
+                .durability
+                .report_failure(failure.clone(), revision);
+        }
         reply = ControlResponse::Workspace(Response::Failure(failure));
     } else if let ControlResponse::Workspace(Response::Snapshot(snapshot)) = &mut reply {
         // Independent navigation may have completed while the directory synced.
@@ -332,6 +347,122 @@ mod tests {
     use crate::checkpoint::{Checkpoint, Header};
     use crate::test_support::TempDir;
     use crate::workspace::Session;
+
+    #[test]
+    fn r13_refusal() {
+        let root = TempDir::private();
+        let generation = "g1-00000000000000000000000000000001";
+        let runtime = crate::generation::generation_directory(&root, generation);
+        prepare_runtime(&runtime).unwrap();
+        let (mut state, peer, pane) = super::super::tests::leased_window(&runtime);
+        let inputs = crate::fixtures::inputs();
+        let exiting = super::super::tests::lease_test_pane(
+            &mut state,
+            &runtime,
+            orbit_protocol::management::TerminationReason::NaturalExit,
+        );
+        state
+            .start_pump
+            .open_checkpoint(
+                Header {
+                    namespace: root.to_str().unwrap().into(),
+                    generation: generation.into(),
+                    created_build: generation.into(),
+                    active_build: generation.into(),
+                },
+                None,
+            )
+            .unwrap();
+        state
+            .publish_topology(&inputs, Some(&root), false, None)
+            .unwrap();
+        let canonical = runtime.join("recovery.checkpoint");
+        let backup = runtime.join("rename-before-failure");
+        let bytes = fs::read(&canonical).unwrap();
+        fs::rename(&canonical, &backup).unwrap();
+        fs::create_dir(&canonical).unwrap();
+        let dispatch = |state: &mut SupervisorState, action| {
+            dispatch_control_request(
+                super::super::tests::owner_request(super::super::request_id(), action),
+                state,
+                &inputs,
+                &root,
+                &runtime,
+                generation,
+            )
+            .0
+        };
+        for exiting in [None, Some(exiting)] {
+            let old_failure = exiting.is_some();
+            if let Some(exiting) = exiting {
+                drop(exiting);
+                reap_finished_sessions(&mut state, &inputs, &root);
+            }
+            let before = state.workspace_snapshot().unwrap();
+            assert_eq!(before.checkpoint_failure.is_some(), old_failure);
+            if let Some(old) = &before.checkpoint_failure {
+                assert_eq!(old.checkpoint.as_ref().unwrap().stopped, ["terminal-2"]);
+            }
+            let reply = dispatch(
+                &mut state,
+                Action::RenamePane {
+                    pane: pane.clone(),
+                    name: Some("refused".into()),
+                    tag: Some("work".into()),
+                },
+            );
+            assert!(
+                matches!(reply, ControlResponse::Workspace(Response::Failure(ref f))
+                if f.code == "checkpoint-unavailable" && f.checkpoint.is_none()),
+                "{reply:?}"
+            );
+            let after = dispatch(&mut state, Action::Workspace(WorkspaceAction::Inspect));
+            assert_eq!(
+                after,
+                ControlResponse::Workspace(Response::Snapshot(before))
+            );
+            assert_eq!(fs::read(&backup).unwrap(), bytes);
+            assert!(canonical.is_dir());
+        }
+        assert!(super::super::tests::lease_untouched(&peer));
+
+        let workspaces = state.workspaces.as_mut().unwrap();
+        workspaces
+            .dispatch(
+                &request_id(),
+                None,
+                crate::workspace::tests::invoke("t1", "agent"),
+                |_, _| Ok(Default::default()),
+                |_| Ok(()),
+            )
+            .unwrap();
+        let agent = &workspaces.snapshot().tabs[0].popups[0].session;
+        let (run, _agent_peer, _) = sessions::tests::tombstoned_session(
+            &runtime,
+            sessions::session_number(agent).unwrap(),
+            orbit_protocol::management::TerminationReason::ExplicitStop,
+        );
+        state.sessions.push(run);
+        let park = Action::Workspace(WorkspaceAction::SetTabDirectory {
+            tab: "t1".into(),
+            directory: root.as_os_str().as_encoded_bytes().to_vec(),
+        });
+        let reply = dispatch(&mut state, park.clone());
+        assert!(
+            matches!(reply, ControlResponse::Workspace(Response::Failure(ref f))
+            if f.code == "checkpoint-unavailable"),
+            "{reply:?}"
+        );
+        fs::remove_dir(&canonical).unwrap();
+        fs::rename(&backup, &canonical).unwrap();
+        let reply = dispatch(&mut state, park);
+        let ControlResponse::Workspace(Response::Snapshot(snapshot)) = reply else {
+            panic!("{reply:?}");
+        };
+        let parked = &snapshot.tabs[0].columns[0].panes[1];
+        assert_eq!(parked.session, *agent);
+        assert_eq!(parked.id, "p3");
+    }
 
     #[test]
     fn last_close_ends_the_lifetime_even_when_checkpoint_storage_is_unavailable() {

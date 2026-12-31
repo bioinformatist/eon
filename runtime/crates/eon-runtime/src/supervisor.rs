@@ -3616,7 +3616,7 @@ fn reap_finished_sessions_at(
         ));
     }
     if let Some(before) = before {
-        state.publish_observed_terminals(inputs, &before);
+        state.publish_observed_terminals(inputs, &before, false);
     }
 }
 
@@ -4056,18 +4056,13 @@ fn stop_consented_runs(
     untracked: Vec<RunningSession>,
     code: &str,
 ) -> Result<(), Failure> {
+    let untracked_ids: Vec<_> = untracked.iter().map(|run| run.id.clone()).collect();
     state.sessions.extend(untracked);
-    let untracked: Vec<_> = scope
-        .untracked
-        .iter()
-        .map(|run| run.terminal.clone())
-        .collect();
     let mut closing = scope
         .terminals
         .iter()
         .map(|t| t.target.terminal.clone())
         .chain(scope.stopped.iter().cloned())
-        .chain(untracked.iter().cloned())
         .collect::<Vec<_>>();
     // Only a confirmed pane end permits the automatic cleanup of its idle popups.
     let mut result = if code == "pane-close-failed" && !closing.is_empty() {
@@ -4090,8 +4085,8 @@ fn stop_consented_runs(
     } else {
         Ok(())
     };
-    if result.is_ok() && !closing.is_empty() {
-        result = stop_closed_sessions(state, closing, code, &untracked, None);
+    if result.is_ok() && (!closing.is_empty() || !untracked_ids.is_empty()) {
+        result = stop_closed_sessions(state, closing, code, &untracked_ids, None);
     }
     if let Err(error) = &mut result
         && !scope.untracked.is_empty()
@@ -4197,6 +4192,7 @@ fn stop_closed_sessions(
         Some(workspaces) => workspaces.close_placeholders(&mut sessions)?,
         None => Vec::new(),
     };
+    sessions.extend_from_slice(untracked);
     let (ended, errors) = stop_owned_sessions(
         &mut state.sessions,
         &sessions,
@@ -5002,7 +4998,7 @@ fn stop_owned_sessions(
 /// (EON-C18): each stays on as its tab's Files, and its tab's first pane
 /// starts.
 fn dismiss_pending_pairs(state: &mut SupervisorState, inputs: &Inputs, config: &Path) {
-    if state.workspaces.is_none() {
+    if state.workspaces.is_none() || state.start_pump.durability.sync_pending() {
         return;
     }
     let before = state
@@ -5019,7 +5015,7 @@ fn dismiss_pending_pairs(state: &mut SupervisorState, inputs: &Inputs, config: &
     state.start_pump.disarm();
     report_session_end(result, "Cannot dismiss pending tab", &state.log);
     if let Some(before) = before {
-        state.publish_observed_terminals(inputs, &before);
+        state.publish_observed_terminals(inputs, &before, true);
     }
 }
 
@@ -7027,7 +7023,7 @@ mod tests {
         );
     }
 
-    fn owner_request(id: String, action: Action) -> super::Request {
+    pub(super) fn owner_request(id: String, action: Action) -> super::Request {
         super::Request {
             id,
             action,
@@ -12449,6 +12445,41 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
         lease_popup_in(state, root, "t1", entry)
     }
 
+    pub(super) fn lease_test_pane(
+        state: &mut SupervisorState,
+        root: &Path,
+        reason: orbit_protocol::management::TerminationReason,
+    ) -> UnixStream {
+        let mut peer = None;
+        let action = Action::CreatePane {
+            tab: None,
+            argv: Vec::new(),
+            focus: false,
+        };
+        state
+            .workspaces
+            .as_mut()
+            .unwrap()
+            .dispatch(
+                &super::request_id(),
+                None,
+                action,
+                crate::workspace::tests::prepared,
+                |operation| {
+                    let SessionOperation::Start { session, .. } = operation else {
+                        unreachable!()
+                    };
+                    let number = sessions::session_number(&session.id).unwrap();
+                    let (run, lease, _) = sessions::tests::tombstoned_session(root, number, reason);
+                    state.sessions.push(run);
+                    peer = Some(lease);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        peer.unwrap()
+    }
+
     fn lease_popup_in(
         state: &mut SupervisorState,
         root: &Path,
@@ -12500,6 +12531,93 @@ printf '[{"provider":"codex","source":"codex-cli","usage":{"updatedAt":"%s",
         assert_eq!(failure.code, "terminal-ended", "{failure:?}");
         assert!(failure.detail.ends_with("has ended; nothing was sent"));
         assert!(!sessions::delivery_uncertain(&failure), "{failure:?}");
+    }
+
+    #[test]
+    fn r13_focus() {
+        use eon_workspace_protocol::current::Direction;
+        use orbit_protocol::management::TerminationReason::ExplicitStop;
+
+        let root = TempDir::private();
+        let inputs = crate::fixtures::inputs();
+        let (mut state, _old, pane) = leased_window(&root);
+        let saved = state
+            .workspaces
+            .as_ref()
+            .unwrap()
+            .recovery_core(1, &|id| super::durability::live_run(&state.sessions, id))
+            .unwrap();
+        fs::remove_file(sessions::tests::record(&state.sessions[0])).unwrap();
+        state.sessions.clear();
+        state.workspaces = Some(
+            WorkspaceSet::restore_crashed(
+                &saved,
+                &[],
+                crate::workspace::IdAllocator::new(root.clone(), 1).unwrap(),
+                None,
+                None,
+                &root,
+                crate::workspace::tests::catalog(),
+            )
+            .unwrap()
+            .0,
+        );
+        let invoke = crate::workspace::tests::invoke("t1", "commands");
+        let set = state.workspaces.as_mut().unwrap();
+        set.dispatch(
+            "popup",
+            None,
+            invoke,
+            crate::workspace::tests::prepared,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let (popup, peer, _) = sessions::tests::tombstoned_session(&root, 2, ExplicitStop);
+        state.sessions.push(popup);
+        let before = state.workspace_snapshot().unwrap();
+        let tab = &before.tabs[0];
+        assert!(!tab.columns[0].panes[0].live);
+        let hide = format!("eon popup hide {}", tab.selected_popup.as_ref().unwrap());
+        let focus = Action::Workspace(WorkspaceAction::FocusId(pane.clone()));
+        let run = |state: &mut SupervisorState, action| {
+            super::dispatch_control_request(
+                owner_request(super::request_id(), action),
+                state,
+                &inputs,
+                &root,
+                &root,
+                ADMISSION_GENERATION,
+            )
+        };
+        for action in [
+            focus.clone(),
+            Action::Workspace(WorkspaceAction::Focus(Direction::Up)),
+            Action::Workspace(WorkspaceAction::Focus(Direction::Down)),
+            Action::FocusAttention {
+                tab: tab.id.clone(),
+                target: pane.clone(),
+            },
+        ] {
+            let (reply, shutdown) = run(&mut state, action);
+            assert!(lease_untouched(&peer), "focus operated on the popup lease");
+            assert!(!shutdown, "focus ended the window");
+            assert!(
+                matches!(reply, super::ControlResponse::Workspace(super::Response::Failure(ref f))
+                if f.code == "unavailable" && f.detail.contains(&hide)),
+                "{reply:?}"
+            );
+            assert_eq!(state.workspace_snapshot().unwrap(), before);
+            assert_eq!(state.sessions.len(), 1);
+        }
+        let survivor_peer = lease_test_pane(&mut state, &root, ExplicitStop);
+        drop(peer);
+        let (reply, shutdown) = run(&mut state, focus);
+        let super::ControlResponse::Workspace(super::Response::Snapshot(after)) = reply else {
+            panic!("{reply:?}");
+        };
+        assert_eq!(after.tabs[0].selected_pane.as_deref(), Some(pane.as_str()));
+        assert!(after.tabs[0].selected_popup.is_none());
+        assert!(!shutdown && state.sessions.len() == 1 && lease_untouched(&survivor_peer));
     }
 
     #[test]

@@ -7,7 +7,7 @@ use crate::{
     },
     control::failure,
     private_file::PublishError,
-    workspace::StartProposal,
+    workspace::{StartProposal, StartSave},
 };
 use eon_workspace_protocol::current::Failure;
 use std::time::{Duration, Instant};
@@ -363,12 +363,14 @@ impl StartPump {
             return Ok(None);
         }
         if let Some((failed, _)) = &self.durability.action_failure {
+            proposal.record_save(StartSave::Refused);
             return Err(failed.detail.clone());
         }
         if let Some(failure) = proposal.registration_failure() {
             self.durability.unregistered_workspace = Some(proposal.workspace_id().to_owned());
             let detail = failure.detail.clone();
             self.durability.action_failure = Some((failure, None));
+            proposal.record_save(StartSave::Refused);
             return Err(detail);
         }
         let result = (|| {
@@ -415,7 +417,10 @@ impl StartPump {
             }
             Ok::<_, Error>(Some(core))
         })();
-        result.map_err(|error| self.start_intent_failed(error))
+        result.map_err(|error| {
+            proposal.record_save(StartSave::Refused);
+            self.start_intent_failed(error)
+        })
     }
 
     pub(super) fn finish_start_intent(
@@ -423,12 +428,11 @@ impl StartPump {
         proposal: &StartProposal,
         result: Result<(), Error>,
     ) -> Result<(), String> {
-        if match &result {
-            Ok(()) => true,
-            Err(error) => error.uncertain(),
-        } {
-            proposal.mark_committed();
-        }
+        proposal.record_save(match &result {
+            Ok(()) => StartSave::Published,
+            Err(error) if error.uncertain() => StartSave::Uncertain,
+            Err(_) => StartSave::Refused,
+        });
         result.map_err(|error| self.start_intent_failed(error))?;
         if self.durability.stopping {
             // The intent is saved, but Stop supersedes starting its terminal.
@@ -481,25 +485,34 @@ impl StartPump {
 
 impl SupervisorState {
     /// Automatic picker completion and natural exit have no requesting client.
-    pub(super) fn publish_observed_terminals(&mut self, inputs: &crate::Inputs, before: &[String]) {
+    pub(super) fn publish_observed_terminals(
+        &mut self,
+        inputs: &crate::Inputs,
+        before: &[String],
+        after_detach: bool,
+    ) {
         let (started, stopped) = super::structural::terminal_effects(self, before);
-        let (failed, revision) = if let Some((mut failed, revision)) =
+        let (failed, revision, report) = if let Some((mut failed, revision)) =
             self.start_pump.durability.action_failure.take()
         {
             super::structural::include_external_effects(&mut failed, started, stopped, vec![]);
-            (failed, revision)
+            let report = !after_detach || failed.checkpoint.is_some();
+            (failed, revision, report)
         } else if let Err(error) = self.commit_observed_topology(inputs, false) {
             let revision = error.unconfirmed_revision();
             (
                 super::structural::persistence_error(error, started, stopped, vec![], vec![]),
                 revision,
+                true,
             )
         } else {
             return;
         };
         self.log
             .note(crate::workspace::failure_json(&failed).trim_end());
-        self.start_pump.durability.report_failure(failed, revision);
+        if report {
+            self.start_pump.durability.report_failure(failed, revision);
+        }
     }
 
     pub(super) fn commit_observed_topology(

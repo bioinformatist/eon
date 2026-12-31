@@ -1,3 +1,7 @@
+use super::super::{
+    Action, ControlResponse, LaunchMode, Response, dispatch_control_request, request_id,
+    tests::{admission_state, owner_request},
+};
 use super::*;
 use crate::{
     diagnostics::DiagnosticLog,
@@ -130,6 +134,316 @@ fn header(root: &std::path::Path) -> Header {
         created_build: build.clone(),
         active_build: build,
     }
+}
+
+#[test]
+fn soak_r13_files() {
+    use super::super::{
+        Dispatched, Incoming, Principal, dismiss_pending_pairs, dispatch_as, tests::SETTLED_PAIRS,
+    };
+    use eon_workspace_protocol::current::PopupTarget;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    for pending_sync in [false, true] {
+        let root = TempDir::private();
+        let runtime = crate::generation::generation_directory(&root, LIFE);
+        prepare_runtime(&runtime).unwrap();
+        let mut inputs = crate::fixtures::inputs();
+        inputs.orbit = root.join("orbit-wrapper");
+        inputs.defaults.shell.command = vec!["sleep".into(), "90".into()];
+        let starts = root.join("starts");
+        sessions::tests::script(
+            &inputs.orbit,
+            &format!(
+                "#!/bin/sh\necho start >> '{}'\nexec \"$ORBIT_BIN\" \"$@\"\n",
+                starts.display(),
+            ),
+        );
+        let registry = Registry::in_test_directory(root.join("sessions"));
+        let member = registry.create(None).unwrap();
+        let (set, _) = WorkspaceSet::registered_pending(
+            Some(registry),
+            member,
+            IdAllocator::new(runtime.clone(), 0).unwrap(),
+            root.to_path_buf(),
+            None,
+            crate::workspace::tests::catalog(),
+            true,
+            crate::workspace::tests::prepared,
+            |_| Ok(()),
+        )
+        .unwrap();
+        let files =
+            sessions::tests::leased_orbit_at(&runtime, 2, "exec sleep 90", Duration::from_secs(5));
+        let mark = sessions::pending_pair_marker(&files.endpoint);
+        sessions::mark_pending_pair(&files.endpoint).unwrap();
+        let run = files.run_id().to_owned();
+        let mut state = admission_state(&root, Some(set), vec![files]);
+        let enabled = Arc::new(AtomicBool::new(false));
+        let inject = enabled.clone();
+        let header = header(&root);
+        crate::generation::Identity::initial(LIFE, &header.active_build, None)
+            .publish(&runtime)
+            .unwrap();
+        state.start_pump.durability.header = Some(header.clone());
+        state.start_pump.durability.worker = Some(
+            Worker::start_with(header, move |stage| {
+                match (inject.load(Ordering::Relaxed), pending_sync, stage) {
+                    (true, true, Stage::DirectorySync) => {
+                        Err(PublishError::Uncertain("Files save awaiting sync".into()))
+                    }
+                    (true, false, Stage::FileSync) => {
+                        Err(PublishError::Failed("Files save rejected".into()))
+                    }
+                    _ => Ok(()),
+                }
+            })
+            .unwrap(),
+        );
+        let mut intent = state.next_topology_checkpoint(false).unwrap().unwrap();
+        // Pending Files reserves its terminal number. Leave selection for the observed save.
+        intent.sessions[0].active_tab = None;
+        state.start_pump.commit_checkpoint(intent, None).unwrap();
+        enabled.store(true, Ordering::Relaxed);
+        state.publish_observed_terminals(&inputs, &[], false);
+        assert_eq!(state.start_pump.durability.sync_pending(), pending_sync);
+        let before = state.workspace_snapshot().unwrap();
+        let old = before.checkpoint_failure.as_ref().unwrap();
+        assert_eq!(old.checkpoint.as_ref().unwrap().started, ["terminal-2"]);
+        let tab = &before.tabs[0];
+        assert!(tab.pending && mark.is_file());
+        let canonical = runtime.join("recovery.checkpoint");
+        let disk = fs::read(&canonical).ok();
+        let settled = SETTLED_PAIRS.get();
+
+        dismiss_pending_pairs(&mut state, &inputs, &root);
+        assert_eq!(state.sessions.len(), 1, "detachment killed the Files run");
+        assert_eq!(state.sessions[0].run_id(), run);
+        assert!(mark.is_file());
+        assert_eq!(state.workspace_snapshot().unwrap(), before);
+        assert_eq!(state.start_pump.durability.sync_pending(), pending_sync);
+        assert_eq!(fs::read(&canonical).ok(), disk);
+        if pending_sync {
+            assert_eq!(SETTLED_PAIRS.get(), settled);
+        }
+        assert!(!starts.exists());
+
+        enabled.store(false, Ordering::Relaxed);
+        let action = Action::DismissPopup(PopupTarget {
+            tab: tab.id.clone(),
+            instance: tab.selected_popup.clone().unwrap(),
+        });
+        let reply = dispatch_as(
+            Incoming::Request(owner_request(request_id(), action)),
+            Principal::Owner,
+            &mut state,
+            &inputs,
+            &root,
+            &runtime,
+            LIFE,
+        );
+        let rows = sessions::tests::OrbitSessions {
+            sessions: std::mem::take(&mut state.sessions),
+        };
+        let Dispatched::Reply(reply, shutdown) = reply else {
+            panic!("expected a reply to DismissPopup")
+        };
+        let ControlResponse::Workspace(Response::Snapshot(after)) = reply else {
+            panic!("{reply:?}")
+        };
+        assert!(!shutdown && !after.tabs[0].pending && !mark.exists());
+        assert!(!state.start_pump.durability.sync_pending());
+        assert_eq!(rows.sessions.len(), 2);
+        assert_eq!(rows.sessions[0].run_id(), run);
+        assert_eq!(rows.sessions[1].id, "terminal-1");
+        assert_eq!(fs::read_to_string(&starts).unwrap(), "start\n");
+    }
+}
+
+#[test]
+fn soak_r13_close() {
+    use crate::platform::process;
+    use eon_workspace_protocol::current::{CloseEnd, StoppedReason, UntrackedRun};
+
+    let root = TempDir::private();
+    let runtime = crate::generation::generation_directory(&root, LIFE);
+    prepare_runtime(&runtime).unwrap();
+    let launch = |number| {
+        sessions::tests::leased_orbit_at(&runtime, number, "exec sleep 90", Duration::from_secs(5))
+    };
+    let a = launch(1);
+    let b = launch(2);
+    let alive = [&a, &b].map(|row| {
+        let pid = sessions::tests::orbit_pid(row) as u32;
+        let start = process(pid).unwrap().unwrap().start;
+        (pid, start, row.endpoint.with_extension("sock.record"))
+    });
+    let mut saved = crate::checkpoint::tests::full_slots(2).core;
+    let member = &mut saved.sessions[0];
+    let mut second = member.tabs[0].clone();
+    second.id = "t2".into();
+    second.columns.remove(0);
+    second.selected_pane = Some("p2".into());
+    let known = UntrackedRun {
+        terminal: b.id.clone(),
+        run: b.run_id().to_owned(),
+    };
+    second.columns[0].panes[0].run.run_id = known.run.clone();
+    let owned = vec![a];
+    member.tabs[0].columns.truncate(1);
+    member.tabs[0].columns[0].panes[0].run = live_run(&owned, "terminal-1").unwrap();
+    member.tabs.push(second);
+    let (set, _) = WorkspaceSet::restore_crashed(
+        &saved,
+        &owned,
+        IdAllocator::new(runtime.clone(), 1).unwrap(),
+        None,
+        None,
+        &root,
+        crate::workspace::tests::catalog(),
+    )
+    .unwrap();
+    assert_eq!(
+        set.snapshot().tabs[1].columns[0].panes[0].stopped_reason,
+        Some(StoppedReason::StartUnconfirmed)
+    );
+    let mut state = admission_state(&root, Some(set), owned);
+    sessions::tests::release_lease(b);
+    let inputs = crate::fixtures::inputs();
+    let mut request = owner_request(request_id(), Action::ClosePane { pane: "p1".into() });
+    let (reply, shutdown) =
+        dispatch_control_request(request.clone(), &mut state, &inputs, &root, &runtime, LIFE);
+    let ControlResponse::Workspace(Response::Confirm(scope)) = reply else {
+        panic!("{reply:?}")
+    };
+    assert!(!shutdown && scope.end == CloseEnd::Window && scope.stopped.is_empty());
+    assert_eq!(scope.untracked, [known]);
+    for (pid, start, record) in &alive {
+        assert!(
+            record.is_file()
+                && process(*pid)
+                    .unwrap()
+                    .is_some_and(|p| p.start == *start && !p.ended)
+        );
+    }
+    request.id = request_id();
+    request.consent = scope.consent().map(Box::new);
+    let (reply, shutdown) =
+        dispatch_control_request(request, &mut state, &inputs, &root, &runtime, LIFE);
+    let remaining = sessions::tests::OrbitSessions {
+        sessions: std::mem::take(&mut state.sessions),
+    };
+    for (pid, start, record) in &alive {
+        assert!(
+            !record.exists()
+                && process(*pid)
+                    .unwrap()
+                    .is_none_or(|p| p.start != *start || p.ended),
+            "run {pid} survived confirmed close"
+        );
+    }
+    assert!(remaining.sessions.is_empty());
+    let (runs, pending) = sessions::untracked_runs(
+        &runtime,
+        LaunchMode::Workspace,
+        LIFE,
+        &[],
+        Instant::now() + Duration::from_secs(5),
+    )
+    .unwrap();
+    assert!(runs.is_empty() && pending == 0);
+    assert!(
+        shutdown && matches!(reply, ControlResponse::Workspace(Response::Ended(_))),
+        "{reply:?}"
+    );
+}
+
+#[test]
+fn soak_r13_retry() {
+    let root = TempDir::private();
+    let runtime = crate::generation::generation_directory(&root, LIFE);
+    let (set, mut pump, runs, _) = launch_initial_pane(&root, false);
+    let header = header(&root);
+    let mut saves = 0;
+    pump.durability.worker = Some(
+        Worker::start_with(header.clone(), move |stage| {
+            if stage == Stage::FileSync {
+                saves += 1;
+                if saves == 2 {
+                    return Err(PublishError::Failed("rollback file sync".into()));
+                }
+            }
+            Ok(())
+        })
+        .unwrap(),
+    );
+    let mut state = admission_state(&root, Some(set), runs);
+    state.start_pump = pump;
+    let mut inputs = crate::fixtures::inputs();
+    inputs.defaults.shell.command = vec!["sleep".into(), "90".into()];
+    let create = |state: &mut SupervisorState, inputs: &crate::Inputs| {
+        let action = Action::CreatePane {
+            tab: None,
+            argv: vec![],
+            focus: true,
+        };
+        dispatch_control_request(
+            owner_request(request_id(), action),
+            state,
+            inputs,
+            &root,
+            &runtime,
+            LIFE,
+        )
+        .0
+    };
+    inputs.orbit = root.join("missing-orbit");
+    let refused = create(&mut state, &inputs);
+    assert!(
+        matches!(refused, ControlResponse::Workspace(Response::Failure(ref f))
+        if f.code == "checkpoint-unavailable" && f.detail.contains("rollback file sync")),
+        "{refused:?}"
+    );
+    let read = || {
+        Checkpoint::decode(
+            &fs::read(runtime.join("recovery.checkpoint")).unwrap(),
+            &header,
+            &[],
+        )
+        .unwrap()
+        .core
+    };
+    let intent = read();
+    let prior = &intent.sessions[0].tabs[0].columns[0].panes[1];
+    assert_eq!(prior.run.kind, RunKind::StartIntent);
+    assert_eq!(state.sessions.len(), 1);
+    assert!(!sessions::launch_holds_number(&runtime.join("terminal-2.sock")).unwrap());
+    inputs.orbit = root.join("orbit-wrapper");
+    let reply = create(&mut state, &inputs);
+    let running = sessions::tests::OrbitSessions {
+        sessions: std::mem::take(&mut state.sessions),
+    };
+    assert!(
+        matches!(reply, ControlResponse::Workspace(Response::Snapshot(_))),
+        "{reply:?}"
+    );
+    let confirmed = read();
+    let next = &confirmed.sessions[0].tabs[0].columns[0].panes[1];
+    assert_ne!(next.id, prior.id);
+    assert_ne!(next.run.terminal_id, prior.run.terminal_id);
+    assert_ne!(next.run.run_id, prior.run.run_id);
+    assert_eq!(confirmed.revision, intent.revision + 2);
+    assert_eq!(
+        Some(next.run.clone()),
+        live_run(&running.sessions, &next.run.terminal_id)
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("starts")).unwrap(),
+        "start\nstart\n"
+    );
 }
 
 #[test]

@@ -840,9 +840,11 @@ progress. Once registration is confirmed, a new Start can open a pane. If
 registration failed, an explicit Start on that session requests another
 attempt.
 
-A stopped slot shows its reason and has no process endpoint. Showing stopped
-Files or revealing a path there reports that reason. Close the stopped entry
-to open a fresh Files instance.
+A stopped slot shows its reason and has no process endpoint. When Files is
+still in the popup catalog, `eon popup show files` reports that the instance
+already exists and suggests `eon focus`, even if the instance is stopped.
+Revealing a path in stopped Files reports the stop reason. Close the stopped
+entry to open a fresh Files instance.
 A replacement that proves no terminals survived archives the private
 checkpoint and starts a fresh window in the same bare launch once safe cleanup
 succeeds. An exact attach to the retired lifetime reports that it ended.

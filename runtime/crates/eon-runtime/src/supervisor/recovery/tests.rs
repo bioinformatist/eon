@@ -1,6 +1,62 @@
 use super::*;
 
 #[test]
+fn r13_leave() {
+    use crate::{private_file, test_support::TempDir};
+    use std::{
+        fs,
+        os::unix::fs::{PermissionsExt, symlink},
+    };
+
+    let root = TempDir::private();
+    let build = "g1-00000000000000000000000000000001";
+    let runtime = crate::generation::generation_directory(&root, build);
+    prepare_runtime(&runtime).unwrap();
+    let identity = Identity::initial(build, build, None);
+    identity.publish(&runtime).unwrap();
+    let (mut live, _peer, _) = sessions::tests::tombstoned_session(
+        &root,
+        3,
+        orbit_protocol::management::TerminationReason::NaturalExit,
+    );
+    live.endpoint = runtime.join("terminal-3.sock");
+    let orphans = ["orbit.quick.leave", "terminal-2.quick.leave"];
+    let retained = [
+        "terminal-3.quick.leave",
+        "terminal-1.quick.leave",
+        "notes.quick.leave",
+        "terminal-4.quick.leave",
+    ];
+    for name in orphans.into_iter().chain(retained) {
+        private_file::create(&runtime.join(name)).unwrap();
+    }
+    fs::set_permissions(runtime.join(retained[3]), fs::Permissions::from_mode(0o644)).unwrap();
+    let link = runtime.join("terminal-5.quick.leave");
+    symlink(runtime.join(retained[1]), &link).unwrap();
+
+    sessions::settle_recovered_sessions(
+        &runtime,
+        vec![live],
+        Instant::now(),
+        LaunchMode::Workspace,
+        Default::default(),
+    )
+    .unwrap();
+    for name in orphans {
+        assert!(!runtime.join(name).exists(), "orphan {name} remains");
+    }
+    assert!(fs::symlink_metadata(&link).unwrap().is_symlink());
+    fs::remove_file(link).unwrap();
+    for name in retained {
+        fs::remove_file(runtime.join(name)).unwrap();
+    }
+    cleanup_metadata(&runtime).unwrap();
+    assert!(!runtime.join("identity").exists());
+    prepare_runtime(&runtime).unwrap();
+    identity.publish(&runtime).unwrap();
+}
+
+#[test]
 fn recovery_marker_sweep_leaves_unknown_or_unsafe_residue_occupying_the_lifetime() {
     use crate::test_support::TempDir;
     use std::fs;

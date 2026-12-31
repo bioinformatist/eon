@@ -366,6 +366,10 @@ impl WorkspaceSet {
         next
     }
 
+    pub(crate) fn retain_allocations(&mut self, attempted: &Self) {
+        self.ids.clone_from(&attempted.ids);
+    }
+
     /// Carry the independently served requests and their acknowledged selections
     /// into the action's final layout, including when its Start fails.
     pub(crate) fn merge_start_clients(&mut self, served: &Self, focus: &[(String, String)]) {
@@ -604,7 +608,8 @@ impl WorkspaceSet {
         operate: impl FnMut(SessionOperation) -> Result<(), String>,
     ) -> Result<Option<String>, String> {
         let allowance = self.pending_allowance().map_err(|error| error.detail)?;
-        let (workspace, unpaired) = Workspace::pending(
+        let prior_slots = (self.ids.next_pane, self.ids.next_popup);
+        let pending = Workspace::pending(
             registration,
             &mut self.ids,
             allowance,
@@ -614,9 +619,13 @@ impl WorkspaceSet {
             pair,
             prepare,
             operate,
-        )?;
-        self.ids.next_workspace += 1;
-        self.ids.next_tab += 1;
+        );
+        // A published intent owns its workspace and tab IDs even if Start failed.
+        if (self.ids.next_pane, self.ids.next_popup) != prior_slots {
+            self.ids.next_workspace += 1;
+            self.ids.next_tab += 1;
+        }
+        let (workspace, unpaired) = pending?;
         self.recent_workspaces.push_back(workspace.id.clone());
         self.workspaces.push(workspace);
         Ok(unpaired)
@@ -2003,8 +2012,25 @@ struct Workspace {
 pub(crate) struct StartProposal {
     workspace: Workspace,
     pub(crate) first_pane_on_initial_tab: bool,
-    // A committed intent consumes the allocated IDs even if Orbit fails to start.
-    committed: std::sync::Arc<std::sync::OnceLock<()>>,
+    saved: std::sync::Arc<std::sync::OnceLock<StartSave>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StartSave {
+    Published,
+    Refused,
+    Uncertain,
+}
+
+struct PaneStartError {
+    detail: String,
+    save: Option<StartSave>,
+}
+
+impl From<String> for PaneStartError {
+    fn from(detail: String) -> Self {
+        Self { detail, save: None }
+    }
 }
 
 impl StartProposal {
@@ -2015,12 +2041,12 @@ impl StartProposal {
         Self {
             workspace,
             first_pane_on_initial_tab,
-            committed: Default::default(),
+            saved: Default::default(),
         }
     }
 
-    pub(crate) fn mark_committed(&self) {
-        let _ = self.committed.set(());
+    pub(crate) fn record_save(&self, result: StartSave) {
+        let _ = self.saved.set(result);
     }
 
     pub(crate) fn session(
@@ -2075,7 +2101,9 @@ impl Workspace {
             .map(|failure| failure.detail);
         if !pair || unpaired.is_some() {
             workspace.tabs[0].pending = false;
-            workspace.start_pane(ids, allowance, 0, &mut operate)?;
+            workspace
+                .start_pane(ids, allowance, 0, &mut operate)
+                .map_err(|error| error.detail)?;
         }
         Ok((workspace, unpaired))
     }
@@ -2554,7 +2582,7 @@ impl Workspace {
             .map(|column| (column, tab.columns[column].expanded));
         let id = self
             .start_pane_in(ids, allowance, target, &directory, false, command, operate)
-            .map_err(|detail| action_error("terminal-start", detail))?;
+            .map_err(|error| action_error("terminal-start", error.detail))?;
         if focus {
             self.tabs[target].selected_popup = None;
             self.tabs[target].covered_popup = None;
@@ -2607,13 +2635,15 @@ impl Workspace {
             covered_popup: None,
         });
         let index = self.tabs.len() - 1;
-        if let Err(error) =
-            self.open_popup(ids, allowance, index, FILES_ENTRY, prepare, operate, true)
-        {
+        let next_popup = ids.next_popup;
+        let opened = self.open_popup(ids, allowance, index, FILES_ENTRY, prepare, operate, true);
+        if ids.next_popup != next_popup {
+            ids.next_tab += 1;
+        }
+        if let Err(error) = opened {
             self.tabs.pop();
             return Err(error);
         }
-        ids.next_tab += 1;
         self.active = index;
         Ok(())
     }
@@ -2673,13 +2703,16 @@ impl Workspace {
             covered_popup: None,
         });
         let index = self.tabs.len() - 1;
-        if let Err(detail) =
-            self.start_pane_in(ids, allowance, index, &directory, false, command, operate)
-        {
-            self.tabs.pop();
-            return Err(action_error("terminal-start", detail));
+        let next_pane = ids.next_pane;
+        let started =
+            self.start_pane_in(ids, allowance, index, &directory, false, command, operate);
+        if ids.next_pane != next_pane {
+            ids.next_tab += 1;
         }
-        ids.next_tab += 1;
+        if let Err(error) = started {
+            self.tabs.pop();
+            return Err(action_error("terminal-start", error.detail));
+        }
         if focus {
             self.active = index;
         }
@@ -3095,16 +3128,19 @@ impl Workspace {
         let mut candidate = self.clone();
         candidate.tabs[tab_index].popups.push(popup.clone());
         let staged = StartProposal::new(candidate, false);
-        let claimed = staged.committed.clone();
+        let saved = staged.saved.clone();
         if let SessionOperation::Start { proposal, .. } = &mut launch {
             *proposal = Some(Box::new(staged));
         }
         operate(launch).map_err(|detail| {
-            if claimed.get().is_some() {
+            let save = saved.get();
+            if matches!(save, Some(StartSave::Published | StartSave::Uncertain)) {
                 ids.next_popup += 1;
             }
             // A start that timed out can still leave its terminal live.
-            ids.next_session += 1;
+            if save != Some(&StartSave::Refused) {
+                ids.next_session += 1;
+            }
             action_error("popup-start", detail)
         })
     }
@@ -3150,15 +3186,13 @@ impl Workspace {
             }
             if pending {
                 self.settle_pair(tab_index, operate)?;
+                self.finish_pending_tab(ids, allowance, tab_index, operate)?;
             }
-            if self.tabs[tab_index].selected_popup.as_deref() == Some(&popup.id) {
+            if self.tabs[tab_index].selected_popup.as_deref() == Some(&target.instance) {
                 self.tabs[tab_index].selected_popup = None;
             }
             if self.tabs[tab_index].covered_popup.as_deref() == Some(&target.instance) {
                 self.tabs[tab_index].covered_popup = None;
-            }
-            if pending {
-                self.finish_pending_tab(ids, allowance, tab_index, operate)?;
             }
             return Ok(());
         }
@@ -3399,7 +3433,7 @@ impl Workspace {
         allowance: usize,
         tab_index: usize,
         operate: &mut impl FnMut(SessionOperation) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), PaneStartError> {
         let directory = self.tabs[tab_index].directory.clone();
         self.start_pane_at(ids, allowance, tab_index, &directory, operate)
     }
@@ -3422,6 +3456,7 @@ impl Workspace {
             operate,
         )
         .map(drop)
+        .map_err(|error| error.detail)
     }
 
     fn start_pane_at(
@@ -3431,7 +3466,7 @@ impl Workspace {
         tab_index: usize,
         directory: &Path,
         operate: &mut impl FnMut(SessionOperation) -> Result<(), String>,
-    ) -> Result<(), String> {
+    ) -> Result<(), PaneStartError> {
         self.start_pane_in(
             ids,
             allowance,
@@ -3455,11 +3490,11 @@ impl Workspace {
         new_column: bool,
         command: LaunchCommand,
         operate: &mut impl FnMut(SessionOperation) -> Result<(), String>,
-    ) -> Result<String, String> {
+    ) -> Result<String, PaneStartError> {
         self.check_session_capacity(allowance)?;
         ids.check_pane_identity().map_err(|error| error.detail)?;
         if ids.next_session == usize::MAX {
-            return Err("session exhausted pane or terminal identities".into());
+            return Err(String::from("session exhausted pane or terminal identities").into());
         }
         let tab = &self.tabs[tab_index].id;
         let initial = ids.is_initial_tab(tab);
@@ -3507,7 +3542,7 @@ impl Workspace {
         let initial =
             ids.is_initial_tab(&self.tabs[tab_index].id) && self.tabs[tab_index].columns.is_empty();
         let staged = StartProposal::new(candidate, initial);
-        let claimed = staged.committed.clone();
+        let saved = staged.saved.clone();
         let launch = operate(SessionOperation::Start {
             session,
             proposal: Some(Box::new(staged)),
@@ -3515,11 +3550,12 @@ impl Workspace {
             command,
             tab: None,
         });
-        if launch.is_ok() || claimed.get().is_some() {
+        let save = saved.get().copied();
+        if launch.is_ok() || matches!(save, Some(StartSave::Published | StartSave::Uncertain)) {
             ids.next_pane += 1;
             ids.commit_pane_session(terminal_number, initial);
         }
-        launch?;
+        launch.map_err(|detail| PaneStartError { detail, save })?;
         self.tabs[tab_index] = next_tab;
         Ok(id)
     }
@@ -3531,7 +3567,15 @@ impl Workspace {
         tab_index: usize,
         operate: &mut impl FnMut(SessionOperation) -> Result<(), String>,
     ) -> Result<(), Failure> {
-        if let Err(detail) = self.start_pane(ids, allowance, tab_index, operate) {
+        if let Err(error) = self.start_pane(ids, allowance, tab_index, operate) {
+            let failure = action_error("terminal-start", error.detail);
+            if matches!(error.save, Some(StartSave::Refused | StartSave::Uncertain))
+                && !self.tabs[tab_index].popups.is_empty()
+            {
+                return Err(self.restore_pair_marks(tab_index, operate, failure));
+            }
+            self.tabs[tab_index].selected_popup = None;
+            self.tabs[tab_index].covered_popup = None;
             // A tab whose first pane cannot start goes, its pair with it. A
             // pair that does not stop keeps its pending mark, so a recovery
             // still stops it.
@@ -3540,7 +3584,6 @@ impl Workspace {
             {}
             let tab = &mut self.tabs[tab_index];
             tab.pending = !tab.popups.is_empty();
-            let failure = action_error("terminal-start", detail);
             let failure = self.restore_pair_marks(tab_index, operate, failure);
             self.remove_empty_tab(tab_index);
             return Err(failure);
@@ -3664,6 +3707,28 @@ impl Workspace {
             .unwrap_or(self.active))
     }
 
+    fn require_focus_survivor(
+        &self,
+        tab_index: usize,
+        displaced: Option<usize>,
+    ) -> Result<(), Failure> {
+        if let Some(index) = displaced {
+            let popup = &self.tabs[tab_index].popups[index];
+            if !self.sessions().any(|session| {
+                session.id != popup.session.id && !session.endpoint.as_os_str().is_empty()
+            }) {
+                return Err(action_error(
+                    "unavailable",
+                    format!(
+                        "to close the last live terminal, run eon popup hide {}",
+                        popup.id
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
     fn focus_id(
         &mut self,
         ids: &mut IdAllocator,
@@ -3679,6 +3744,7 @@ impl Workspace {
             if let Some((column_index, pane_index)) =
                 self.tabs[tab_index].find_pane(|pane| pane.id == id)
             {
+                self.require_focus_survivor(tab_index, self.displaced_transient(tab_index, None)?)?;
                 self.dismiss_for_pane_action(ids, allowance, tab_index, operate)?;
                 self.active = tab_index;
                 let tab = &mut self.tabs[tab_index];
@@ -3736,6 +3802,7 @@ impl Workspace {
                 self.active = tab_index;
                 return Ok(());
             };
+            self.require_focus_survivor(tab_index, Some(popup))?;
             self.stop_popup(tab_index, popup, &mut operate)?;
         }
         self.active = tab_index;
@@ -3802,6 +3869,10 @@ impl Workspace {
                 if self.tabs[self.active].selected_column.is_none() {
                     return Err(action_error("unavailable", "active tab has no pane"));
                 }
+                self.require_focus_survivor(
+                    self.active,
+                    self.displaced_transient(self.active, None)?,
+                )?;
                 let active = self.dismiss_for_pane_action(ids, allowance, self.active, operate)?;
                 let tab = &mut self.tabs[active];
                 let selected = tab
@@ -3955,8 +4026,8 @@ impl Workspace {
         // A pick on a pending tab commits it: one first pane at the directory,
         // and the pair hides (EON-C18).
         self.settle_pair(tab_index, operate)?;
-        if let Err(detail) = self.start_pane_at(ids, allowance, tab_index, &directory, operate) {
-            let failure = action_error("terminal-start", detail);
+        if let Err(error) = self.start_pane_at(ids, allowance, tab_index, &directory, operate) {
+            let failure = action_error("terminal-start", error.detail);
             return Err(self.restore_pair_marks(tab_index, operate, failure));
         }
         let tab = &mut self.tabs[tab_index];
